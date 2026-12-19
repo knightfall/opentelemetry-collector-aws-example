@@ -37,7 +37,7 @@ exporters:
     headersSecretArn: <authorization-headers-secret-arn>
 ```
 
-The ClickHouse connection must verify TLS regardless of the driver DSN scheme. Do not allow insecure driver flags. Secrets are never interpolated into this file. The protected host obtains a complete credential-bearing URL for A, and a header map for B. See [Collector details](collector.md).
+The ClickHouse connection must verify TLS regardless of the driver DSN scheme. Require explicit `connection_params.secure = "true"` for the native driver. Do not allow insecure driver flags. Secrets are never interpolated into this file. The protected host obtains a complete credential-bearing URL for A, and a header map for B. See [Collector details](collector.md).
 
 | Input group | Required contract |
 | --- | --- |
@@ -47,6 +47,10 @@ The ClickHouse connection must verify TLS regardless of the driver DSN scheme. D
 | Durability | `ebs` by default or `msk`. Supply measured sizing inputs and explicit resource ceilings for the selected mode. Reject irrelevant mode-specific provisioning options. |
 | Destinations | Require ClickHouse endpoint, database, schema version and credential reference. A and B default off. Enabling requires complete references and a stable logical destination ID. Bind outstanding work to a destination identity even when the secret version rotates. |
 | Operations | Require operator notification destination, alarm policy, artifact retention, declared capacity limits and a tested rollback revision for updates. First deployment is an explicit bootstrap operation. |
+
+### Bind credentials to releases
+
+Require `listener.tlsSecretVersionId`, `exporters.clickhouse.secretVersionId` and, when enabled, `exporters.otlpUrl.parameterVersion` and `exporters.otlpHeaders.headersSecretVersionId`. Bind each exact number or version ID to its expected name or ARN, tenant, dataset and approved routing policy. The fragment above omits these fields. Preserve references for future grants separately from the enabled subset in the manifest. Versions may rotate without changing the logical destination. Boot, scale-out and canary restarts must fetch the selected versions only. Rollback revalidates revocation and backend identity. See [security controls](../security/controls.md#secrets-and-release-integrity).
 
 ### Effective switches
 

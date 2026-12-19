@@ -8,7 +8,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 **Verify shared drain and shutdown behavior** · [Focused instructions](T23.md)
 
-- **Prerequisites** — [T18](data-plane.md#t18), [T22](data-plane.md#t22), [T43](durable.md#t43), [T44](durable.md#t44)
+- **Prerequisites** — [T18](data-plane.md#t18), [T22](data-plane.md#t22), [T28](operations.md#t28), [T43](durable.md#t43), [T44](durable.md#t44)
 - **Requirements** — [R12](../requirements/traceability.md#r12), [R17](../requirements/traceability.md#r17)
 - **Contracts** — [rollouts](../deployment/rollouts.md), [workflows](../automation/workflows.md)
 - **Verification** — [V12](../testing/scenarios.md#v12-graceful-drain-and-timeout), [V15](../testing/scenarios.md#v15-durable-replay-and-retries)
@@ -80,7 +80,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 **Alarm on impact and forecast exhaustion** · [Focused instructions](T29.md)
 
-- **Prerequisites** — [T06](foundation.md#t06), [T28](operations.md#t28)
+- **Prerequisites** — [T06](foundation.md#t06), [T28](operations.md#t28), [T42](durable.md#t42), [T43](durable.md#t43), [T44](durable.md#t44)
 - **Requirements** — [R15](../requirements/traceability.md#r15), [R16](../requirements/traceability.md#r16)
 - **Contracts** — [capacity](../sizing/capacity.md), [monitoring](../specifications/monitoring.md)
 - **Verification** — [V09](../testing/scenarios.md#v09-wal-resize-and-limits), [V17](../testing/scenarios.md#v17-monitoring-and-notification)

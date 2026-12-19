@@ -1,5 +1,12 @@
 # Change history
 
+## Blueprint v3.2 · review corrections
+
+- Record [technical findings, decisions and test obligations](docs/review.md). Strengthen the release gate for both storage modes and protect replay with [ADR-11](docs/decisions/README.md#adr-11).
+- Require explicit ClickHouse TLS and schema fidelity, exact secret versions, per-start authorization, route validation before exclusion, and private broker and disk observation.
+- Define the two-fleet CDK contract, immutable SSM documents, separated IAM authority, bootstrap phases and runtime ownership. Reorder tasks to make prerequisites and verification owners explicit.
+- Record [loopback observations](docs/testing/example-checks.md#runtime-metric-probe). Keep cloud qualification and implementation approval outstanding. Use pull requests for all repository changes.
+
 ## Blueprint v3.1 · technical review
 
 - Adopt the [Apache License 2.0](LICENSE) for this repository.

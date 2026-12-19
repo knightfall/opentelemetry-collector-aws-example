@@ -8,7 +8,7 @@ Export the factory from `lib/index.ts`. Keep file loading and CDK context in `bi
 
 ```typescript
 import {
-  App, Stack, Validations, Duration, aws_ec2 as ec2,
+  App, Stack, Validations, Duration, RemovalPolicy, aws_ec2 as ec2,
   aws_autoscaling as asg, aws_elasticloadbalancingv2 as elbv2,
   aws_msk as msk, aws_lambda as lambda
 } from 'aws-cdk-lib'
@@ -17,37 +17,52 @@ import type { Construct } from 'constructs'
 
 type ThreeSubnets = readonly [ec2.ISubnet, ec2.ISubnet, ec2.ISubnet]
 type Network =
-  | { kind: 'create', cidr: string }
+  | { kind: 'create', cidr: string, nat: 'none' | 'per-az' }
   | { kind: 'import', vpc: ec2.IVpc, app: ThreeSubnets, broker?: ThreeSubnets }
 
 type BufferPlan =
   | { durability: 'ebs', walGiB: number, maxWalGiB: number,
-      queueBytesPerSignal: number }
+      queueBytesPerSignal: number, iops: number, throughputMiBps: number }
   | { durability: 'msk', brokerGiB: number, maxBrokerGiB: number,
       brokerClass: string, brokers: number, kafkaVersion: string,
       partitions: number, retentionMs: number }
 
+type Fleet = {
+  amiId: string, architecture: 'amd64', instanceType: string, min: number, desired: number, max: number
+  acceptedTemplate: { id: string, version: number } | null
+}
+type Workflow = 'deployConfiguration' | 'refreshCollectors' | 'updateCollectors'
+  | 'drainCollector' | 'expandWalVolume' | 'recoverWalVolume'
 type Environment = {
   deploymentId: string
   env: { account: string, region: string }
   network: Network
-  buffer: BufferPlan
   listener: { fqdn: string, zoneId: string, allowedCidrs: readonly string[],
-              tlsSecretArn: string }
-  host: { amiId: string, instanceType: string, desired: number, max: number }
+              allowedSecurityGroupIds: readonly string[], tlsSecretArn: string, trustBundleRef: string }
+  host: Fleet
+  routes: readonly { destinationId: string, allowedHost: string, port: number,
+                     path: 'private' | 'filtered-egress', trustBundleRef: string,
+                     allowedCidrs: readonly string[], targetSecurityGroupIds: readonly string[] }[]
+  policy: { alarmsRef: string, costCeilingRef: string, measurementRef: string,
+            drainTimeoutSeconds: number, rollbackRevision: string | null }
   release: { revision: string, manifestKey: string, versionId: string, sha256: string } | null
   grants: { clickhouseSecretArn: string, urlParameterName?: string,
             headersSecretArn?: string, decryptKeyArns: readonly string[] }
   alarmTopicArn: string
   artifactRetentionDays: number
-}
+  phase: 'foundations' | 'empty' | 'serving'
+} & (
+  | { buffer: Extract<BufferPlan, { durability: 'ebs' }>, egress?: never }
+  | { buffer: Extract<BufferPlan, { durability: 'msk' }>, egress: Fleet }
+)
 
 type CollectorStacks = {
   networking: Stack, storage: Stack, permissions: Stack, collector: Stack,
   monitoring: Stack, automation: Stack
   outputs: { fqdn: string, grpcPort: 4317, httpPort: 4318,
              revisionParameter: string, dashboardName: string,
-             deploymentAliasArn: string }
+             deploymentAliasArn: string, deploymentId: string, trustBundleRef: string,
+             dashboardUrl: string, workflowAliases: Partial<Record<Workflow, string>> }
 }
 
 declare function createCollectorStacks(
@@ -69,6 +84,12 @@ const example = createCollectorStacks(app, 'Example', resolved)
 | Any optional destination selected but its grant not provisioned | `GRANT_REQUIRED` with the logical destination ID |
 | Switch-only change with identical infrastructure | No replacement of VPC, NLB, stateful resource or ASG. Release controller owns the runtime change. |
 
+### Resolve each fleet independently
+
+`host` always means ingress. Only MSK accepts `egress`. Validate each steady-state triple as `3 ≤ min ≤ desired < max` with enough zone-local headroom for one failure plus configured maintenance. Check the measured requirement before every operation, including an SSM decrement. If desired equals minimum, add verified temporary surge first. Capacity fields are targets. For `foundations` and `empty` render actual ASG minimum and desired as zero. `foundations` alone allows a null release, `empty` requires the verified candidate, and `serving` requires the accepted template ID and positive version of every live fleet. Never pass `$Latest`. An already initialized group cannot return to either bootstrap phase.
+
+Resolve the policy references to approved, immutable values before synthesis. Compare projected resource cost, including recovery headroom, with the declared ceiling. Reject a missing policy. Validate private or filtered routes for every pre-authorized logical destination, including currently disabled grants. Keep credential-bearing URLs out of this projection. Accept only independently declared nonsecret DNS and port allowlists. Reject a DNS name that contains authentication material. Require at least one approved CIDR or security group at each boundary. For filtered egress select a reviewed DNS-aware gateway or proxy path. Provision NAT per AZ only on explicit request for public egress, and reject incompatible `nat: none` routes. Resolve each versioned trust reference to a verified CA bundle for that listener or upstream. Do not infer a route from producer-supplied metadata. Populate every applicable workflow alias. Require all four common aliases and the two WAL aliases in EBS only. `deploymentAliasArn` is the `deployConfiguration` alias. Provide the nonsecret trust bundle reference and dashboard URL. Restrict operational outputs to authorized readers.
+
 ## Stack bindings
 
 Resolve the [stack order](stacks.md#public-composition) through explicit construct references. Keep the owning stack in the left column. In particular, avoid a cycle where a target group references its ASG while the ASG imports its target group.
@@ -82,7 +103,7 @@ Resolve the [stack order](stacks.md#public-composition) through explicit constru
 | Monitoring | CloudWatch dashboard, log groups, named alarms and SNS topic binding | Import the approved notification topic by ARN or create it at the composition boundary before resolving props. Use stable resource names for automation metrics. |
 | Automation | Durable function versions and `live` aliases, failure queues, EventBridge rules, Scheduler, pinned SSM documents | Consume earlier outputs. Scope each document and target. Use named hooks and event discovery, never a Collector stack dependency on the automation function. |
 
-Keep the active pointer and other runtime ledger state out of recurring template writes. Before a CDK deployment, compare the recorded successful template and live group state. Block stale updates that would undo runtime promotion. Initial empty groups and steady-state groups are separate deployment phases. The release controller records the owned version and desired capacity during the transition.
+Keep the active pointer and other runtime ledger state out of recurring template writes. Before a CDK deployment, compare the recorded successful template and live group state. Never bind a live ASG to `attrLatestVersionNumber`. Synthesize the previously accepted numeric version while publishing a candidate, allow the controller alone to advance the group and reconcile the next template to the observed accepted version before other changes. Omit steady-state `DesiredCapacity` writes once runtime scaling owns the group. Validate the phase transition with a change set, keeping minimum zero until the controller completes initialization. Block stale updates that would undo runtime promotion. Initial empty groups and steady-state groups are separate deployment phases. The release controller records the owned version and desired capacity during the transition.
 
 ## First deployment without a circular dependency
 
@@ -103,7 +124,9 @@ Place the NLB and ingress targets in three private application subnets, one per 
 | Local exporter → forwarding service | TCP 14318 and 14319 | A and B respectively. Restrict callers and bind loopback only. |
 | Authorized writers → ClickHouse or OTLP | TCP 9440 or 443 in this fixture | Verified destination TLS. Use approved private routes or controlled outbound access. |
 | MSK ingress and egress → brokers | TCP 9098 | Private IAM over TLS. Broker security group allows required inter-broker traffic. |
-| Instance groups → AWS interface endpoints | TCP 443 | Private DNS, endpoint policies and allowed groups. Use an S3 gateway endpoint for assets. |
+| Instance groups → AWS interface endpoints | TCP 443 | Private DNS, endpoint policies and allowed groups for SSM, messaging, secret resolution, monitoring and required regional services. |
+| Private application route tables → S3 and DynamoDB gateway endpoints | TCP 443 | Allow deployment assets and strongly consistent control reads using regional prefix lists and scoped policies. Check every AZ, including imported subnets. |
+| Automation observer → private brokers | TCP 9098 | TLS and read-only membership, topic and offset probes. Permit the observer's group separately. |
 
 ```typescript
 const targetProperties = (port: 4317 | 4318, vpcId: string) => ({
@@ -119,6 +142,12 @@ const targetProperties = (port: 4317 | 4318, vpcId: string) => ({
 ```
 
 Each TCP listener forwards to its own target group. Enable cross-zone balancing. Probe the assigned host's private address, never the public client DNS name from the host. Verify both groups independently. Readiness requires a functioning local admission path. A dead upstream alone with usable buffering must not evict every host.
+
+## Recovery and observation resources
+
+**EBS only.** Collector owns a numbered recovery launch template with encrypted disposable root, reserved service IDs and SSM bootstrap. Networking provides an isolated recovery security group, one private application subnet per AZ, no inbound client path, no target groups and no scaling group. Keep zero recovery instances by default. Recovery automation launches one On-Demand instance in the source AZ via `RunInstances` with a deterministic client token per authorized attempt. Pin template, profile, subnet and group, tag the instance at creation, verify identity and wait for SSM readiness. Track the instance before attaching a verified same-AZ clone. Require [exclusive replay](../specifications/durability.md#recovery-ownership), clean stop, unmount and confirmed detachment before terminating the tagged replay host. Expiry alerts never authorize disposal of unresolved storage. No live ASG host shares these termination permissions.
+
+**MSK only.** Automation owns a private read-only observer Lambda, separate from the durable orchestration functions. Put its ENIs in the three application subnets with an observer security group, VPC execution permissions, private DNS and TCP 9098 to the broker group. A pinned IAM-authenticated Kafka admin client queries membership, per-partition commits and start/end offsets. Grant `kafka-cluster:Connect` and `DescribeCluster` on the selected cluster, `DescribeTopic` on these signal topics and `DescribeGroup` on the approved groups. Provide regional bootstrap discovery through a private API path or the verified seed list produced during Storage readiness. Limit Lambda invocation to the controller. Persist evidence under the controller role. A missing response blocks the transition. Test both presence in MSK mode and absence in EBS mode.
 
 ## Termination protection
 
@@ -142,6 +171,8 @@ const hookProperties = {
 A failed launch stays outside traffic. The [termination retention trigger](https://docs.aws.amazon.com/autoscaling/ec2/userguide/configure-instance-retention.html) applies to abandoned terminations. Preserve the EBS disk independently since abrupt loss bypasses graceful retirement.
 
 ## MSK topic fixture
+
+Encode LF-separated UTF-8 Kafka property lines in Base64 for [CloudFormation Configs](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-msk-topic.html). The [MSK CLI readback example](https://docs.aws.amazon.com/msk/latest/developerguide/describe-topic-cli.html) decodes to property lines. Require actual creation and readback in V21 before certifying a cluster version. Compare parsed key/value pairs independently of line order.
 
 Use private MSK Provisioned Standard, TLS between brokers and clients, SASL IAM, encryption at rest, explicit broker security groups and no public access. Resolve `BootstrapBrokerStringSaslIam` from `GetBootstrapBrokers` on the selected cluster and split the comma-separated result. Require a nonempty private seed list. Do not hardcode the sample addresses in the [Collector YAML](../specifications/rendered-configs.md).
 
@@ -169,16 +200,19 @@ For the [MSK ingress example](../specifications/rendered-configs.md#msk-ingress)
 ```typescript
 const drainRuntime = {
   runtime: lambda.Runtime.NODEJS_24_X,
-  timeout: Duration.seconds(45),
+  timeout: Duration.seconds(120),
+  currentVersionOptions: { removalPolicy: RemovalPolicy.RETAIN },
   durableConfig: {
     executionTimeout: Duration.hours(1),
     retentionPeriod: Duration.days(30)
   }
-} satisfies Pick<lambda.FunctionProps, 'runtime' | 'timeout' | 'durableConfig'>
+} satisfies Pick<lambda.FunctionProps, 'runtime' | 'timeout' | 'currentVersionOptions' | 'durableConfig'>
 ```
 
 This [durable configuration](https://docs.aws.amazon.com/lambda/latest/dg/durable-getting-started-iac.html) separates a short invocation from the workflow envelope. Keep the 900-second drain deadline in durable state. Dispatch a command and poll it through bounded SDK steps rather than holding a Lambda invocation open. For an operation lasting hours, such as an EBS modification, use a separate bounded envelope and reconciliation. Configure a failure queue, scope checkpoint and execution-state permissions to the specific function, publish the version and target the alias. See the [operation protocol](../automation/protocol.md).
 
 ## Proof for a pull request
+
+Test an imported VPC with no NAT, private sinks, three ingress and six egress hosts. Resolve the [DynamoDB route](https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-ddb.html), asset route, private service endpoints including regional STS when assuming sessions, and observer path before boot. Verify that each active group consumes its own capacity and numbered template. Fail if the import needs a route change the caller has not supplied. After an SSM promotion from r0041 to r0042 using template 11, use the accepted template 11 and the r0042 pointer in a fresh synth. An unrelated dashboard update must neither create a new launch template version for a runtime-only change nor revert the release or accepted capacity. Repeat with template 12 after native refresh and reject stale version 11.
 
 For each of the four combinations of network ownership and durability, inspect the synthesized resource graph and resolve the two listener targets. Assert the correct hook policy and join paths. Reject any default resource that changes the mode's data path. Verify CloudFormation dependencies with imported resources as well as newly created ones. Capture a failing fixture for a missing hook, unsafe egress, public listener or lost disk retention. Follow [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege) and retain live checks for V19.

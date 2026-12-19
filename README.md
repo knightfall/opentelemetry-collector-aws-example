@@ -1,6 +1,6 @@
 # OpenTelemetry Collector on AWS
 
-**Specification review · Blueprint v3.1 · [Apache License 2.0](LICENSE)**
+**Specification review · Blueprint v3.2 · [Apache License 2.0](LICENSE)**
 
 This example is for teams running OpenTelemetry Collector Contrib on Ubuntu 24.04 EC2 instances. It specifies two ways to keep accepting telemetry while a destination is unavailable. Both use an internal Network Load Balancer, a three-zone Auto Scaling fleet and AWS CDK in TypeScript.
 
@@ -33,9 +33,11 @@ For one implementation task, open [the short contributor guide](AGENTS.md) and t
 3. Walk through a [configuration change](docs/deployment/rollouts.md) and an [incident](docs/runbooks/operations.md).
 4. Inspect the [requirements matrix](docs/requirements/traceability.md), [48 proposed issues](docs/tasks/README.md) and [acceptance scenarios](docs/testing/scenarios.md).
 
-The design targets 24 hours of downstream unavailability at **measured** load. Durable acceptance, retry, duplicate delivery, permanent rejection and recovery have different boundaries. See [delivery semantics](docs/specifications/durability.md) before choosing a mode. ClickHouse metrics support carries an upstream maturity risk.
+The design targets 24 hours of downstream unavailability at **measured** load. Durable acceptance, retry, duplicate delivery, permanent rejection and recovery have different boundaries. See [delivery semantics](docs/specifications/durability.md) before choosing a mode. ClickHouse metrics support carries an upstream maturity risk. The pinned build also needs [a verified ClickHouse schema guard](docs/specifications/collector.md#startup-and-replay-gate) before automatic delivery from MSK or a WAL clone. The YAML examples alone cannot provide this protection.
 
 ## Review status
+
+Read the [technical review and verification gates](docs/review.md). The critical cases include ClickHouse TLS and schema fidelity, recovery from a second crash, invalid Kafka routing metadata and simultaneous rollout or restart. A release must demonstrate the applicable fault tests before claiming the durability target.
 
 The architecture has been selected. The specification and examples are for owner review. The [validation record](docs/testing/example-checks.md) distinguishes checks performed on the examples from work still required. There is no deployable application yet. No cloud resources have been provisioned or tested.
 

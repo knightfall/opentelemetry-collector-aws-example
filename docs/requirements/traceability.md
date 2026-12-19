@@ -39,7 +39,7 @@ Each R identifier describes a checkable requirement. Follow the task links for d
 
 ## R02
 
-**Settings and releases** — Resolve one typed model for both paths. Release only verified immutable artifacts and preserve rollback compatibility including concurrent scale-out.
+**Settings and releases** — Resolve one typed model for both paths. Release only verified immutable artifacts and preserve rollback compatibility with pinned credential versions during concurrent scale-out.
 
 [Contract](../specifications/configuration.md) · [ADR-04](../decisions/README.md#adr-04)
 
@@ -66,7 +66,7 @@ Each R identifier describes a checkable requirement. Follow the task links for d
 
 ## R05
 
-**Least privilege** — Isolate host, deployment, recovery and automation permissions. Encrypt sensitive state, redact secrets and prove denied access.
+**Least privilege** — Isolate host, deployment, recovery and automation permissions. Encrypt sensitive state, redact secrets and prove denied access across local UIDs, table boundaries and immutable command ARNs.
 
 [Contract](../security/controls.md) · [ADR-05](../decisions/README.md#adr-05)
 
@@ -84,7 +84,7 @@ Each R identifier describes a checkable requirement. Follow the task links for d
 
 ## R07
 
-**Primary delivery** — Accept traces, logs and metrics over gRPC, HTTP Protobuf and HTTP JSON. Export each to the existing ClickHouse service by default with confirmed writes.
+**Primary delivery** — Accept traces, logs and metrics over gRPC, HTTP Protobuf and HTTP JSON. Export each to the existing ClickHouse service by default with explicit native TLS, confirmed writes and schema fidelity after cold-start faults.
 
 [Contract](../specifications/collector.md) · [ADR-03](../decisions/README.md#adr-03)
 
@@ -102,7 +102,7 @@ Each R identifier describes a checkable requirement. Follow the task links for d
 
 ## R09
 
-**Destination eligibility** — Support all four switch combinations on both paths. Preserve prior backlog and exclude off-period records even after restart and delayed replay.
+**Destination eligibility** — Support all four switch combinations on both paths. Preserve prior backlog and exclude off-period records even after restart and delayed replay. Fence every start. Reject malformed route flags without committing them.
 
 [Contract](../specifications/durability.md) · [ADR-03](../decisions/README.md#adr-03)
 
@@ -111,7 +111,7 @@ Each R identifier describes a checkable requirement. Follow the task links for d
 
 ## R10
 
-**Persistent EBS** — Use encrypted per-host gp3, independent persistent queues, stable identities and single-owner same-AZ recovery. Retain every uncertain WAL.
+**Persistent EBS** — Use encrypted per-host gp3, independent persistent queues, stable identities and single-owner same-AZ recovery. Retain every uncertain WAL. Fence and snapshot before any uncertain or nonempty reopen, replaying from a verified clone only.
 
 [Contract](../specifications/durability.md) · [ADR-02](../decisions/README.md#adr-02)
 
@@ -120,7 +120,7 @@ Each R identifier describes a checkable requirement. Follow the task links for d
 
 ## R11
 
-**Replicated MSK** — Provision private IAM-authenticated replicated topics only in MSK mode. Require broker acknowledgement, independent group progress and replay-safe offset handling.
+**Replicated MSK** — Provision private IAM-authenticated replicated topics only in MSK mode. Require broker acknowledgement, independent group progress and replay-safe offset handling. Verify reassignment and ambiguous producer outcomes under fault.
 
 [Contract](../specifications/durability.md) · [ADR-02](../decisions/README.md#adr-02)
 

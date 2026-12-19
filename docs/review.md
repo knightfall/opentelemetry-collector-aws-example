@@ -1,0 +1,39 @@
+# Blueprint v3.2 review register
+
+Two independent reviews of [v3.1](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/720359f3be0c2b32d857013baad4a75ccba70bb8) covered all 81 files. Antigravity Gemini Neon XHigh and GPT-6.3 Astra at xhigh both recommended changes before implementation. The table preserves the Neon finding numbers. The last rows cover additional Astra findings. Each row describes the disposition in the specification and the evidence still required from implementation.
+
+## Disposition
+
+| Finding | Decision and affected contract | Acceptance |
+| --- | --- | --- |
+| F01 · refresh surge | Retain 100/100. [AWS explicitly documents](https://docs.aws.amazon.com/autoscaling/ec2/userguide/instance-refresh-overview.html) this special case for replacing one instance at a time. Verify actual surge headroom and launch order in [rollouts](deployment/rollouts.md). | V13, V20 |
+| F02 · transient Kafka stall | [Keep retrying](specifications/durability.md#commit-and-resume) while assigned. A finite attempt budget alone did not establish loss. Prove recovery after 90 seconds without restarting. | V10 |
+| F03 · invalid routing metadata | [Validate before filtering](specifications/rendered-configs.md#msk-egress). Only a valid zero is an intentional exclusion. Verify a malformed record blocks its partition and alerts. | V07, V10 |
+| F04 · private offsets | [Private observer](architecture/cdk-contract.md#recovery-and-observation-resources) plus persisted partition positions. Test withdrawal, stale offsets and reassignment independently of CloudWatch lag. | V02, V10, V21 |
+| F05 · idle drain | [Probe results](testing/example-checks.md#runtime-metric-probe) confirm lazy series. Require independent evidence of inactivity on never-used paths. A disappeared series remains unknown. | V04, V12 |
+| F06 · WAL enrollment | [Verify attachment and UUID](deployment/ubuntu.md#verify-the-nitro-disk-before-mounting) before permission to serve. Separate controller and host authority. | V11, V16, V19 |
+| F07 · dynamic alarms | [Reconcile attachment identities](specifications/monitoring.md) and actual emitted dimensions after scale-out and reboot. | V09, V17, V20 |
+| F08 · local privilege | [Enforce process isolation](security/controls.md#enforce-each-boundary) for metadata, files, sockets and broker sessions. | V06, V19 |
+| F09 · topic encoding | Keep Base64 property lines per the [AWS readback example](https://docs.aws.amazon.com/msk/latest/developerguide/describe-topic-cli.html). Verify provisioned properties before traffic. | V02, V21 |
+| F10 · small requests | [Measure](sizing/capacity.md) gp3 I/O, synchronous insert pressure and batching after durable enqueue. Reject unsafe profiles. | V08, V22 |
+| F11 · interrupted drain | [Monitor retained hosts and hook progress](automation/protocol.md#lifecycle-events-and-draining) independently. Enforce Standby and surge capacity before starting. | V12–V14, V17 |
+| F12 · durable actions | [Inspect ambiguous effects](automation/protocol.md#ledger-and-fencing), bound steps, retain versions and prevent conflicting expansion and maintenance. | V09, V15–V16 |
+| F13 · recovery host | [Launch an isolated host](architecture/cdk-contract.md#recovery-and-observation-resources) and replay an authorized clone with stable identities and explicit unmount. | V08, V20 |
+| F14 · hidden prerequisites | [Reorder dependencies](tasks/README.md#dependency-order). T11 owns the host runtime and readiness. T42 owns document contracts. T32 and T33 own component and VM evidence. | V01, V11, V23 |
+| F15 · composition | [Resolve both fleets and deployment phases](architecture/cdk-contract.md#resolve-each-fleet-independently), trusted routes, templates and costs. Check NAT-free access and post-SSM deployment. | V02, V19 |
+| F16 · resource budgets | Separate shared queue caps from expected backlog. Bound assignment memory and [decompressed inputs](specifications/collector.md). | V04, V22 |
+| F17 · mixed rollout | [Pin credential versions and manifest variants](specifications/release-example.md#release-and-manifest). Test partial responses, expiry, opposite route changes, restart and rollback. | V05–V07, V14, V17 |
+| F18 · operational races | [Inspect service ordering](deployment/ubuntu.md#service-ordering), hung writers, agent versions, sockets and [promotion ownership](automation/protocol.md#promotion-and-rollback). | V11–V16 |
+| Astra · native TLS and startup fidelity | [Enable secure native transport](specifications/collector.md#clickhouse). Verify TLS first bytes and field preservation after failed schema detection. | V05, V06 |
+| Astra · repeated WAL crash | [ADR-11](decisions/README.md#adr-11) protects replay input even on a second crash. Reject unreadable metadata. | V08, V20 |
+| Astra · runtime offset and timeout limits | Test reassignment after expiry, uncertain producer acknowledgements, bounded outstanding work and [fenced starts](automation/protocol.md#start-permits-and-route-changes). | V07, V10, V12 |
+| Astra · authority separation | [Isolate publication and document identities](security/controls.md#enforce-each-boundary). Deny direct state changes and obsolete commands. | V02, V19 |
+| Astra · resize fixture | [V20](testing/scenarios.md#v20-live-ebs-recovery) uses a separate pressure setup. A single destination's three logical caps alone cannot trigger growth on the example disk. | V09, V20 |
+
+## Follow-up review
+
+A second pass added [enrollment after parking](automation/protocol.md#replace-a-live-disk-in-standby), explicit [initial commits for idle partitions](specifications/durability.md#commit-and-resume) and [first-dispatch accounting](specifications/monitoring.md) for automatic workers that can send before a scrape. The policy also distinguishes declared nonsecret DNS from secret URL contents and defines the host-readable control partition. V06, V08, V10, V19 and V20 cover those paths.
+
+## Approval boundary
+
+Read the [checks performed](testing/example-checks.md) separately from the [qualification scenarios](testing/scenarios.md). This pull request changes the blueprint. It grants no deployment authority and assigns no implementation issue. A workflow cannot convert a missing observation or an unavailable capability into a successful result. Record the approved specification commit before creating the issues.

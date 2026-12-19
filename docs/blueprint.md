@@ -1,4 +1,4 @@
-# Blueprint v3.1 · EC2 Collector service
+# Blueprint v3.2 · EC2 Collector service
 
 **Status** — architecture selected, specification awaiting owner review. All behavior described below is a design target. No deployment or passing test is implied.
 
@@ -28,10 +28,12 @@ The two branches are mutually exclusive at deployment. A single internal DNS nam
 | When can ingress acknowledge a successful request? | After each selected queue has accepted it durably. | After the brokers acknowledge the write to the in-sync replicas. |
 | What preserves eligibility? | Only enabled destinations receive a durable queue entry. | Ingress supplies trusted record headers. Each consumer checks its own flag. |
 | What happens to an unavailable sink? | Its queue grows and the other queues continue within shared resource limits. | Its consumer group falls behind and other groups can advance. |
-| What happens to an interrupted writer? | Reopen the same queue, or isolate and attach the volume to a single recovery host in the same AZ. | Another consumer takes its partitions and resumes from marked, committed progress. |
+| What happens to an interrupted writer? | Fence and protect the original, then replay a verified snapshot clone on an isolated same-AZ host. | Another consumer takes its partitions and resumes from marked, committed progress. |
 | What can still fail? | Disk loss, AZ isolation, queue limits or shared pressure can block delivery. | Unavailable quorum blocks durable acceptance. Retention expiry can remove unconsumed records. |
 
 The target is **at-least-once delivery for durably accepted records during retryable failures within the designed envelope**. Partial fan-out or a lost acknowledgement can produce duplicates. Permanent downstream rejection and OTLP partial success require explicit investigation. Use retry-capable producers, account for duplicates at destinations and monitor dropped data. The [durability contract](specifications/durability.md) defines failure boundaries. No multi-Region failover or exactly-once guarantee is implied.
+
+Apply [ADR-11](decisions/README.md#adr-11) before coding a restart. Authorize every start against the current route generation. Treat unverified or nonempty WALs as protected sources and use isolated clones for replay. Distinguish an intentional MSK exclusion from malformed routing data. The [review register](review.md) maps these changes to evidence.
 
 ## Follow a configuration change
 

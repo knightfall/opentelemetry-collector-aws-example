@@ -7,8 +7,8 @@ This is the implementation contract for the six TypeScript Lambda durable functi
 | Work | Start with | Stop and report if |
 | --- | --- | --- |
 | T42–T44 dispatch and locking | [Requests](#requests-and-named-executions), [ledger](#ledger-and-fencing), [retries](#deadlines-and-retries) | A second owner can cross the same mutation boundary. |
-| T23–T24 draining | [Command contract](#ssm-command-contract), [hook timing](#lifecycle-events-and-draining) | A shutdown can pass with unknown evidence. |
-| T25–T27 release | [Release sequence](#release-sequence), [lost responses](#lost-response-traces) | A stale release can become active or a disabled route can restart. |
+| T23–T24 draining | [Command contract](#ssm-command-contract), [hook timing](#lifecycle-events-and-draining), [broker checks](#msk-withdrawal-proof) | A shutdown can pass with unknown evidence. |
+| T25–T27 release | [Start permits](#start-permits-and-route-changes), [release sequence](#release-sequence), [lost responses](#lost-response-traces) | A stale release can become active or a disabled route can restart. |
 | T19 and T30 storage | [WAL operations](#wal-operations), [lost responses](#lost-response-traces) | The controller cannot prove volume identity, permitted size or exclusive ownership. |
 | T45–T48 verification | [Lost responses](#lost-response-traces), [V15–V17](../testing/scenarios.md#v15-durable-replay-and-retries) | The test records SDK calls without checking the resulting state. |
 
@@ -16,7 +16,7 @@ Every mutation follows the same order. **Record an intent under the current leas
 
 ## Requests and named executions
 
-The publisher records each verified [release](../specifications/configuration.md#release-operations) before dispatch. Only the deployment dispatcher accepts the public request. The remaining five functions accept internal work from trusted dispatchers or the parent controller. Treat event payloads as selectors and resolve resources from deployment inventory. The [worked release](../specifications/release-example.md) provides the corresponding manifest and delivery fixtures.
+The publisher uploads versioned artifacts and submits a [release](../specifications/configuration.md#release-operations) reference through the controller's registration API. The controller authenticates the publishing principal, validates the deployment and revision, fetches the exact object versions, verifies their digests and compatibility and conditionally records the immutable release. Registration confers no deployment authority. Only the deployment dispatcher accepts the public deployment request from an authorised deployer. The remaining five functions accept internal work from trusted dispatchers or the parent controller. Treat event payloads as selectors and resolve resources from deployment inventory. The [worked release](../specifications/release-example.md) provides the corresponding manifest and delivery fixtures.
 
 ```ts
 type DeploymentRequest = {
@@ -107,22 +107,37 @@ Use the retained table `otel-example-control` in the selected account and Region
 
 | Partition | Sort key | Required state |
 | --- | --- | --- |
-| `DEPLOY#example` | `RELEASE#r0042` | Immutable manifest reference and compatibility record |
+| `RELEASE#example` | `REV#r0042` | Immutable manifest reference and compatibility record |
+| `HOST#example#i-0123456789abcdef0` | `RECEIPT#deploy-r0042-01#stage-001` | Sanitised, controller-validated result of one host action |
 | `DEPLOY#example` | `OP#deploy-r0042-01` | Request, fingerprint, phase, attempt, deadline, last verified result |
 | `DEPLOY#example` | `PENDING` | Operation, rollout generation, predecessor, candidate, allowed delivery routes and fleet overrides |
+| `DEPLOY#example` | `ROUTES` | Permanent route generation, allowed destinations, permitted ingress flags and phase |
+| `DEPLOY#example` | `START#i-0123456789abcdef0#start-0042-01` | One start permit and its observed process or abort disposition |
+| `DEPLOY#example` | `SLOT#i-0123456789abcdef0#collector` | Outstanding start or running process for this instance and unit |
+| `DEPLOY#example` | `INTENT#i-0123456789abcdef0#deploy-r0042-01#stage-001` | Non-secret, host-readable projection of the exact action, identity, phase and lease requirements |
 | `DEPLOY#example` | `LOCK#ROLLOUT` | Rollout owner, generation and expiry |
 | `DEPLOY#example` | `LOCK#HOST#i-0123456789abcdef0` | Host owner, generation and expiry |
 | `DEPLOY#example` | `LOCK#WAL#vol-0123456789abcdef0` | Exclusive growth or recovery owner, generation and expiry |
 | `DEPLOY#example` | `WAL#vol-0123456789abcdef0` | Attachment, zone, UUID, binary, per-signal queue identities, parked routes and recovery owner |
-| `DEPLOY#example` | `HOOK#i-0123456789abcdef0#terminate` | Current hook attempt, restricted token reference if available, observed wait state, deadline and last heartbeat |
+| `DEPLOY#example` | `ENROLL#i-0123456789abcdef0` | One creation-only intent, approved new volume ID, creation identity, former boot, host and volume generations, phase, deadline and stage-only target |
+| `DEPLOY#example` | `GROUP#example.a.traces#3` | Cluster and topic identity, partition 3, expected committed next offset, retained bounds, observed membership and time |
+| `DEPLOY#example` | `HOOK#i-0123456789abcdef0#terminate` | Hook attempt identifier, observed wait state, deadline and last heartbeat. No token |
 | `OP#example#deploy-r0042-01` | `WORK#root#1` | Function, canonical invocation bytes, name, ARN, phase, progress and outcome |
 | `OP#example#deploy-r0042-01` | `ACTION#stage-001` | Immutable action intent, expected identity, generation, attempt, deadline, service IDs and observed disposition |
 
 Use one row per work attempt and external action. Avoid a growing array of commands on the parent. A stable action ID identifies one intended effect. A later observation uses a new ID. Reserve an action ID for one target only.
 
+### Partition access
+
+- Restrict table access by [DynamoDB leading partition keys](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/specifying-conditions.html). A sort-key prefix is not an IAM boundary. Deny unscoped scans, index reads, streams, batch or transactional paths that bypass the boundary. Treat all of `DEPLOY#example` as host-readable, non-secret coordination state. Only controller roles mutate it. Permit bootstrap to make consistent `GetItem` calls for the approved deployment and release partitions, including `PENDING`, `ROUTES`, `LOCK#…`, its intent and its assigned permit. Never grant the host direct ledger writes or access to `OP#…`.
+- The registration handler alone inserts `REV#r0042` with `attribute_not_exists(pk)`. Accept a duplicate only after comparing the complete immutable record. Neither publishers nor hosts receive table mutation permissions. The controller records a host receipt only after checking the individual SSM invocation and expected action. Insert conditionally, compare duplicates and reject contradictory observations. A receipt cannot grant a permit, renew a lease or authorise a release.
+- Store lifecycle tokens outside these readable partitions in a sealed lookup keyed by the verified hook attempt. Only the privileged hook handler may resolve them to heartbeat or complete that attempt. Use encryption with a dedicated access policy. Keep tokens out of receipts, workflow inputs, checkpoint results, ordinary logs and failure messages. Restrict and encrypt raw event delivery and its failure channel. Reconcile by attempt reference.
+
 ### Acquire, renew and release
 
 Acquire rollout, then host, then volume when more than one is required. A child receives the parent's generation and cannot reacquire that lease. A standalone termination or storage recovery creates its own operation. A real termination supersedes maintenance only after the maintenance actions are fenced. Continue heartbeats during conflict resolution. Independent WAL growth does not require a rollout lease.
+
+Keep the host lock out of background pressure checks and EBS polling. Yield elective, low-pressure inspection and maintenance to termination, recovery or an urgent extension. Queue pending host mutations by priority and then original request time. Service the oldest safe pending growth before beginning another elective batch. During a long drain the controller holding the host lease must either perform the verified filesystem step under that lease and the current volume lease or reach a safe handoff point and yield. Recheck pressure every minute and page on missed progress, conflicting detach or insufficient runway. Never break a live lock to speed up growth.
 
 The following `UpdateCommand` input illustrates host acquisition at Unix second `1797724800`. Reusing a released row increments its generation. With previous generation 17 the caller reads `Attributes.generation = 18`.
 
@@ -142,9 +157,11 @@ Store Unix seconds as numbers. Use a 180-second lease with renewal at least once
 
 | Transition | Condition expression | Update expression |
 | --- | --- | --- |
-| Renew | `#owner = :op AND #gen = :g AND #exp > :now AND #exp < :until` | `SET #exp = :until` |
-| Release after all actions settle | `#owner = :op AND #gen = :g AND #exp > :now` | `REMOVE #owner, #exp` |
+| Renew | `#owner = :op AND #gen = :g AND #exp = :before AND #exp > :now AND #exp < :until` | `SET #exp = :until` |
+| Release after all actions settle | `#owner = :op AND #gen = :g AND #exp = :before AND #exp > :now` | `REMOVE #owner, #exp` |
 | Take over a proven stopped writer | `#owner = :old AND #gen = :oldG AND #exp = :oldExpiry AND #exp <= :now` | `SET #owner = :op, #gen = #gen + :one, #exp = :until` |
+
+Persist `:before`, `:until` and the attempt for each renewal. On a lost response or failed condition, strongly read the lease. Adopt an already renewed expiry at or beyond `:until` only for the same live owner, attempt and generation. Retry the unchanged mutation only while the exact prior expiry is live. For release, transact the lease change with a durable release receipt for that key, operation, attempt and generation. Adopt that receipt even if a successor now holds the lease. Without it, reconcile an absent owner or changed generation and never clear a successor's lock.
 
 Expiry alone never permits takeover. Confirm the previous execution is stopped or irreversibly fenced, inspect outstanding commands and external effects, and persist recovery proof. Use a transaction that checks that proof and updates the lease against the exact observed values. A failed comparison forces a new read. A live writer, conflicting attachment or ambiguous in-flight mutation leaves the resource blocked. A resumed old attempt cannot use a newer generation belonging to the same operation.
 
@@ -181,7 +198,36 @@ Action Update condition  #phase = :from AND #try = :attempt AND #hg = :hostGener
 Action Update expression SET #phase = :to, #result = :sanitizedResult
 ```
 
-Transition `PREPARED → ISSUING` under the same checks **before** the API call. A fenced attempt seeing `ISSUING` must reconcile before another call. Save the returned service ID and advance to `OBSERVING`. Move to `VERIFIED` only with independent evidence. Use `BLOCKED` for ambiguous effects and `FAILED` for proven failures. Include the equivalent volume generation check for storage actions. A new attempt must not repurpose an old record to authorise a different effect.
+Transition `PREPARED → ISSUING` under the same checks **before** the API call. For a host action, write its `INTENT#…` projection in the same transaction and change or close that projection atomically on every subsequent transition. Include only the verb, bound identifiers, generations, approved parameters, phase, applicable permit IDs and deadline. A fenced attempt seeing `ISSUING` must reconcile before another call. Save the returned service ID and advance to `OBSERVING`. Move to `VERIFIED` only with independent evidence. Use `BLOCKED` for ambiguous effects and `FAILED` for proven failures. Include the equivalent volume generation check for storage actions. A new attempt must not repurpose an old record to authorise a different effect.
+
+## Start permits and route changes
+
+Apply this gate to **every** Collector and forwarder start. Launch hooks, reboot, process failure, Standby activation, rollback, scale-out and isolated replay all use it. No implicit restart is allowed. A committed revision, a previous successful start or the absence of `PENDING` grants no permission to start.
+
+1. The controller handling the launch, host operation or recovery owns the host lease. On an unexpected exit the minute reconciler initiates inspection. The host prepares the unit without opening a queue, joining Kafka or accepting traffic. A fenced `inspect` returns its boot ID, one-use local challenge, unit, intended revision, effective routes, storage identity and any previous process. Persist the challenge on that boot under the privileged local action lock. Resolve an existing unit slot before issuing another permit.
+2. Read `ROUTES` and `PENDING` consistently. Check the active reference, authorised role and revision, current host and any rollout or volume leases, exact rendered routes and allowed ingress flags. Check the [WAL opening rules](#wal-open-and-replay) and [ClickHouse startup guard](../deployment/ubuntu.md#service-ordering) before admitting a writer. An old SSM boot with incompatible flags or delivery paths stays isolated. Never silently relabel the old graph as the new revision.
+3. Register **before** the host can start. Use one `TransactWriteItems` to check the observed route generation and phase, the observed pending operation and generation or its absence, applicable leases and authorised work phase. Insert the permit and reserve its unit slot with conditional puts. Under a WAL lease, conditionally advance its disposition to `OPEN` for the Collector in this same transaction. Record the source and eligible queues for replay. Bind the permit ID into the host's action projection or the launch preparation record.
+
+   ```text
+   ROUTES ConditionCheck   #rg = :observedRouteGeneration AND #phase = :observedPhase
+   PENDING if present      #op = :op AND #gen = :rolloutGeneration
+   PENDING if absent       attribute_not_exists(pk)
+   START Put               attribute_not_exists(pk)
+   SLOT Put                attribute_not_exists(pk)
+   WAL Update condition    #disposition = :expected AND #owner = :writer AND #uuid = :uuid
+   WAL Update expression   SET #disposition = :open, #startId = :startId
+   ```
+
+   Select one `PENDING` condition matching the observed state. Never accept either state in the same request. Here `#rg` means `routeGeneration`. Bind `:expected` only to an eligible opening state. A conflicting transaction requires a full re-evaluation. On a lost reply read the exact permit, slot and WAL row before doing anything else.
+4. The controller publishes a non-secret permit with `state = STARTING`, `instanceId`, `unit`, `startId`, `bootId`, `challenge`, `operationId`, `hostGeneration`, `routeGeneration`, revision, approved graph digest, route set, applicable volume identity and an absolute 120-second start deadline. During launch, preparation polls the assigned slot and permit every 5 seconds. The launch observer issues inspection as soon as SSM is online, keeps hook heartbeats independent and blocks on failure within the 10-minute registration budget. Do not wait for the service to be healthy before issuing its permit.
+5. Immediately before exec the [host helper](../deployment/ubuntu.md#service-ordering) checks the live permit, slot, current generation, route set and ownership, then durably consumes the local challenge once. Confirm the actual boot, systemd invocation, process, graph and listeners by a fresh inspection. Require the corresponding broker evidence for a joined group. Conditionally move `STARTING → RUNNING` only under that same route generation and matching slot. Release the short operation leases after verification. Keep the slot until verified exit. A consumed or lost permit cannot start a second process.
+
+### Close a route without racing a join
+
+1. Initialise `ROUTES` before the first launch. Every change to admission policy increments its independent, monotonic `routeGeneration`, even on rollback. When disabling A, the rollout owner transactionally advances this generation and writes `PENDING` with `allowedDestinations = ["main","b"]`. Check the previous route generation and rollout owner. Reject new grants naming A. Hold MSK ingress flag cutover until A has withdrawn. Existing approved processes may still work until their role-specific cutover. Account for traffic from these processes until they actually stop.
+2. Strongly query every page of `START#` and `SLOT#` in the base deployment partition after the advance. Reconcile old grants against running processes, queued systemd jobs, booting hosts, replay owners, commands and broker membership. Registration either preceded the transaction and is visible, or its condition failed. A grant consumed just before the fence may fork **after** it. A missing member, expired grant, absent SSM response or missing PID at one instant cannot prove abort.
+3. For each obsolete starter, revoke under its slot and require a fresh host acknowledgement under the same local lock. Seal the challenge against reuse, cancel queued starts and prove all affected jobs, child processes and sockets gone. If it started, isolate and perform the role's actual withdrawal. If unreachable, require definitive compute fencing and storage and broker reconciliation. Until proved, keep the slot unresolved and block the change. Record `ABORTED` for proven non-start or `STOPPED` for proven exit and free the matching slot transactionally. Leave `OPEN` WALs uncertain until separately reconciled.
+4. For MSK, require [independent withdrawal proof](#msk-withdrawal-proof) for every disabled group. For EBS, stop affected old writers through their per-host drain and preserve parked queues. Recheck all old slots and the current generation before allowing the new ingress flags or marking cutover complete. A surviving authorised process on an unaffected route must have a verified identity and unchanged effective permissions. Keep the destination closed in permanent `ROUTES` after deleting `PENDING`. On enable, advance the generation to authorise eligible workers first, verify the original offsets and filters, then advance it to permit new ingress assignments. Reconcile racing starts at each transition.
 
 ## Deadlines and retries
 
@@ -192,14 +238,16 @@ Run `withDurableExecution` on Node.js 24. Record absolute deadlines once in the 
 for (let poll = 0; poll < 60; poll += 1) {
   const snapshot = await context.step("observe-command-" + poll, async () =>
     readStatus(work, poll))
-  if (snapshot.disposition === "VERIFIED") return snapshot
   if (snapshot.disposition === "BLOCKED" || snapshot.expired) return block(snapshot)
+  if (snapshot.disposition === "VERIFIED") return snapshot
   await context.wait({ seconds: 5 })
 }
 return block({ reasonCode: "POLL_BUDGET_EXHAUSTED" })
 ```
 
-Here `block` constructs a result. Persist that result in a separate fenced step. Each poll loop must service lease renewals and pending hook heartbeats before the next wait. Use [durable waits](https://docs.aws.amazon.com/durable-execution/sdk-reference/operations/wait/) and do not mix nondurable timers or background promises with the replay loop.
+Here `block` constructs a result. Persist that result in a separate fenced step. Recheck the original deadline before committing success. Each poll loop must service lease renewals and pending hook heartbeats before the next wait. Use [durable waits](https://docs.aws.amazon.com/durable-execution/sdk-reference/operations/wait/) and do not mix nondurable timers or background promises with the replay loop.
+
+The 120-second Lambda invocation budget covers one bounded slice of the durable execution. Check remaining runtime inside each new step. Budget at most 20 seconds of work in that step and keep 10 seconds for checkpoint and exit. If less than 30 seconds remain, return a recorded yield decision before any effect, wait durably and re-evaluate under a new step name. Split retries, pagination and multi-service observations across steps as needed. Cap a wait at the nearest poll, renewal or heartbeat deadline. A hook owner prioritises its heartbeat before a 20-second step could cross the 30-second cadence. The controller checks long-running SSM, snapshot and broker work in short observations. It never waits synchronously for another function to finish.
 
 | Condition | Required behavior |
 | --- | --- |
@@ -213,25 +261,28 @@ Use a 120-second command intent window, a 5-minute observation budget per comman
 
 ## SSM command contract
 
-Use account-owned, version-pinned Command documents with schema 2.2 and one `aws:runShellScript` step named `control`. Each document executes a fixed verb of `/usr/local/sbin/otel-control`. Use typed string parameters, allowlisted values or anchored patterns and [environment interpolation](https://docs.aws.amazon.com/systems-manager/latest/userguide/documents-command-ssm-plugin-reference.html). Interpolate no input into shell source. The [Ubuntu host specification](../deployment/ubuntu.md) defines local identity checks, the action journal and systemd behavior.
+Use immutable, account-owned Command documents with schema 2.2 and one `aws:runShellScript` step named `control`. Each document executes a fixed verb of `/usr/local/sbin/otel-control`. Use typed string parameters, allowlisted values or anchored patterns and [environment interpolation](https://docs.aws.amazon.com/systems-manager/latest/userguide/documents-command-ssm-plugin-reference.html). Interpolate no input into shell source. The [Ubuntu host specification](../deployment/ubuntu.md) defines local identity checks, the action journal and systemd behavior.
 
-All documents take `DeploymentId`, `OperationId`, `ActionId`, `HostGeneration` and `ExpectedRevision`. Pass decimal numbers as strings. Volume actions also require `VolumeId`, `VolumeGeneration` and `FilesystemUuid`. Pin document version `"1"` for this fixture. Resolve the allowed document version from deployment metadata on every new operation.
+All documents take `DeploymentId`, `OperationId`, `ActionId`, `HostGeneration` and `ExpectedRevision`. For initial inspection of a stopped host, the expected revision is the verified staged revision. Require explicit preparation state and report no serving revision. Pass decimal numbers as strings. Volume actions also require `VolumeId`, `VolumeGeneration` and `FilesystemUuid`. The `-v3` suffix identifies this reviewed document release. Each name has exactly one SSM version, `"1"`. IAM authorises a document resource, so a version argument alone cannot constrain the caller. Allow each dispatcher only its exact ARNs from the table and its assigned EC2 targets. Deny update, default-version changes, deletion and recreation of approved names. Publish changes under new immutable names, review the new ARN allowlist and keep required predecessors available until work settles.
 
-| Document | Verb | Extra parameters and success evidence |
+| Exact document ARN | Verb | Extra parameters and success evidence |
 | --- | --- | --- |
-| `otel-example-StageRevision` | `stage` | `Revision`. Verified artifact, compatible renderer, successful validation and unchanged serving release |
-| `otel-example-InspectCollector` | `inspect` | Current process identity, revision, storage or group state, sample time, readiness and local counters |
-| `otel-example-StopCollector` | `stop` | Ledger contains a valid drain decision or MSK withdrawal request. Confirm clean exit and queue or offset disposition |
-| `otel-example-ActivateRevision` | `activate` | `Revision`. Verify staged target, actual serving release and required listeners. Rollback uses a fresh action and the prior target revision |
-| `otel-example-GrowWal` | `grow-wal` | Volume parameters and `TargetGiB`. Check new block size and usable XFS capacity on the same UUID |
-| `otel-example-ReplayWal` | `replay-wal` | Volume parameters. Use the authorised layout and destinations from the recovery record. Verify exclusive replay ownership |
+| `arn:aws:ssm:ap-southeast-2:111122223333:document/otel-example-StageRevision-v3` | `stage` | `Revision`. Verified artifact, compatible renderer, successful validation and unchanged serving release |
+| `arn:aws:ssm:ap-southeast-2:111122223333:document/otel-example-InspectCollector-v3` | `inspect` | Current boot, unit and process identity or preparation challenge, revision, storage or group state, sample time, readiness and local counters |
+| `arn:aws:ssm:ap-southeast-2:111122223333:document/otel-example-StopCollector-v3` | `stop` | Ledger contains a valid drain decision, start cancellation or MSK withdrawal request. Confirm job and process disposition |
+| `arn:aws:ssm:ap-southeast-2:111122223333:document/otel-example-ActivateRevision-v3` | `activate` | `Revision`. Require current start permits, verify staged target, actual serving release and required listeners. Rollback uses a fresh action and permits |
+| `arn:aws:ssm:ap-southeast-2:111122223333:document/otel-example-GrowWal-v3` | `grow-wal` | Volume parameters and `TargetGiB`. Check new block size and usable XFS capacity on the same UUID |
+| `arn:aws:ssm:ap-southeast-2:111122223333:document/otel-example-UnmountWal-v3` | `unmount-wal` | Volume parameters. Require stopped and fenced writer, no holders, verified unmount and persistent restart prohibition |
+| `arn:aws:ssm:ap-southeast-2:111122223333:document/otel-example-ReplayWal-v3` | `replay-wal` | Clone volume parameters. Verify exclusive ownership, authorised layout, destinations and current replay permits |
 
-Example [SendCommand](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_SendCommand.html) input for the first canary follows.
+At registration, verify the deployed content and store its reviewed SHA-256 and SSM's `DescribeDocument` version 1 hash. Require `HashType = Sha256`, the expected owner, one version and exact hash agreement with the approved service digest before dispatch. Send the approved service hash. This synthetic [SendCommand](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_SendCommand.html) example assumes the service hash equals the SHA-256 of the [stage YAML](../deployment/ubuntu.md#ssm-action-boundary) in UTF-8 with LF endings and a final LF. Never substitute an unreviewed service response for a missing approved hash.
 
 ```json
 {
-  "DocumentName": "otel-example-StageRevision",
+  "DocumentName": "arn:aws:ssm:ap-southeast-2:111122223333:document/otel-example-StageRevision-v3",
   "DocumentVersion": "1",
+  "DocumentHashType": "Sha256",
+  "DocumentHash": "af34808cd79da0ce6bf080cf0164299a0a22b7464179d9e069743137553fc8d6",
   "InstanceIds": ["i-0123456789abcdef0"],
   "TimeoutSeconds": 120,
   "MaxConcurrency": "1",
@@ -251,7 +302,7 @@ Example [SendCommand](https://docs.aws.amazon.com/systems-manager/latest/APIRefe
 1. Check the managed node is online and belongs to the intended fleet. Record `ISSUING` and call the API. Save `Command.CommandId`. `TimeoutSeconds` bounds delivery before execution starts. Set a separate plugin execution timeout in the document. The host must reject starts after the intent deadline.
 2. Under the local exclusive action lock, verify the intent, current lease, instance identity, expected release and permitted verb. The matching action must be `ISSUING` or `OBSERVING`. Check the current generation immediately before a side effect. A replay of a completed action returns its journaled result after checking ownership. An interrupted local action requires inspection of the actual installed state.
 3. Call [GetCommandInvocation](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetCommandInvocation.html) for the exact `CommandId`, `InstanceId` and `PluginName = control`. Poll through initial `InvocationDoesNotExist`, `Pending`, `Delayed` or `InProgress` within budget. A nonzero exit code, missing target or any terminal state other than `Success` cannot pass the gate.
-4. Parse a bounded JSON result, validate identities and retain only allowlisted fields. Reject extra output or invalid types without logging raw stdout or stderr. Independently inspect the effect before advancement. A sample successful stage response has this shape.
+4. Parse a bounded JSON result, validate identities and retain only allowlisted fields. Reject extra output or invalid types without logging raw stdout or stderr. The controller writes the matching `HOST#…` receipt. Independently inspect the effect before advancement. A sample successful stage response has this shape.
 
 ```json
 {
@@ -288,10 +339,33 @@ Accept only the deployed account, Region, Auto Scaling group, hook and expected 
 1. Verify current wait state through `DescribeAutoScalingInstances` and hook configuration through `DescribeLifecycleHooks`. The dispatcher sends `RecordLifecycleActionHeartbeat` immediately with the matching group, hook and token. Deduplicate by verified hook attempt, not EventBridge event ID. A duplicate must join the existing deadline. A stale token cannot complete a newer action.
 2. Use a 300-second hook timeout. While waiting, target a heartbeat every 30 seconds, require no more than 60 seconds between successes and raise an incident on a missed bound. Dispatch a separate `refreshCollectors` work item with `mode = observe-launch` for each verified `Pending:Wait`, including independent scale-out. This mode services one launch hook and must reject all refresh mutations. For termination, `drainCollector` owns polling. The one-minute discovery pass is a backstop. Never rely on a Lambda checkpoint or SSM command to send an ASG heartbeat.
 3. The discovery pass looks for unmatched wait states even when no event arrives. For verified event loss, bind an observed wait to a fresh hook attempt in the ledger. Use `InstanceId` in place of a missing token only for the verified group, single matching hook and same live wait. A delayed event must join that attempt after validation. If identity remains ambiguous, preserve and alert.
-4. For `otel-example-launch`, verify local bootstrap, observed revision, storage identity and readiness. Call `CompleteLifecycleAction` with `CONTINUE` only when locally ready. Verify subsequent registration separately. On launch failure use `ABANDON`. A launch cannot wait for NLB registration while still in its hook.
-5. For [termination](https://docs.aws.amazon.com/autoscaling/ec2/userguide/lifecycle-hooks-overview.html), confirm both ingress targets completed deregistration, including the 180-second connection retirement window. Under the host lease, observe no active ingress sockets. Start the 900-second local gate once and capture three fresh `inspect` samples at least 10 seconds apart. Preserve process, release and queue identity across the window. Require unchanged accepted counts, zero queued and in-flight work on every remaining route and no new send failures, enqueue failures or drops. Invalidate a window on any missing expected series or restart.
-6. Record a conditional `STOP_ALLOWED` decision with the observed process identity, evidence times, permitted parked queues and generation. Preserve A's queue inventory on this change. Revalidate at the host before `stop`. After the gate passes allow 90 seconds for clean exit. Confirm process death and storage disposition before `CONTINUE`. For MSK egress replace the ingress gate with [consumer withdrawal and reassignment](../deployment/rollouts.md#shared-drain-gate). Do not require an idle live Kafka stream.
+4. For `otel-example-launch`, complete [WAL enrolment](../deployment/ubuntu.md#verify-the-nitro-disk-before-mounting) in EBS mode and [start registration](#start-permits-and-route-changes) in all modes. Verify local bootstrap, observed revision, storage identity, required delivery guards and readiness. Call `CompleteLifecycleAction` with `CONTINUE` only when locally ready. Verify subsequent registration separately. On launch failure use `ABANDON` and reconcile any outstanding starts and retained storage. A launch cannot wait for NLB registration while still in its hook.
+5. For [termination](https://docs.aws.amazon.com/autoscaling/ec2/userguide/lifecycle-hooks-overview.html), confirm both ingress targets completed deregistration, including the 180-second connection retirement window. Under the host lease, observe no active ingress connections on 4317 and 4318, excluding `LISTEN` and `TIME_WAIT`. Start the 900-second local gate once and capture three fresh `inspect` samples at least 10 seconds apart. Preserve process, release and queue identity across the window. Require unchanged accepted counts, zero queued and in-flight work on every remaining route and no new send failures, enqueue failures or drops. Invalidate a window on any missing expected series or restart. For MSK ingress a request timeout can leave an outstanding producer call. Require independent evidence of settled synchronous production. An unresolved call blocks the gate even after client cancellation or loss of its socket.
+6. Record a conditional `STOP_ALLOWED` decision with the observed process identity, evidence times, permitted parked queues and generation. Preserve A's queue inventory on this change. Revalidate at the host before `stop`. After the ingress gate passes allow 90 seconds for clean exit. Confirm process death and storage disposition before `CONTINUE`. For MSK egress replace steps 5 and 6 with [consumer withdrawal and reassignment](#msk-withdrawal-proof).
 7. On a failed termination gate block the parent, suspend the `InstanceRefresh` process if active, persist the unresolved WAL or offsets and use `ABANDON` with [retention enabled](https://docs.aws.amazon.com/autoscaling/ec2/userguide/configure-instance-retention.html). Verify the resulting retained state. Alert even if AWS independently reports a successful refresh. On Standby maintenance there is no hook. Keep the old healthy release or isolate the unsafe host.
+
+### Independent retention watchdog
+
+Run the Automation reconciler on hook and refresh events and an unconditional one-minute schedule, independently of the worker holding the hook. Compare every current and recent termination with ASG membership, retained instances, hook deadlines, maximum heartbeat gap, durable status, drain and unmount receipts, WAL attachment and group handoff. Include retained instances removed from active fleet inventory. Verify retention settings at every hook. Missing worker, missed heartbeats, missing evidence, an unresolved backlog on a departing host or any retained host raises an incident. Persist a release block and request `SuspendProcesses` for `InstanceRefresh` if active. Confirm actual suspension and reconcile replacements that already started. Do not issue an independent success acknowledgement.
+
+Before each controller advance, at checkpoints, through bake and after apparent success, reconcile **all** old members, including failed candidates and rollback hosts. Require a verified disposition for each queue or offset. Only explicitly parked, protected data may remain pending without blocking. Suspension is best effort. AWS can begin another replacement first. Preserve that member through the same hook procedure. Keep promotion blocked until the operator reconciles the incident and authorises resumption.
+
+### Initialise idle Kafka partitions
+
+1. Before the first join, close start permits for that group. Require an authorised creation record proving each group and partition is genuinely new. Under the deployment lease record cluster, topic ID, partition, group, approved initial **next** offset and operation in its `GROUP#<group-id>#<partition>` row. Use a conditional insert and the independently verified starting boundary, including idle partitions where log start and end are both zero. A missing commit alone cannot prove first use.
+2. Confirm there are no workers, assignments, pending starts or previous commits. For a never-created group require the recorded first-deployment provenance and positive absence checks. A failed lookup or disappearance of an established group blocks the action. For newly added partitions require an explicit expansion approval, an empty group and verified existing positions. Never include any established partition in the write.
+3. The controller uses a dedicated one-time bootstrap principal to issue the equivalent of [Kafka Admin alterConsumerGroupOffsets](https://kafka.apache.org/40/javadoc/org/apache/kafka/clients/admin/Admin.html) for the recorded new partitions only. The monitoring observer has no write authority. Results can be partial. Persist each outcome and have the independent observer read back **every** commit, bound, topic identity and empty membership before the first permit. Adopt an exact verified result on lost response. Block conflicting, incomplete or ambiguous results without repeating writes to successful partitions.
+4. Close the bootstrap authority, fence all pending bootstrap calls and mark the verified positions established. Keep the initial boundary and evidence. A previous commit that expires, vanishes or falls outside retention is an incident. Neither normal startup, replay nor rollback may reset it. Even a partition that has never received a record must now have a verified committed position.
+
+### MSK withdrawal proof
+
+The Automation stack owns a private, read-only Kafka observer (T42). Run it in the broker VPC using verified TLS and a separate IAM session scoped to the registered cluster, groups and topics. Read group membership and assignments, committed next offsets and partition bounds using Kafka `DescribeGroups`, `OffsetFetch` and `ListOffsets`. Never join the group, commit, reset or consume. Use a direct probe at each gate plus scheduled observations once per minute. Missing [lag metrics](https://docs.aws.amazon.com/msk/latest/developerguide/consumer-lag.html) prove nothing about membership.
+
+1. Persist one controller-owned `DEPLOY#example` record per `GROUP#<group-id>#<partition>`, for example `GROUP#example.a.traces#3`. Bind it to the actual cluster, topic identity and signal. Record `expectedNextOffset`, `logStartOffset`, `logEndOffset`, observed member and assignment, observation time and route generation. Use decimal strings and bigint comparisons for 64-bit offsets. Update under a conditional check against the prior value, sample time and route generation. Never move the watermark backwards or adopt an unexplained advance while disabled. Keep the last good value on probe failure.
+2. Before stopping or joining, match all expected partitions and registered process identities. For an existing group require `logStartOffset ≤ expectedNextOffset ≤ committedNextOffset ≤ logEndOffset`. For an intentionally paused group require exact agreement with its frozen committed offset. A missing historical offset, truncated range, unknown member or changed topic stops the operation. Distinguish genuinely new partitions with a recorded initial policy from lost history. Recheck on every assignment change. A polling observer can miss a reset during a rebalance. Require a [verified client-side assignment guard](../specifications/durability.md#commit-and-resume) before claiming that unexpected resets cannot occur.
+3. Start one 900-second egress deadline before graceful receiver withdrawal. Allow up to 90 seconds for a clean process exit **within** that deadline. Record affected assignments and verify calls have completed or cancelled, no old workers remain, and unresolved records remain replayable from their committed position. An independent partition worker can outlive a revoke deadline while another owner receives the partition. Treat a receiver drain or revoke timeout, lost assignment with unresolved calls, uncertain commit or unverified exit as `BLOCKED`, even on exit code zero. Never infer successful drain from reassignment, group emptiness or later progress alone. Require tested evidence from the pinned build or block qualification.
+4. Take two direct, stable broker observations at least 10 seconds apart, checking current ownership and route generation between them. Require the latest no older than 15 seconds at acceptance. For an active group require the departing process absent, each partition assigned once to a healthy permitted peer and progress where work remains. For a deliberately disabled group require `EMPTY`, no members, no assignments and unchanged committed positions for every partition across both reads. Freeze these positions before admitting new flags. Recheck the start registry for unresolved starters. A rebalancing group needs a new observation window within the original deadline.
+5. On timeout preserve the assignment and offset evidence and block the release. Reconcile possible duplicate delivery, expired records and any gap with the [delivery ledger](../testing/strategy.md#measure-delivery). A later healthy observation belongs to explicit recovery. Never retroactively mark the timed-out handoff drained.
 
 ## Release sequence
 
@@ -326,13 +400,38 @@ The `deployConfiguration` controller reads `/otel/example/active` using `GetPara
 }
 ```
 
-Apply the delivery fence to new MSK workers and WAL replay owners before changing ingress. Verify A's consumer groups have no active members before marking newly admitted records off. For enabling a route, prepare the permitted workers with the same group offsets and routing filters first. A pending SSM rollout never changes the launch template. Reconcile hosts that booted the old active revision during the change.
+Apply the [route change transaction](#close-a-route-without-racing-a-join) and reconcile all starters before changing ingress. Verify A's consumer groups have no active members before marking newly admitted records off. For enabling a route, prepare the permitted workers with the same group offsets and routing filters first. A pending SSM rollout never changes the launch template. Reconcile hosts that booted the old active revision during the change.
+
+### MSK fleet selection
+
+The preceding `fleets` object covers EBS only. For MSK, require both roles in the same pending operation. This is an example SSM replacement for the entire `fleets` value. Keep the effective phase, selected revision, variant digest, observed member set and per-role progress in the controller record. Only enable a native override for the intended numbered template of the role being changed.
+
+```json
+{
+  "ingress": {
+    "asgName": "otel-example-ingress",
+    "launchTemplateId": "lt-0123456789abcdef0",
+    "launchTemplateVersion": "11",
+    "overrideEnabled": false
+  },
+  "egress": {
+    "asgName": "otel-example-egress",
+    "launchTemplateId": "lt-0fedcba9876543210",
+    "launchTemplateVersion": "11",
+    "overrideEnabled": false
+  }
+}
+```
+
+Resolve the exact approved role variant for the current A and B permissions from the immutable manifest. Check its own digest and authorised credential bindings. A missing binding blocks that variant. Never edit a downloaded graph to remove a fenced consumer. During SSM, a host booting the predecessor can use only an approved variant of that predecessor compatible with current policy. Otherwise keep it isolated. Follow the [mixed change and rollback order](../deployment/rollouts.md#mixed-msk-changes) when the same operation removes one route and adds another.
 
 ### SSM sequence for one canary
 
-1. `updateCollectors` acquires host generation 18. Run `stage-001` against `r0041`. On a mismatch, release safely without moving the host. Re-read both target groups, zone capacity and ASG bounds. Require enough residual capacity after one decrement.
+This example targets EBS ingress. Plan any required spare capacity before closing a route, while a launch on the predecessor is still permitted. Include that spare in the release inventory. If a later scale-out cannot boot under the live fence, isolate it and defer the batch.
+
+1. `updateCollectors` acquires host generation 18. Run `stage-001` against `r0041`. On a mismatch, release safely without moving the host. Re-read both target groups, zone capacity and ASG bounds. If a decrement would breach the minimum or required capacity, provision and verify [one temporary unit](../deployment/rollouts.md#ssm-fast-path) first. Defer if that cannot be done safely.
 2. Record pre-change desired capacity. Call `EnterStandby` with the ASG, exactly one instance ID and `ShouldDecrementDesiredCapacity = true`. Save activity IDs and verify `Standby` plus actual deregistration. Inspect simultaneous scaling activities before reconciling capacity.
-3. Call `drainCollector` with the same host lease and a maintenance reason. Check its outcome. If safe, issue `activate-001` with expected `r0041` and target `r0042`. Verify local readiness, the installed revision, unchanged WAL UUID, absence of A's forwarding path and health of B and ClickHouse.
+3. Call `drainCollector` with the same host lease and a maintenance reason. Check its outcome. Require a [safe live WAL](#wal-open-and-replay). A parked source requires a [controlled replacement boot](#replace-a-live-disk-in-standby) before proceeding. Obtain fresh start permits. Issue `activate-001` with expected installed predecessor `r0041` and target `r0042`. Verify local readiness, the installed revision, approved WAL identity, absence of A's forwarding path and health of B and ClickHouse.
 4. Call `ExitStandby` once for the same host. Verify `InService`, both target checks and expected capacity. Check delivery before advancing to a peer. On failure restore the verified predecessor on changed hosts in reverse order using fresh, fenced actions. A failed restoration remains isolated.
 
 ### Native refresh for the same change
@@ -360,13 +459,13 @@ This is an alternative request with a distinct operation ID. Set `strategy = ins
 }
 ```
 
-`refreshCollectors` records `InstanceRefreshId` and polls `DescribeInstanceRefreshes`. Derive the first checkpoint from actual desired capacity and resolve the alarm from the deployed stack. Checkpoint delays are finite. Suspend progression when evidence is missing. Confirm the template, service readiness, successful hook records, no unresolved retained hosts and correct release on every member after bake. Withdraw overrides on rollback. Reconcile the accepted numbered template into CDK deployment inputs.
+AWS documents [100% minimum and 100% maximum](https://docs.aws.amazon.com/autoscaling/ec2/userguide/instance-refresh-overview.html) as the one-at-a-time, launch-before-termination setting. `refreshCollectors` records `InstanceRefreshId` and polls `DescribeInstanceRefreshes`. Derive the first checkpoint from actual desired capacity and resolve the alarm from the deployed stack. Checkpoint delays are finite. Use the [independent watchdog](#independent-retention-watchdog) throughout. Confirm the template, service readiness, successful hook records, no unresolved retained hosts and correct release on every member after bake. Withdraw overrides on rollback. Reconcile the accepted numbered template into CDK deployment inputs.
 
 ### Promotion and rollback
 
 Only the deployment controller may write the active parameter. Require the matching lock, pending record, verified fleet, permitted destinations and original SSM parameter value and version. Record a single `PROMOTING` intent. Execute [PutParameter](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html) with `Name = /otel/example/active`, `Type = String`, compact JSON of `candidate` as `Value` and `Overwrite = true`. Read the parameter back and compare the full reference and returned version. Re-enumerate the fleet and reconcile concurrent launches before removing `PENDING` and releasing the lock transactionally.
 
-Parameter Store offers no expected-version condition on this call. A DynamoDB lease alone cannot stop a stale writer already issuing `PutParameter`. Serialize promotion, prohibit takeover until the previous writer is proven inactive and reconcile any uncertain request before a successor writes. If that cannot be established, keep the deployment blocked. Apply the same rule to rollback. Restore the predecessor only after inspecting hosts, destination fences and recoverable data.
+Parameter Store offers no expected-version condition on this call. A DynamoDB lease alone cannot stop a stale writer already issuing `PutParameter`. Serialize promotion. On takeover, first stop and verify the old execution and fence delayed invocations and retries. Wait at least one full invocation timeout (120 seconds) after the last possible writer start. Reconcile the exact parameter history, version, full value and outstanding request against the recorded intent. Grace expiry alone proves nothing about an in-flight service call. If any writer or result remains ambiguous, block the deployment. Apply the same rule to rollback. Restore the predecessor only after inspecting hosts, destination fences and recoverable data.
 
 ## WAL operations
 
@@ -388,7 +487,27 @@ Use `expandWalVolume` only in EBS mode. A CloudWatch alarm and a scheduled press
 1. `DescribeVolumes` and `DescribeVolumesModifications` establish attachment, size and modification state. Check the rolling modification budget and current quotas. Persist the target before calling `ModifyVolume({VolumeId, Size: 515})`. Save its observed start time and target. If the response is lost, follow the trace below.
 2. On `optimizing` or `completed`, verify the device and mount again. To avoid lock inversion, release the volume-only polling lease at generation 8 after persisting the outstanding modification, then acquire host and volume in order. Re-read the operation, attachment and generation. Bind the new volume generation 9 to the [filesystem action](../deployment/ubuntu.md#example-growth-decision). Other workers must adopt or block on that outstanding modification before making a new decision.
 3. Run `GrowWal` with the verified identity and target. Check unchanged UUID, device size, greater XFS capacity and new CloudWatch measurements. Reconcile to `completed` before allowing another modification. A further 50% step would require 773 GiB here. Page on the cap even after the first successful growth.
-4. `recoverWalVolume` claims the selected isolated replay host and same-zone volume in order. Verify the former owner is fenced and the device is available. Use `AttachVolume`, wait for the exact attachment, inspect the UUID and run `ReplayWal` for eligible queues only. Verify the [recovery evidence](../specifications/durability.md#recovery-ownership) before clean stop, unmount and detach. A parked or uncertain queue remains retained. Recovery cannot format or delete the volume.
+
+### WAL open and replay
+
+Treat the inventory as a write-ahead record of possible opens. A permit sets `OPEN` **before** the first possible writer. Only certified `NEW_EMPTY` or `CLEAN_EMPTY` active disks may start in place. The latter requires positive drain evidence across **every** queue, no parked data, a clean continuously observed stop and unchanged exclusive identity. A crash between grant and confirmation, interrupted reboot, unexplained gap, failed unmount, missing evidence or one parked queue makes the entire source ineligible. Never reopen the sole original to see what is in it.
+
+1. `recoverWalVolume` records the original writer and the [recovery inventory](../specifications/durability.md#recovery-ownership). Under ownership checks, close all permits and ingress. Require process death and `UnmountWal-v3` evidence before normal `DetachVolume`. For an unreachable or hung writer, isolate the instance, escalate for an authorised EC2 stop and verify `stopped` or `terminated` before ordinary detach. Preserve data through the applicable ASG retention procedure. No force-detach, force-kill, format, repair or restart. Wait for the exact source to be `available` with no attachment and prove it cannot reattach or write.
+2. Under the volume lease record a unique preservation intent. Call `CreateSnapshot` with the verified encrypted source ID and operation tags. Record its ID, verify completion, owner and KMS identity. Apply the approved [EBS compliance lock](https://docs.aws.amazon.com/ebs/latest/userguide/snapshot-lock-concepts.html) with no cooling-off period and verify effective lock and expiry. Keep the original detached, protected from deletion and recorded with the immutable snapshot and key. Monitor retention and extend protection before expiry for unresolved data. A lost response requires lookup by intent, source and account. Preserve ambiguous copies and block.
+3. A live host needing service now requires a separately allocated, empty, encrypted gp3 volume. Use the [Standby replacement procedure](#replace-a-live-disk-in-standby) on an isolated managed host or enrol a newly launched host. Keep the predecessor registered. If verification cannot complete, restore capacity separately and leave this host isolated. A parked destination alone never triggers replay.
+4. For eligible recovery, require the [reader and first-insert gates](../specifications/durability.md#recovery-ownership). Select the recovery template, private subnet and restricted security group in the source AZ. Use `RunInstances` with one instance and a stable client token per attempt. Reconcile the instance ID, profile, tags, zone, SSM and absence from ASGs and target groups. Keep the original's exclusive recovery claim in its inventory across short lease handoffs. Never wait for a host lease while holding a volume lease.
+5. Create a fresh encrypted gp3 clone from the locked snapshot in that same AZ, with its own recorded client token. After obtaining its ID, acquire the recovery host lease then source and clone volume leases in sorted order. Verify exclusive recovery ownership, snapshot lineage, AZ, owner, size and key before `AttachVolume`. Verify a single attachment to the recovery instance. Reject a mount of the original, a stale clone or a duplicate UUID on that host. Reconcile inventory and decodability offline on a separate disposable copy. A qualified, untouched replay clone alone may enter `REPLAY_READY`. Its one-use start changes that state to `OPEN`. `ReplayWal-v3` receives the **clone** ID, UUID and generation. Require a current route permit, original compatible reader and only eligible queues.
+6. Reconcile every attempted delivery against the preserved baseline, receipts and unresolved items. Require clean stop, verified unmount and detach. Keep the source, snapshot, failed clones and all evidence until authorised disposition. A failed attempt never restarts its database. Before a fresh clone retry, account for previous effects and unresolved duplicates. A newly empty database alone cannot establish success.
+
+### Replace a live disk in Standby
+
+Use this branch when the same SSM canary must resume with an empty disk after parking data. It requires no new launch template or ASG lifecycle event. The controller continues servicing the parent leases. Each SSM command has its own short intent window. Do not send an activation command and wait inside it for disk preparation.
+
+1. Require verified Standby, deregistration, stopped services, sealed start slots, old boot ID and confirmed preservation of the detached original and locked snapshot. Persist the old volume's claim separately. Under the host lease call `CreateVolume` once with a recorded client token, no snapshot, approved AZ, gp3 capacity, encryption key and deployment tag. Record the new ID and acquire its volume lease. Verify the original remains detached, attach the new disk at the approved mapping, check deletion on termination is disabled and apply the scoped [enrolment tags](../deployment/ubuntu.md#enrol-a-new-active-disk).
+2. Transactionally create `WAL#<new-volume>` in `ENROLLING` and bind `ENROLL#<instance>` to the creation request, mapping, old boot, operation, current generations, staged revision, approved phase and 10-minute registration deadline. Require the existing host lease, volume lease, matching pending operation and no active data-service slots. This is authority for first-time XFS creation and inspection only. It grants **no writer permit**.
+3. Record the reboot intent. The scoped recovery controller issues `RebootInstances` for that isolated instance once. Confirm the same EC2 instance, changed boot ID, SSM online and continuing Standby. On ambiguous response inspect the boot ID and work journal. Do not loop reboots. The host's [preparation oneshot](../deployment/ubuntu.md#enrol-a-new-active-disk) recognises the replacement intent, leaves both data units stopped, checks the new device, journals creation, mounts, configures monitoring and restages the approved target. It cannot start the predecessor or the candidate by itself.
+4. Run a fresh `inspect` after the boot. Match its receipt to this boot, serial, new ID, mounted XFS UUID, size and empty creation journal. Verify the EC2 mapping and independently read fresh disk measurements emitted **after** the new mount under its complete dimensions. Record the sample times and alarm mapping. Under the same generations and boot identity, conditionally bind UUID, receipt and metric evidence, transition `ENROLLING → NEW_EMPTY` and close the enrolment intent. On any uncertainty block without formatting again.
+5. Only now request a [first-writer permit](#start-permits-and-route-changes). Its transaction moves `NEW_EMPTY → OPEN`. Use a fresh fenced activation for the staged revision and verify readiness before leaving Standby. No measurement, receipt or `NEW_EMPTY` transition can itself start the service.
 
 ## Lost response traces
 

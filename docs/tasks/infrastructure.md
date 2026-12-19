@@ -32,7 +32,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 **Separate roles, keys and credential access** · [Focused instructions](T09.md)
 
-- **Prerequisites** — [T05](foundation.md#t05), [T07](infrastructure.md#t07)
+- **Prerequisites** — [T05](foundation.md#t05), [T07](infrastructure.md#t07), [T10](infrastructure.md#t10), [T20](data-plane.md#t20)
 - **Requirements** — [R05](../requirements/traceability.md#r05)
 - **Contracts** — [controls](../security/controls.md)
 - **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V06](../testing/scenarios.md#v06-credentials-and-redaction), [V19](../testing/scenarios.md#v19-live-network-and-access-controls)
@@ -44,12 +44,12 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 **Publish immutable revisions and recovery inventory** · [Focused instructions](T10.md)
 
-- **Prerequisites** — [T05](foundation.md#t05), [T09](infrastructure.md#t09)
+- **Prerequisites** — [T05](foundation.md#t05), [T07](infrastructure.md#t07)
 - **Requirements** — [R02](../requirements/traceability.md#r02), [R05](../requirements/traceability.md#r05), [R18](../requirements/traceability.md#r18)
 - **Contracts** — [configuration](../specifications/configuration.md), [controls](../security/controls.md), [workflows](../automation/workflows.md)
 - **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V06](../testing/scenarios.md#v06-credentials-and-redaction), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work)
 
-- [ ] Define encrypted S3 artifact versions, manifests, active parameter and protected DynamoDB operation and inventory records. Validate object identity, renderer compatibility and predecessor.
+- [ ] Define storage keys, encrypted S3 artifact versions, manifests, active parameter and protected DynamoDB operation and inventory records. Validate object identity, renderer compatibility and predecessor.
 - [ ] Reject a modified artifact and stale release. Restore a prior manifest by version. No secret, raw telemetry or rendered credential appears in the artifact or history.
 
 ## T11
@@ -62,7 +62,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Verification** — [V11](../testing/scenarios.md#v11-ubuntu-bootstrap-and-volume-identity), [V20](../testing/scenarios.md#v20-live-ebs-recovery)
 
 - [ ] Resolve and pin a Canonical 24.04 AMI. Verify SSM, install CloudWatch Agent and XFS tools, restrict service accounts, order systemd units and enforce the role-specific mount gate.
-- [ ] The VM boots repeatedly without duplicate agents. Wrong, missing and already populated devices remain intact. A failed mount prevents WAL traffic and writes to root.
+- [ ] Own the pinned host runtime, `otel-control` dispatch contract, UID protections, readiness service and every-start permit check. Close on repeated synthetic boot, disk and mount failure tests. T33 owns actual VM restart and wrong-device evidence.
 
 ## T12
 

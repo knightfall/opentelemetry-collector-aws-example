@@ -22,7 +22,9 @@ For release `r0041`, the host prepares `/run/otelcol/r0041/collector.yaml` and a
 | `OTEL_WAL_DIRECTORY` | EBS | Exactly `/var/lib/otelcol/wal` after verifying the data volume, filesystem UUID and writable mount |
 | `CLICKHOUSE_USERNAME`, `CLICKHOUSE_PASSWORD` | EBS and MSK egress | Host-resolved `username` and `password` from `exporters.clickhouse.secretArn` |
 
-Every host exposes Collector liveness at `http://127.0.0.1:13133/healthz` and [internal metrics](https://opentelemetry.io/docs/collector/internal-telemetry/) at `http://127.0.0.1:8888/metrics`. The separate readiness service answers the NLB on the private interface at port 13134 and path `/readyz`. It checks the local role, revision, listeners and required storage. An upstream outage with a usable buffer must not trigger a fleet replacement. Keep all three ports inaccessible to producers.
+Every host exposes Collector liveness at `http://127.0.0.1:13133/healthz` and [internal metrics](https://opentelemetry.io/docs/collector/internal-telemetry/) at `http://127.0.0.1:8888/metrics`. Each active forwarder exposes its own metrics at `http://127.0.0.1:8889/metrics`. The separate ingress readiness service answers the NLB on the private interface at port 13134 and path `/readyz`. It checks the local role, revision, listeners and required storage. An upstream outage with a usable buffer must not trigger a fleet replacement. Keep these ports inaccessible to producers.
+
+For both ClickHouse writers resolve the approved destination trust bundle into the verified host CA file at `/etc/ssl/certs/ca-certificates.crt` before activation. Replace the endpoint hostname and TLS verification name together. Keep `connection_params.secure` as the string `"true"`. Reject arbitrary DSN options. Apply the [TLS tests and startup gate](collector.md#clickhouse) even when configuration validation passes. Both ingress configurations accept identity and gzip HTTP bodies, with a 4 MiB [decoded limit](collector.md#ingress-protocol).
 
 The [restricted forwarding service](collector.md#forwarding-boundary) terminates the local HTTP hop on ports 14318 and 14319. It resolves A's SSM SecureString URL or B's HTTPS base and Secrets Manager header map. Only the enabled listener's service may read its credentials. Neither secret is an input to the Collector. For A, a POST to `http://127.0.0.1:14318/v1/logs` becomes a verified HTTPS request with `/v1/logs` appended to the authorized base path before its query. For B, the same signal on port 14319 goes to B's path with B's headers. Reject redirects and preserve retry and partial-success semantics.
 
@@ -67,6 +69,7 @@ receivers:
           min_version: "1.2"
         include_metadata: false
         max_request_body_size: 4194304
+        compression_algorithms: ["", gzip]
 
 processors:
   memory_limiter:
@@ -77,7 +80,12 @@ processors:
 exporters:
   clickhouse/main:
     endpoint: tcp://clickhouse.example.invalid:9440
+    connection_params:
+      secure: "true"
     tls:
+      ca_file: /etc/ssl/certs/ca-certificates.crt
+      server_name_override: clickhouse.example.invalid
+      min_version: "1.2"
       insecure: false
       insecure_skip_verify: false
     username: "${env:CLICKHOUSE_USERNAME}"
@@ -190,11 +198,20 @@ service:
 
 The [ClickHouse exporter](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/v0.167.0/exporter/clickhouseexporter) expects the `otel` database and all mapped tables to exist. Require verified TLS on the native TCP connection. Test retrieval of known IDs and metric values from a real server. Neither table existence nor grants can be verified by parsing YAML.
 
+## EBS recovery
+
+Derive the recovery file from the **original queue-compatible EBS configuration** and record its own digest. Require [the recovery gate](durability.md#recovery-ownership), a verified same-AZ clone and a controller permit for the exact queue set. Never point the process at an uncertain, parked or nonempty original.
+
+1. Mount only the verified clone at `/var/lib/otelcol/wal`. Verify UID and GID `981:981` and mode `0700` on the mount root. Preserve all file paths and the complete `file_storage/wal` definition. Keep both service extensions and local telemetry.
+2. Replace the **entire** `receivers` map with `{otlp: {protocols: {http: {endpoint: "127.0.0.1:14320", include_metadata: false, max_request_body_size: 4194304, compression_algorithms: ["", gzip]}}}}`. Remove all ingress IP, certificate and key inputs. Configure no senders, deny local connections to this port and exclude this host from ASGs and target groups. The receiver only instantiates the pipelines.
+3. For each original signal pipeline, retain the intersection of its original exporter list, the inventoried pending queues approved for this attempt and the currently authorized routes. Preserve signal, pipeline and exporter IDs, ordering, memory limiter and queue settings. Drop pipelines with empty intersections and remove all unreferenced exporters. If nothing remains, do not start. Resolve only the credentials and local listeners for the surviving identities. Require the [first-insert guard](collector.md#startup-and-replay-gate) for any ClickHouse work.
+4. For example, replaying only a parked A log queue after `r0043` keeps just `logs` with `receivers: [otlp]`, `processors: [memory_limiter]` and `exporters: [otlp_http/a]`. Retain only `otlp_http/a` unchanged and A's listener on 14318. Validate the result before any authorized replay. Stop on changed ownership, incompatible metadata, unknown outcome or withdrawn permission.
+
 ## MSK ingress
 
 The [Kafka exporter](https://pkg.go.dev/github.com/open-telemetry/opentelemetry-collector-contrib/exporter/kafkaexporter@v0.167.0) writes each signal to one topic. Create the three topics first with replication factor three, minimum in-sync replicas two and the agreed retention settings. Replace the broker list with the cluster's private IAM bootstrap addresses. The 4 MiB intake limit leaves example headroom below the 5 MiB producer limit. Configure [topic, broker, replication and client limits](../architecture/cdk-contract.md#msk-topic-fixture) for the encoded record and batch overhead, then test the boundary.
 
-The sender sees a failed synchronous call if the required replicas cannot acknowledge. The Collector's asynchronous queue and helper retry loop are disabled on this hop. The Kafka client can retry within its request budget. Require retry-capable senders and allow more time than the producer timeout for the complete OTLP call. Pin the two route values as strings even when one is zero.
+The Collector's asynchronous queue and helper retry loop are disabled on this hop. The Kafka client can retry beyond the five-second broker request timeout. The example limits buffered records to 32 per producer client. Separately [bound admission](durability.md#one-write-path-per-signal) and pause on uncertain writes. Pin both route values as strings even when one is zero.
 
 ```yaml
 # r0041 — MSK ingress with A and B eligible on every record
@@ -226,6 +243,7 @@ receivers:
           min_version: "1.2"
         include_metadata: false
         max_request_body_size: 4194304
+        compression_algorithms: ["", gzip]
 
 processors:
   memory_limiter:
@@ -260,6 +278,7 @@ exporters:
       required_acks: -1
       allow_auto_topic_creation: false
       max_message_bytes: 5242880
+      flush_max_messages: 32
     timeout: 5s
     sending_queue:
       enabled: false
@@ -305,7 +324,9 @@ One worker can receive assignments for any of the nine groups. The YAML merge ke
 | `example.metrics` | `example.main.metrics` | `example.a.metrics` | `example.b.metrics` |
 | `example.logs` | `example.main.logs` | `example.a.logs` | `example.b.logs` |
 
-Each [receiver](https://pkg.go.dev/github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kafkareceiver@v0.167.0) processes one record at a time per partition. Independent workers need automatic commits. Only marked progress may be committed. A successful synchronous sink call or an intentional filter exclusion permits marking. A crash before the next commit can repeat delivery. The [filters](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/v0.167.0/processor/filterprocessor) read the Kafka metadata in resource context before any records can be combined. The operator must verify the previous group position before allowing a restart with `initial_offset: earliest`.
+Each [receiver](https://pkg.go.dev/github.com/open-telemetry/opentelemetry-collector-contrib/receiver/kafkareceiver@v0.167.0) processes one record at a time per partition. Independent workers need automatic commits. Only marked progress may be committed. A successful synchronous sink call or a validated `"0"` exclusion permits marking. A crash before the next commit can repeat delivery. The [offset gate](durability.md#commit-and-resume) also covers reassignment because `initial_offset: earliest` can reset invalid positions.
+
+Each optional pipeline validates its own route flag before filtering. On missing, multiple or invalid values the transform deliberately calls [`ParseJSON` on a fixed invalid literal](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.167.0/pkg/ottl/ottlfuncs/func_parse_json.go#L96-L112). The error propagates without exporting data or writing an attribute. Valid inputs never execute that statement. The filter then excludes only `"0"`. Recheck these exact expressions on every upgrade and verify [raw header integrity](durability.md#route-at-ingestion).
 
 ```yaml
 # r0041 — MSK egress with ClickHouse, A and B
@@ -348,7 +369,7 @@ receivers:
       enabled: true
       initial_interval: 1s
       max_interval: 5s
-      max_elapsed_time: 30s
+      max_elapsed_time: 0s
     header_extraction:
       extract_headers: false
     max_fetch_size: 8388608
@@ -392,7 +413,7 @@ receivers:
       enabled: true
       initial_interval: 1s
       max_interval: 5s
-      max_elapsed_time: 30s
+      max_elapsed_time: 0s
     header_extraction:
       extract_headers: false
     max_fetch_size: 8388608
@@ -436,7 +457,7 @@ receivers:
       enabled: true
       initial_interval: 1s
       max_interval: 5s
-      max_elapsed_time: 30s
+      max_elapsed_time: 0s
     header_extraction:
       extract_headers: false
     max_fetch_size: 8388608
@@ -452,33 +473,58 @@ processors:
     check_interval: 1s
     limit_mib: 2048
     spike_limit_mib: 512
+  transform/validate_a:
+    error_mode: propagate
+    trace_statements: &validate_a
+      - context: resource
+        statements:
+          - >-
+            set(resource.cache["invalid_route"], ParseJSON("invalid_route_a"))
+            where otelcol.client.metadata["otelcol.route.a"] == nil or
+            Len(otelcol.client.metadata["otelcol.route.a"]) != 1 or
+            (otelcol.client.metadata["otelcol.route.a"][0] != "0" and
+            otelcol.client.metadata["otelcol.route.a"][0] != "1")
+    metric_statements: *validate_a
+    log_statements: *validate_a
   filter/route_a:
     error_mode: propagate
     trace_conditions: &route_a
       - context: resource
         conditions:
-          - >-
-            otelcol.client.metadata["otelcol.route.a"] == nil or
-            Len(otelcol.client.metadata["otelcol.route.a"]) != 1 or
-            otelcol.client.metadata["otelcol.route.a"][0] != "1"
+          - 'otelcol.client.metadata["otelcol.route.a"][0] == "0"'
     metric_conditions: *route_a
     log_conditions: *route_a
+  transform/validate_b:
+    error_mode: propagate
+    trace_statements: &validate_b
+      - context: resource
+        statements:
+          - >-
+            set(resource.cache["invalid_route"], ParseJSON("invalid_route_b"))
+            where otelcol.client.metadata["otelcol.route.b"] == nil or
+            Len(otelcol.client.metadata["otelcol.route.b"]) != 1 or
+            (otelcol.client.metadata["otelcol.route.b"][0] != "0" and
+            otelcol.client.metadata["otelcol.route.b"][0] != "1")
+    metric_statements: *validate_b
+    log_statements: *validate_b
   filter/route_b:
     error_mode: propagate
     trace_conditions: &route_b
       - context: resource
         conditions:
-          - >-
-            otelcol.client.metadata["otelcol.route.b"] == nil or
-            Len(otelcol.client.metadata["otelcol.route.b"]) != 1 or
-            otelcol.client.metadata["otelcol.route.b"][0] != "1"
+          - 'otelcol.client.metadata["otelcol.route.b"][0] == "0"'
     metric_conditions: *route_b
     log_conditions: *route_b
 
 exporters:
   clickhouse/main:
     endpoint: tcp://clickhouse.example.invalid:9440
+    connection_params:
+      secure: "true"
     tls:
+      ca_file: /etc/ssl/certs/ca-certificates.crt
+      server_name_override: clickhouse.example.invalid
+      min_version: "1.2"
       insecure: false
       insecure_skip_verify: false
     username: "${env:CLICKHOUSE_USERNAME}"
@@ -539,11 +585,11 @@ service:
       exporters: [clickhouse/main]
     traces/a:
       receivers: [kafka/a_traces]
-      processors: [memory_limiter, filter/route_a]
+      processors: [memory_limiter, transform/validate_a, filter/route_a]
       exporters: [otlp_http/a]
     traces/b:
       receivers: [kafka/b_traces]
-      processors: [memory_limiter, filter/route_b]
+      processors: [memory_limiter, transform/validate_b, filter/route_b]
       exporters: [otlp_http/b]
     metrics/main:
       receivers: [kafka/main_metrics]
@@ -551,11 +597,11 @@ service:
       exporters: [clickhouse/main]
     metrics/a:
       receivers: [kafka/a_metrics]
-      processors: [memory_limiter, filter/route_a]
+      processors: [memory_limiter, transform/validate_a, filter/route_a]
       exporters: [otlp_http/a]
     metrics/b:
       receivers: [kafka/b_metrics]
-      processors: [memory_limiter, filter/route_b]
+      processors: [memory_limiter, transform/validate_b, filter/route_b]
       exporters: [otlp_http/b]
     logs/main:
       receivers: [kafka/main_logs]
@@ -563,19 +609,21 @@ service:
       exporters: [clickhouse/main]
     logs/a:
       receivers: [kafka/a_logs]
-      processors: [memory_limiter, filter/route_a]
+      processors: [memory_limiter, transform/validate_a, filter/route_a]
       exporters: [otlp_http/a]
     logs/b:
       receivers: [kafka/b_logs]
-      processors: [memory_limiter, filter/route_b]
+      processors: [memory_limiter, transform/validate_b, filter/route_b]
       exporters: [otlp_http/b]
 ```
 
-The disabled exporter retry loops keep each sink attempt bounded. The receiver backs off retryable failures and keeps the unsuccessful record unmarked. A permanent failure can block its partition. Test this with an unavailable sink and a healthy partition on the same worker. Monitor broker offsets, expired data and partial rejections using the [delivery contract](durability.md#commit-and-resume).
+Exporter helper retries are disabled. The receiver backs off transient failures without an elapsed limit while assigned and keeps the unsuccessful record unmarked. A permanent failure can block its partition. Test a 90-second retryable outage with a healthy partition on the same worker. Monitor broker offsets, expired data and partial rejections using the [delivery contract](durability.md#commit-and-resume). Synchronous inserts also require the [small-request throughput checks](collector.md#clickhouse).
 
 ## Rendering switch changes
 
 The same resolver runs for a normal refresh and the SSM fast path. A change is structural. Setting an endpoint to an empty string would leave an active component and can invalidate the configuration.
+
+For the fully provisioned fixture pre-render MSK egress variants `00`, `10`, `01` and `11` in A,B order. Give each a separate immutable object version and digest in the [release manifest](release-example.md). At startup require a current controller permit matching the variant's exact route set. Isolate the worker if the approved variant is unavailable. Never rewrite the verified artifact locally.
 
 | A | B | EBS exporters in all three pipelines | MSK header values A, B | Egress group families |
 | --- | --- | --- | --- | --- |
@@ -592,7 +640,7 @@ The same resolver runs for a normal refresh and the SSM fast path. A change is s
 | `r0042` | `false` | 6 across main and B | `"0"`, `"1"` | 6 | 14319 only |
 | `r0043` | `true` | 9 across main, A and B | `"1"`, `"1"` | 9 | 14318 and 14319 |
 
-For [the change to `r0042`](../automation/protocol.md), remove `otlp_http/a` and set the EBS exporter list for traces, metrics and logs to `[clickhouse/main, otlp_http/b]`. Preserve A's three queue identities and files. In MSK mode first retire `kafka/a_traces`, `kafka/a_metrics`, `kafka/a_logs`, their pipelines `traces/a`, `metrics/a`, `logs/a`, `filter/route_a` and `otlp_http/a`. Keep the three committed positions. Then publish the ingress revision with `otelcol.route.a` set to `"0"`. Omit A's listener and secret lookup on every host without that route.
+For [the change to `r0042`](../automation/protocol.md), remove `otlp_http/a` and set the EBS exporter list for traces, metrics and logs to `[clickhouse/main, otlp_http/b]`. Preserve A's three queue identities and files. If any work remains, retain the fenced source and use a fresh verified empty volume for live traffic. In MSK mode first retire `kafka/a_traces`, `kafka/a_metrics`, `kafka/a_logs`, their pipelines `traces/a`, `metrics/a`, `logs/a`, `transform/validate_a`, `filter/route_a` and `otlp_http/a`. Keep each group's committed position per partition. Then publish the ingress revision with `otelcol.route.a` set to `"0"`. Omit A's listener and secret lookup on every host without that route.
 
 For `r0043`, restore the original identities and A's listener. For MSK, restore the filtered consumers before enabling new ingress assignments. Apply [drain and rollback rules](../deployment/rollouts.md#shared-drain-gate) to each host. Keep the previous compatible reader until all parked work is accounted for.
 
@@ -609,6 +657,10 @@ A client sends [log `s103`](release-example.md#expected-record-ledger) over HTTP
 2. Run `otelcol-contrib validate --config=file:collector.yaml` against each file. Repeat after rendering each switch combination. Reject a missing WAL directory. On a live host the mount identity check is an additional prerequisite.
 3. Check the [delivery scenarios](../testing/scenarios.md) with real test receivers, ClickHouse, Kafka and the authenticated forwarder. Inspect the two raw routing headers, the actual metadata value type, off-period exclusion, non-advancing failed offsets and replay. Validation cannot establish TLS connectivity, secret isolation, crash durability, routing outcomes or 24-hour capacity.
 
-The three all-enabled examples above passed configuration validation with `otelcol-contrib version 0.167.0` using synthetic local inputs. A separate check parsed the YAML, applied the switch changes in memory and validated all 12 combinations of three roles and four switch states. Each active egress pipeline had a unique group ID. The validator rejected a missing WAL directory as intended.
+The three all-enabled examples above passed configuration validation with `otelcol-contrib version 0.167.0` using synthetic local inputs. A separate check parsed the YAML, applied the switch changes in memory and validated all 12 combinations of three roles and four switch states. Each active egress pipeline had a unique group ID. The A-only log recovery configuration derived above also passed. The validator rejected a missing WAL directory as intended.
+
+A loopback HTTP receiver using the same compression and body limits as both ingress roles received three gzipped OTLP JSON log requests padded with trailing JSON whitespace. Each compressed body was 4,174 bytes. Decoded sizes of 4,194,303 and 4,194,304 bytes produced HTTP 200 and a debug export. At 4,194,305 bytes it returned HTTP 400 with no export. This isolated check covered the HTTP decoder only. Verify gRPC and the complete TLS pipelines separately.
+
+An isolated loopback OTLP/HTTP fixture exercised the exact transform and filter pairs with client metadata enabled **only in the test receiver**. Across both routes and all three signals, a single `1` produced HTTP 200 and a debug export. A single `0` produced HTTP 200 with no export. Missing, empty, `X`, duplicate `1,1` and conflicting `0,1` values each produced HTTP 503 without an export. These 42 probes tested processor behavior. Broker headers, commits and failure recovery still require Kafka integration tests.
 
 These checks exercised the example configurations only. They did not run a deployment renderer, start a Collector or contact a broker, destination or AWS service. Recheck the files whenever the [release lock](configuration.md#compatibility-and-migration) changes.
