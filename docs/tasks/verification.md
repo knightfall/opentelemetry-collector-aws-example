@@ -26,30 +26,30 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V05](../testing/scenarios.md#v05-ingress-and-delivery), [V10](../testing/scenarios.md#v10-kafka-durability-and-isolation)
 
 - [ ] Create isolated Compose profiles with pinned Collector, ClickHouse, Kafka, two recording TLS endpoints, durable mounts, load generator and fault proxies. Expose test-only controls privately.
-- [ ] Start each component from a clean environment, exercise it with standalone test fixtures, inspect recorded identities, inject an outage, restart with preserved storage and remove disposable fixtures. T34 integrates the complete production profiles.
+- [ ] Start each component from a clean environment, exercise it with standalone test fixtures, inspect recorded identities, inject an outage, restart with preserved storage and remove disposable fixtures. Use T14’s renderer to verify TLS, DDL denial and startup schema outage fields against ClickHouse. T34 integrates the complete production profiles.
 
 ## T33
 
 **Verify Ubuntu boot and disk identity in a VM** · [Focused instructions](T33.md)
 
-- **Prerequisites** — [T11](infrastructure.md#t11), [T18](data-plane.md#t18)
+- **Prerequisites** — [T11](infrastructure.md#t11), [T18](data-plane.md#t18), [T19](data-plane.md#t19), [T23](operations.md#t23), [T30](operations.md#t30)
 - **Requirements** — [R06](../requirements/traceability.md#r06), [R19](../requirements/traceability.md#r19)
 - **Contracts** — [stacks](../architecture/stacks.md), [strategy](../testing/strategy.md)
 - **Verification** — [V11](../testing/scenarios.md#v11-ubuntu-bootstrap-and-volume-identity), [V12](../testing/scenarios.md#v12-graceful-drain-and-timeout)
 
-- [ ] Provision a disposable Ubuntu 24.04 test VM and secondary disk. Run production systemd and bootstrap paths with synthetic artifacts, a wrong mount and a recovered filesystem.
+- [ ] Provision a disposable Ubuntu 24.04 test VM and secondary disk. Run production systemd and bootstrap paths with synthetic artifacts, a wrong mount and a recovered filesystem. Verify translated CloudWatch Agent settings and replacement dimensions.
 - [ ] Prove service ordering, non-root runtime, duplicate boot safety and online XFS growth on the mounted disposable VM disk. No test may operate on the developer machine’s own disks.
 
 ## T34
 
 **Verify the complete delivery matrix** · [Focused instructions](T34.md)
 
-- **Prerequisites** — [T17](data-plane.md#t17), [T18](data-plane.md#t18), [T22](data-plane.md#t22), [T32](verification.md#t32)
+- **Prerequisites** — [T17](data-plane.md#t17), [T18](data-plane.md#t18), [T19](data-plane.md#t19), [T22](data-plane.md#t22), [T28](operations.md#t28), [T32](verification.md#t32)
 - **Requirements** — [R07](../requirements/traceability.md#r07), [R08](../requirements/traceability.md#r08), [R09](../requirements/traceability.md#r09), [R19](../requirements/traceability.md#r19)
 - **Contracts** — [collector](../specifications/collector.md), [durability](../specifications/durability.md), [strategy](../testing/strategy.md)
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V05](../testing/scenarios.md#v05-ingress-and-delivery), [V06](../testing/scenarios.md#v06-credentials-and-redaction), [V07](../testing/scenarios.md#v07-destination-switches-and-backlog)
 
-- [ ] Build the external sender and destination ledgers, synthetic credentials, role configuration checks and end-to-end signal and protocol cases. Include incompatible schemas and partial successes.
+- [ ] Build the external sender and destination ledgers, synthetic credentials, role configuration checks and end-to-end signal and protocol cases. Include incompatible schemas and partial successes. Use T19 replay for parked EBS work and T28 accounting for automatic senders.
 - [ ] Report all 72 mode, switch, signal and encoding cells with missing, duplicate and unexpected IDs. Reject any off-period delivery or secret in diagnostic output.
 
 ## T35
@@ -74,13 +74,13 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Verification** — [V08](../testing/scenarios.md#v08-ebs-queue-crash-recovery), [V09](../testing/scenarios.md#v09-wal-resize-and-limits), [V20](../testing/scenarios.md#v20-live-ebs-recovery)
 
 - [ ] Interrupt the Collector at enqueue and delivery boundaries. Exercise full queues, exhausted disks, orphaned volumes, incompatible readers, failed XFS growth and repeated recovery.
-- [ ] Prove exclusive ownership, correct target sizing and observed recovery of eligible IDs. Quantify duplicates and retain all ambiguous cases for review.
+- [ ] Crash again during clone replay, simulate bad metadata and exhausted storage, then prove exclusive ownership, correct target sizing and observed recovery of eligible IDs. Quantify duplicates and retain all ambiguous cases for review.
 
 ## T37
 
 **Test Kafka offset and replica failure paths** · [Focused instructions](T37.md)
 
-- **Prerequisites** — [T22](data-plane.md#t22), [T34](verification.md#t34)
+- **Prerequisites** — [T22](data-plane.md#t22), [T23](operations.md#t23), [T34](verification.md#t34)
 - **Requirements** — [R11](../requirements/traceability.md#r11), [R19](../requirements/traceability.md#r19)
 - **Contracts** — [durability](../specifications/durability.md), [strategy](../testing/strategy.md)
 - **Verification** — [V07](../testing/scenarios.md#v07-destination-switches-and-backlog), [V10](../testing/scenarios.md#v10-kafka-durability-and-isolation), [V21](../testing/scenarios.md#v21-live-msk-recovery)
@@ -92,7 +92,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 **Create a gated AWS qualification suite** · [Focused instructions](T38.md)
 
-- **Prerequisites** — [T04](foundation.md#t04), [T25](operations.md#t25), [T26](operations.md#t26), [T30](operations.md#t30), [T47](durable.md#t47)
+- **Prerequisites** — [T04](foundation.md#t04), [T25](operations.md#t25), [T26](operations.md#t26), [T30](operations.md#t30), [T35](verification.md#t35), [T36](verification.md#t36), [T37](verification.md#t37), [T46](durable.md#t46), [T47](durable.md#t47)
 - **Requirements** — [R05](../requirements/traceability.md#r05), [R20](../requirements/traceability.md#r20)
 - **Contracts** — [controls](../security/controls.md), [scenarios](../testing/scenarios.md)
 - **Verification** — [V18](../testing/scenarios.md#v18-sandbox-isolation-and-cleanup), [V19](../testing/scenarios.md#v19-live-network-and-access-controls), [V20](../testing/scenarios.md#v20-live-ebs-recovery), [V21](../testing/scenarios.md#v21-live-msk-recovery)

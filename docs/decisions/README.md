@@ -1,6 +1,6 @@
 # Architecture decision records
 
-The following records capture the architecture chosen for blueprint v3 and expanded in v3.1. The specification is pending owner review. Each decision has a stable ID. Read the linked contract for implementation detail and the [requirements matrix](../requirements/traceability.md) for affected tasks and tests.
+The following records capture the architecture chosen for blueprint v3 and expanded through v3.2. The specification is pending owner review. Each decision has a stable ID. Read the linked contract for implementation detail and the [requirements matrix](../requirements/traceability.md) for affected tasks and tests.
 
 ## ADR-01
 
@@ -12,7 +12,7 @@ A managed distribution or a moving release tag could simplify installation but c
 
 **Offer two distinct durability boundaries.** Use EBS by default for a single fleet with fewer services. Replicate the buffer with MSK when recovery during zonal failure is required. EBS needs a same-zone recovery owner. MSK adds a producer path, consumers, partitions and retention risks. Avoid silently falling back to a second buffer during a broker failure because that changes the acknowledgement boundary and replay ordering.
 
-The [durability specification](../specifications/durability.md) limits the claim to eligible accepted data and retryable outages within a measured envelope. Qualify each [capacity profile](../sizing/capacity.md) independently. A cross-Region requirement would need a new decision.
+The [durability specification](../specifications/durability.md) limits the claim to eligible accepted data and retryable outages within a measured envelope. Qualify each [capacity profile](../sizing/capacity.md) independently. A cross-Region requirement would need a new decision. [ADR-11](#adr-11) supersedes permission to reopen pending or uncertain original stores.
 
 ## ADR-03
 
@@ -57,3 +57,9 @@ The [selected SDK](https://docs.aws.amazon.com/lambda/latest/dg/durable-step-fun
 ## ADR-10
 
 **Treat documentation as a maintained release artifact.** Give each requirement, task and scenario a stable identifier. Publish the [task proposals](../tasks/README.md) as issues only after owner review. A changed decision must include its reason, affected data and compatibility impact, rollback, linked tests and updated operating procedures. Add a successor record and mark the original superseded. Preserve the original decision history and cross-link both directions. Update the [change history](../../CHANGELOG.md) in the same change.
+
+## ADR-11
+
+**Protect live dispatch and recovery inputs.** The [live dispatch gate](../specifications/durability.md#live-dispatch-gate) also blocks production EBS use until acknowledged items survive transient read and decode faults. Snapshot protection starts too late to cover live deletion. This supersedes the earlier in-place recovery allowance under [ADR-02](#adr-02). The [pinned file queue](https://github.com/open-telemetry/opentelemetry-collector/blob/v0.167.0/exporter/exporterhelper/internal/queue/persistent_queue.go#L369-L416) can remove dispatched keys before reinsertion. On a second crash, an operation may have neither a completed delivery nor a readable item in the working copy. Preserve a fenced original and an encrypted, protected snapshot. Open a fresh isolated clone for each uncertain replay attempt. Stop on unknown metadata, an unproven reader or unresolved delivery evidence. A snapshot preserves bytes and cannot prove successful replay.
+
+For an upgrade or rollback, select the compatible binary, authorized destination and approved credential version before starting. Preserve historical keys, IDs and offsets. Keep an unresolved source quarantined until its disposition is authorized. Include additional capacity, recovery time, KMS and retained snapshot costs. Follow the [recovery runbook](../runbooks/operations.md#recover-a-retained-queue) and require V08, V16 and V20. The change applies to every trigger, including automatic restarts, fast updates and previously disabled routes.

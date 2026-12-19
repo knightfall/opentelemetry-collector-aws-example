@@ -8,6 +8,8 @@ Applies to T05, T06, T10, T12 and T14–T17. Validate the examples and invalid v
 
 The CDK app and configuration publisher share a strict TypeScript input schema and a pure resolver. The reusable factory accepts typed inputs. The example app loads a reviewed environment file. Provide a schema export for editor validation. Fail on unknown or duplicate keys, invalid units, missing measurements and incompatible options before making changes.
 
+Require a dedicated, version-bound [marker verifier reference](collector.md#empty-ebs-marker-verification) for EBS only. Include it in the deployment environment, never in a host release manifest.
+
 The following is an **illustrative fragment**. The host names are deliberately unusable and the references contain no values. Complete it with the network, certificates, measurements and pricing assumptions for the deployment.
 
 ```yaml
@@ -37,7 +39,7 @@ exporters:
     headersSecretArn: <authorization-headers-secret-arn>
 ```
 
-The ClickHouse connection must verify TLS regardless of the driver DSN scheme. Do not allow insecure driver flags. Secrets are never interpolated into this file. The protected host obtains a complete credential-bearing URL for A, and a header map for B. See [Collector details](collector.md).
+The ClickHouse connection must verify TLS regardless of the driver DSN scheme. Require explicit `connection_params.secure = "true"` for the native driver. Do not allow insecure driver flags. Secrets are never interpolated into this file. The protected host obtains a complete credential-bearing URL for A, and a header map for B. See [Collector details](collector.md).
 
 | Input group | Required contract |
 | --- | --- |
@@ -47,6 +49,10 @@ The ClickHouse connection must verify TLS regardless of the driver DSN scheme. D
 | Durability | `ebs` by default or `msk`. Supply measured sizing inputs and explicit resource ceilings for the selected mode. Reject irrelevant mode-specific provisioning options. |
 | Destinations | Require ClickHouse endpoint, database, schema version and credential reference. A and B default off. Enabling requires complete references and a stable logical destination ID. Bind outstanding work to a destination identity even when the secret version rotates. |
 | Operations | Require operator notification destination, alarm policy, artifact retention, declared capacity limits and a tested rollback revision for updates. First deployment is an explicit bootstrap operation. |
+
+### Bind credentials to releases
+
+Require `listener.tlsSecretVersionId`, `exporters.clickhouse.secretVersionId` and, when enabled, `exporters.otlpUrl.parameterVersion` and `exporters.otlpHeaders.headersSecretVersionId`. Bind each exact number or version ID to its expected name or ARN, tenant, dataset and approved routing policy. The fragment above omits these fields. Preserve references for future grants separately from the enabled subset in the manifest. Versions may rotate without changing the logical destination. Boot, scale-out and canary restarts must fetch the selected versions only. Rollback revalidates revocation and backend identity. See [security controls](../security/controls.md#secrets-and-release-integrity).
 
 ### Effective switches
 
@@ -66,12 +72,15 @@ For example, the future app context `-c otlpUrlEnabled=false -c otlpHeadersEnabl
 | Operation | Input | Result |
 | --- | --- | --- |
 | Validate | Environment, measurements, candidate settings, release lock | Effective non-secret diff, compatibility checks, calculated capacity and the allowed deployment paths |
-| Publish | Validated candidate, expected predecessor | Unique release ID, versioned S3 manifest, immutable artifact digests and rollback reference |
+| Stage artifacts | Validated candidate and locked dependencies | Exact S3 object versions and digests, including manifest. No release authority. |
+| Publish | Staged reference and expected predecessor, null only on bootstrap | Controller registration receipt for immutable release ID, verified artifact digests and rollback reference when applicable |
 | Deploy | Release ID, expected predecessor, strategy and operation ID | Durable execution identity, per-fleet progress, final outcome or recovery reason |
 | Inspect | Deployment and optionally operation or volume ID | Active and pending revisions, host differences, parked queues, blocked steps and next safe operator action |
 | Roll back | Operation, verified predecessor and expected current state | Protected restoration using the same gates and a fresh audit record |
 
-The planned public outputs are internal ingest DNS, ports, required TLS trust information, active revision parameter name, dashboard URL, workflow aliases and deployment identifier. Restrict operational resource references to operators. Never return secret values or signed URLs.
+Only a separately authorized initial deployment uses the [bootstrap operation](../automation/protocol.md#bootstrap-only). It is never a release-time override for an existing deployment. Return the registration alias ARN to authorized publishers.
+
+The planned public outputs are internal ingest DNS, ports, required TLS trust information, active revision parameter name, dashboard URL, dispatcher alias and deployment identifier. Restrict worker aliases to internal automation identities and authorized operational inspection. Restrict operational resource references to operators. Never return secret values or signed URLs.
 
 ## Compatibility and migration
 

@@ -8,13 +8,13 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 **Verify shared drain and shutdown behavior** · [Focused instructions](T23.md)
 
-- **Prerequisites** — [T18](data-plane.md#t18), [T22](data-plane.md#t22), [T43](durable.md#t43), [T44](durable.md#t44)
+- **Prerequisites** — [T18](data-plane.md#t18), [T22](data-plane.md#t22), [T28](operations.md#t28), [T43](durable.md#t43), [T44](durable.md#t44)
 - **Requirements** — [R12](../requirements/traceability.md#r12), [R17](../requirements/traceability.md#r17)
 - **Contracts** — [rollouts](../deployment/rollouts.md), [workflows](../automation/workflows.md)
 - **Verification** — [V12](../testing/scenarios.md#v12-graceful-drain-and-timeout), [V15](../testing/scenarios.md#v15-durable-replay-and-retries)
 
 - [ ] Implement two-target isolation checks, local counter windows, queue and in-flight sampling, consumer handoff and verified process exit. Distinguish parked queues from drained work.
-- [ ] A busy or unobserved path prevents clean completion. An ordinary healthy host drains. After the 15-minute deadline the workflow preserves data and pauses its parent.
+- [ ] Require local [sender evidence](../specifications/monitoring.md#sender-accounting). A busy or unobserved path prevents clean completion. An ordinary healthy host drains. After the 15-minute deadline the workflow preserves data and pauses its parent.
 
 ## T24
 
@@ -25,8 +25,8 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [durability](../specifications/durability.md), [rollouts](../deployment/rollouts.md)
 - **Verification** — [V12](../testing/scenarios.md#v12-graceful-drain-and-timeout), [V13](../testing/scenarios.md#v13-native-refresh-and-rollback), [V20](../testing/scenarios.md#v20-live-ebs-recovery)
 
-- [ ] Set lifecycle hooks, explicit ASG heartbeats, retention on abandonment and independent discovery of waiting or stranded hosts. Fence real termination against ongoing Standby maintenance.
-- [ ] Dropped events, callback delay and timeout cause no premature success. A timed-out refresh retains its host outside traffic and blocks additional replacements.
+- [ ] Implement the sealed hook handler for every heartbeat and completion. Own `automation/retention-watchdog.ts` and expose its handler for T47. Verify WAL enrollment at launch. Send immediate heartbeats and repeat within 60 seconds. Retain on abandonment and independently discover waiting or stranded hosts. Fence real termination against ongoing Standby maintenance.
+- [ ] Dropped events, callback delay and timeout cause no premature success. On timeout retain the host outside traffic, block new controller grants and promotion, request and verify suspension if active and reconcile all AWS replacements that raced suspension.
 
 ## T25
 
@@ -37,20 +37,20 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [rollouts](../deployment/rollouts.md), [workflows](../automation/workflows.md)
 - **Verification** — [V13](../testing/scenarios.md#v13-native-refresh-and-rollback), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work)
 
-- [ ] Start a numbered launch-before-terminate refresh with candidate manifest, checkpoint, warmup, alarms and bake. Verify each hook outcome and reconcile the resulting template into CDK state.
+- [ ] Start or adopt a numbered launch-before-terminate refresh with candidate manifest, checkpoint, warmup, alarms and bake. Require a [host grant](../automation/protocol.md#authorize-one-host) per replacement and a verified canary before the next. Disable automatic rollback for route changes. Verify hook outcomes and reconcile the template into CDK state.
 - [ ] Pass normal release and failed candidate rollback drills. Detect retained hosts and prevent accidental parallel CloudFormation replacement. An unrelated redeploy preserves the effective revision.
 
 ## T26
 
 **Coordinate SSM canary and fast rollout** · [Focused instructions](T26.md)
 
-- **Prerequisites** — [T23](operations.md#t23), [T24](operations.md#t24), [T27](operations.md#t27), [T29](operations.md#t29)
+- **Prerequisites** — [T19](data-plane.md#t19), [T23](operations.md#t23), [T24](operations.md#t24), [T27](operations.md#t27), [T29](operations.md#t29)
 - **Requirements** — [R12](../requirements/traceability.md#r12), [R14](../requirements/traceability.md#r14), [R17](../requirements/traceability.md#r17)
 - **Contracts** — [rollouts](../deployment/rollouts.md), [workflows](../automation/workflows.md)
 - **Verification** — [V12](../testing/scenarios.md#v12-graceful-drain-and-timeout), [V14](../testing/scenarios.md#v14-ssm-rollout-and-rollback)
 
-- [ ] Stage immutable configuration via a pinned SSM document. Enter Standby with spare capacity, drain, activate atomically, verify and rejoin. Stop subsequent batches on failure.
-- [ ] The instance ID survives success. Invalid input never drains. On timeout or failed activation prove the old state or retain isolated capacity. Reconcile any updated peers safely.
+- [ ] Stage via a pinned SSM document. Verify [zonal surge](../automation/protocol.md#zonal-capacity-guard) before fencing. Enter Standby once with decrement and drain. For a parked WAL, renew parent leases while T19 replaces the disk. Verify its `NEW_EMPTY` receipt before atomic activation. Verify routes, rejoin and recheck capacity.
+- [ ] Preserve the instance ID. Invalid input never drains. Stop on failure, restore changed hosts or isolate. Retire only verified, operation-owned spares by ID. Reconcile membership and `AZRebalance` on every exit.
 
 ## T27
 
@@ -61,7 +61,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [configuration](../specifications/configuration.md), [rollouts](../deployment/rollouts.md), [workflows](../automation/workflows.md)
 - **Verification** — [V13](../testing/scenarios.md#v13-native-refresh-and-rollback), [V14](../testing/scenarios.md#v14-ssm-rollout-and-rollback), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work)
 
-- [ ] Build the parent release controller with a pending revision, protected promotion and predecessor read-back. Define scale-out resolution for refresh, SSM, rollback and mixed states.
+- [ ] Build the parent release controller with first activation, pre-fence surge reservation, a pending revision, protected promotion and predecessor read-back. Fence disabled consumers and replay before changing ingress. Define scale-out resolution for refresh, SSM, rollback and mixed states.
 - [ ] Inject a launch around promotion, stale inputs and a lost parameter write response. Only one owner can promote. Divergent hosts keep the release visibly incomplete.
 
 ## T28
@@ -73,19 +73,19 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [monitoring](../specifications/monitoring.md)
 - **Verification** — [V09](../testing/scenarios.md#v09-wal-resize-and-limits), [V17](../testing/scenarios.md#v17-monitoring-and-notification)
 
-- [ ] Configure CloudWatch Agent and sanitized logs, dashboard views, release-specific metric mapping and explicit measurement of parked queues. Bound cardinality and retention.
-- [ ] Demonstrate independent physical, logical and consumer lag views per relevant route. A missing series or host replacement cannot masquerade as successful delivery.
+- [ ] Implement the [pre-exec observer](../specifications/monitoring.md#sender-accounting) for MSK ingress, egress and WAL replay. Surface outstanding producer records and final callbacks through inspection, including after cancellation. Verify the actual sender's handshake and account for local failures and retries before the first scrape. Block sends and clean handoff on gaps. Provide evidence to T23 and T19.
+- [ ] Configure CloudWatch Agent, sanitized logs and bounded retention and dimensions. Preserve WAL device and volume identity. Map release-specific metrics, including parked queues. Show disk, logical queue and consumer lag separately. Missing series stay unknown.
 
 ## T29
 
 **Alarm on impact and forecast exhaustion** · [Focused instructions](T29.md)
 
-- **Prerequisites** — [T06](foundation.md#t06), [T28](operations.md#t28)
+- **Prerequisites** — [T06](foundation.md#t06), [T28](operations.md#t28), [T42](durable.md#t42), [T43](durable.md#t43), [T44](durable.md#t44)
 - **Requirements** — [R15](../requirements/traceability.md#r15), [R16](../requirements/traceability.md#r16)
 - **Contracts** — [capacity](../sizing/capacity.md), [monitoring](../specifications/monitoring.md)
 - **Verification** — [V09](../testing/scenarios.md#v09-wal-resize-and-limits), [V17](../testing/scenarios.md#v17-monitoring-and-notification)
 
-- [ ] Route alarm states through SNS and EventBridge with validated identity. Detect sustained growth, shortened runway, unavailable metrics, permanent errors and expired retention risk.
+- [ ] Route alarm states through SNS and EventBridge with validated identity. Reconcile alarm dimensions per attachment. Detect sustained growth, shortened runway, unavailable metrics, permanent errors and expired retention risk.
 - [ ] Verify a warning, page, resolution and missing-data alert. Assert notification contents and delivery with no credentials. Sustained pressure remains discoverable after an initial event.
 
 ## T30
@@ -98,4 +98,4 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Verification** — [V09](../testing/scenarios.md#v09-wal-resize-and-limits), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work), [V20](../testing/scenarios.md#v20-live-ebs-recovery)
 
 - [ ] Implement the durable growth workflow, opt-in tag and identity checks, quota and cost preflight, one target per operation, bounded polling and a restricted grow-only SSM document.
-- [ ] Prove duplicate events do not repeat modification. A lost filesystem response retries only unverified work. Reject root, cap, cooldown, stale identity and unavailable device cases.
+- [ ] Prove duplicate events do not repeat modification. A lost filesystem response retries only unverified work. Verify mounted UUID, capacity and fresh free bytes. Reject root, cap, cooldown, stale identity and unavailable device cases.

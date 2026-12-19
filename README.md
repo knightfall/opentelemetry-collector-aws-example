@@ -1,6 +1,6 @@
 # OpenTelemetry Collector on AWS
 
-**Specification review · Blueprint v3.1 · [Apache License 2.0](LICENSE)**
+**Specification review · Blueprint v3.2 · [Apache License 2.0](LICENSE)**
 
 This example is for teams running OpenTelemetry Collector Contrib on Ubuntu 24.04 EC2 instances. It specifies two ways to keep accepting telemetry while a destination is unavailable. Both use an internal Network Load Balancer, a three-zone Auto Scaling fleet and AWS CDK in TypeScript.
 
@@ -9,7 +9,9 @@ This example is for teams running OpenTelemetry Collector Contrib on Ubuntu 24.0
 | **EBS WAL** (default) | A single Collector fleet and per-host persistent queues are sufficient. | A retained volume must be recovered in its Availability Zone. Losing access to that zone delays replay. |
 | **Amazon MSK** | Ingestion and export must scale independently, or buffered records must remain available through a broker-zone failure. | Kafka replicates the buffer. Consumers must catch up before retention expires. |
 
-ClickHouse receives traces, metrics and logs by default. Two independently switchable OTLP exporters accept a secret endpoint URL or authorization headers. A normal release replaces instances. The fast path uses SSM to update them in place. Both drain active delivery work first and pause on uncertainty.
+[ClickHouse Cloud](docs/specifications/collector.md#clickhouse) receives traces, metrics and logs by default over verified native TLS on port 9440. It uses the operating system trust store without a separate ClickHouse CA file. Two independently switchable OTLP exporters accept a secret endpoint URL or authorization headers. A normal release replaces instances. The fast path uses SSM to update them in place. Both drain active delivery work first and pause on uncertainty.
+
+**Release status** — These examples are for qualification only. The pinned release has an [EBS dispatch loss path](docs/specifications/durability.md#live-dispatch-gate). MSK also needs [raw record validation and persistent rejection handling](docs/specifications/durability.md#pre-dispatch-protection). Neither mode is approved for production.
 
 ## Technical examples
 
@@ -33,9 +35,11 @@ For one implementation task, open [the short contributor guide](AGENTS.md) and t
 3. Walk through a [configuration change](docs/deployment/rollouts.md) and an [incident](docs/runbooks/operations.md).
 4. Inspect the [requirements matrix](docs/requirements/traceability.md), [48 proposed issues](docs/tasks/README.md) and [acceptance scenarios](docs/testing/scenarios.md).
 
-The design targets 24 hours of downstream unavailability at **measured** load. Durable acceptance, retry, duplicate delivery, permanent rejection and recovery have different boundaries. See [delivery semantics](docs/specifications/durability.md) before choosing a mode. ClickHouse metrics support carries an upstream maturity risk.
+The design targets 24 hours of downstream unavailability at **measured** load. Durable acceptance, retry, duplicate delivery, permanent rejection and recovery have different boundaries. See [delivery semantics](docs/specifications/durability.md) before choosing a mode. ClickHouse metrics support carries an upstream maturity risk. The pinned build also needs [a verified ClickHouse schema guard](docs/specifications/collector.md#startup-and-replay-gate) before automatic delivery from MSK or a WAL clone. The YAML examples alone cannot provide this protection.
 
 ## Review status
+
+Read the [technical review and verification gates](docs/review.md). The critical cases include ClickHouse TLS and schema fidelity, recovery from a second crash, invalid Kafka routing metadata and simultaneous rollout or restart. A release must demonstrate the applicable fault tests before claiming the durability target.
 
 The architecture has been selected. The specification and examples are for owner review. The [validation record](docs/testing/example-checks.md) distinguishes checks performed on the examples from work still required. There is no deployable application yet. No cloud resources have been provisioned or tested.
 

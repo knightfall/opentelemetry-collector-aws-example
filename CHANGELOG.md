@@ -1,5 +1,19 @@
 # Change history
 
+## Blueprint v3.2 · review corrections
+
+- Record [technical findings, decisions and test obligations](docs/review.md). Strengthen the release gate for both storage modes and protect replay with [ADR-11](docs/decisions/README.md#adr-11).
+- Require explicit ClickHouse TLS and schema fidelity, exact secret versions, per-start authorization, route validation before exclusion, and private broker and disk observation.
+- Define the two-fleet CDK contract, immutable SSM documents, separated IAM authority, bootstrap phases and runtime ownership. Reorder tasks to make prerequisites and verification owners explicit.
+- Correct first deployment, zonal Standby and retained-host disposal. Fence duplicate lock claims and limit metadata access. Account for active backlog before promising an outage window.
+- Specify the [EBS live dispatch gate](docs/specifications/durability.md#live-dispatch-gate), MSK record guards and staged withdrawal, ClickHouse projections and [HTTP 408 handling](docs/testing/example-checks.md#http-exporter-retry-probe).
+- Define bootstrap promotion, authorized rollback, restricted marker and hook handlers, per-unit readiness, offline inspection and replay handoff. Use system trust for ClickHouse Cloud without a custom CA file. Budget a lone MSK worker.
+- Bind MSK settlements to authenticated workers and assignment changes. Reserve local listener ports through failures. Require independent EBS evidence and align test prerequisites.
+- Separate main-only probes, per-unit activation and historical recovery staging. Budget MSK disposition requests, zonal surge, multi-host rollouts and recovery. Specify private broker discovery and credential renewal.
+- Bind launch grants to the watchdog decision, separate mount and start operations, and define the EBS evidence interface. Reconcile worker failures outside Kafka callbacks and budget transactional checks.
+- Clarify isolated replay with rotated credentials, MSK producer settlement and partition ownership, endpoint activation, ClickHouse verifier transport, refresh generations and task dependencies.
+- Record [loopback observations](docs/testing/example-checks.md#runtime-metric-probe). Keep cloud qualification and implementation approval outstanding. Use pull requests for all repository changes.
+
 ## Blueprint v3.1 · technical review
 
 - Adopt the [Apache License 2.0](LICENSE) for this repository.
