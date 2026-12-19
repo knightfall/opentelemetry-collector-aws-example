@@ -35,6 +35,14 @@ The [Collector's fan-out](https://opentelemetry.io/docs/collector/architecture/)
 
 Require a reviewed Contrib release that preserves failed items until successful dispatch or explicit, recoverable quarantine. Demonstrate the live fault cases in [V08](../testing/scenarios.md#v08-ebs-queue-crash-recovery) for each selected build before allowing traffic, replay or a clean reuse claim. Permit isolated qualification fixtures only until then. On any unexplained gap freeze admission, page, protect the remaining source and reconcile receipts. Do not rely on queue counters or log scraping to rule out silent loss. Track this separately from crash recovery.
 
+### Independent EBS recovery evidence
+
+T18 must require a qualified, operator-provided evidence source independent of the host, root disk and WAL before production admission. A disposable root, metric scrape, inventory of the failed queue itself or test harness cannot serve this purpose. The example pin and YAML do not provide this facility. Block admission if the release cannot integrate the source with all live and replay queues or cannot meet measured capacity and latency with it enabled.
+
+- Require an encrypted, retained, append-only journal with conditional, idempotent writes. Identify the deployment, volume lineage, release, start, signal, destination, queue generation and stable item or range IDs. Preserve batch membership through split, retry and replay. Store no telemetry payloads or credential material. Keep the evidence through authorized disposition.
+- Persist intent before admission. Require durable queue acceptance and per-branch journal confirmation before a successful ingress reply. On partial fan-out retain each branch's outcome. Make dispatch wait for the corresponding admission record. Persist each attempted delivery and its outcome before releasing its last recoverable copy. Keep unknown results open until independent reconciliation. A terminal rejection is recorded separately from delivery.
+- Test interruption between each boundary. On evidence loss or conflict stop affected admission and destructive completion, preserve recoverable data and reconcile orphaned intents with offline inventory and independent receipts. Never treat a missing record as proof of delivery. Require proof of a complete interval through the final fenced writer before declaring a clean drain, automatic replay or disposal. Deny host alteration of earlier evidence. Grant only scoped append to the qualified writer and read-only access to the recovery controller.
+
 ### Growth and interruption
 
 Export queue depth and fixed capacity per destination and signal. Measure filesystem free bytes, used percentage and growth on the verified volume. Database pages, metadata and temporary compaction space consume additional bytes. An emptied database can retain allocated pages for reuse. Its file size cannot prove pending work.
@@ -61,7 +69,7 @@ The immutable image preserves bytes. It cannot establish that the reader will de
 
 ### One write path per signal
 
-Operate private ingress and export fleets. Only ingress receives NLB traffic. Use private broker addresses, verified TLS, `auth.sasl.mechanism = AWS_MSK_IAM_OAUTHBEARER` and the cluster Region in `auth.sasl.aws_msk.region`. Use the instance role for authentication. Separate permission to produce, consume and administer topics. Only trusted ingress may produce application records.
+Operate private ingress and export fleets. Only ingress receives NLB traffic. Use private broker addresses, verified TLS, `auth.sasl.mechanism = AWS_MSK_IAM_OAUTHBEARER` and the cluster Region in `auth.sasl.aws_msk.region`. Use the [host credential broker](../deployment/ubuntu.md#prepare-the-instance) and `credential_process` to obtain role-specific, short-lived IAM sessions. Only the trusted broker can use the instance profile for this exchange. Never expose that profile through IMDS to the Collector. Separate permission to produce, consume and administer topics. Only trusted ingress may produce application records.
 
 Provision one deployment-scoped topic for each of traces, metrics and logs. Use three zones, replication factor 3 and `min.insync.replicas = 2` in line with [MSK guidance](https://docs.aws.amazon.com/msk/latest/developerguide/bestpractices.html). Disable automatic topic creation and unclean leader election. Use deletion by retention, with no key compaction of telemetry. Account for byte limits as well as age. Retention must cover the outage, detection, recovery, catch-up and safety margin. A paused destination still consumes this budget.
 

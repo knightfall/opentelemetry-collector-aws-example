@@ -58,6 +58,16 @@ Use the exact labels `data_type` and `exporter` on observed queue and in-flight 
 
 A separate loopback probe substituted HTTP metadata and a recording exporter for the broker and sink. It exercised both route validators for all three signals. Across 42 cases, a single `1` passed, `0` was excluded, and missing, blank, invalid, duplicate and conflicting values produced an error with no export. Test broker metadata, commits and replay separately under V07 and V10.
 
+## Marker isolation probe
+
+In a disposable all-enabled EBS process using synthetic inputs, temporary loopback addresses and unavailable local sinks, all nine queues started empty. A second local Collector sent one synthetic span, gauge point and log to `otlp/probe` over gRPC. The three main queues grew to 139, 71 and 80 bytes respectively. All six optional queues remained at zero. The same marker-like inputs sent via ordinary client HTTPS grew all nine queues. This checks routing only. V05 and V06 must still verify actual Cloud readback and host access rules.
+
+## ClickHouse Cloud TLS probe
+
+Test the EBS and MSK egress exporter blocks separately with a temporary OTLP logs receiver, synthetic credentials and a disposable loopback TLS listener. Replace the network address and server name for the fixture. Disable exporter queuing and retries to isolate one handshake. Leave TLS enabled and supply no custom CA or root-store overrides. The test listener presented an untrusted self-signed certificate for `localhost`.
+
+Both v0.167.0 runs began with a TLS ClientHello and the expected `localhost` SNI. Both rejected the certificate with an X.509 error before a successful handshake. This establishes negative trust behavior only. Successful native inserts and hostname verification against the selected ClickHouse Cloud service still require V05 and V06.
+
 ## HTTP exporter retry probe
 
 With the same verified Linux binary, a disposable OTLP/HTTP logs pipeline enqueued one synthetic log to a temporary fsynced file queue per run. The local sink returned the selected error once and HTTP 200 on a subsequent attempt. The exporter used one consumer, a 100 ms initial retry interval, a 200 ms maximum interval and no elapsed limit. In each 1.5-second observation the sender received HTTP 200.

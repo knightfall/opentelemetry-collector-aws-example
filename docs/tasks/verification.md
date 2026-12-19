@@ -32,7 +32,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 **Verify Ubuntu boot and disk identity in a VM** · [Focused instructions](T33.md)
 
-- **Prerequisites** — [T11](infrastructure.md#t11), [T18](data-plane.md#t18), [T23](operations.md#t23), [T30](operations.md#t30)
+- **Prerequisites** — [T11](infrastructure.md#t11), [T18](data-plane.md#t18), [T19](data-plane.md#t19), [T23](operations.md#t23), [T30](operations.md#t30)
 - **Requirements** — [R06](../requirements/traceability.md#r06), [R19](../requirements/traceability.md#r19)
 - **Contracts** — [stacks](../architecture/stacks.md), [strategy](../testing/strategy.md)
 - **Verification** — [V11](../testing/scenarios.md#v11-ubuntu-bootstrap-and-volume-identity), [V12](../testing/scenarios.md#v12-graceful-drain-and-timeout)
@@ -44,7 +44,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 **Verify the complete delivery matrix** · [Focused instructions](T34.md)
 
-- **Prerequisites** — [T17](data-plane.md#t17), [T18](data-plane.md#t18), [T22](data-plane.md#t22), [T32](verification.md#t32)
+- **Prerequisites** — [T17](data-plane.md#t17), [T18](data-plane.md#t18), [T22](data-plane.md#t22), [T28](operations.md#t28), [T32](verification.md#t32)
 - **Requirements** — [R07](../requirements/traceability.md#r07), [R08](../requirements/traceability.md#r08), [R09](../requirements/traceability.md#r09), [R19](../requirements/traceability.md#r19)
 - **Contracts** — [collector](../specifications/collector.md), [durability](../specifications/durability.md), [strategy](../testing/strategy.md)
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V05](../testing/scenarios.md#v05-ingress-and-delivery), [V06](../testing/scenarios.md#v06-credentials-and-redaction), [V07](../testing/scenarios.md#v07-destination-switches-and-backlog)

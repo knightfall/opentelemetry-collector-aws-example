@@ -66,8 +66,8 @@ MSK ingress and `otel-example-egress` omit the second mapping, WAL mount and gro
 
 1. **Establish identity.** Read the instance identity document with [IMDSv2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html). Verify account, Region, instance, private address, AZ, role, ASG and launch template against the controller's record. Wait for working DNS, time synchronisation and private AWS API connectivity. For an ASG launch keep the hook pending. The controller sends the ASG heartbeats. For recovery verify the isolated launch intent and absence of any ASG membership instead.
 2. **Install prerequisites.** Use a reviewed Ubuntu package snapshot or mirrored packages with locked versions. Include `ca-certificates`, `util-linux`, `nvme-cli`, `xfsprogs`, `curl` and the dependencies of the bootstrap loader. Verify the [CloudWatch Agent Ubuntu amd64 package and signature](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/download-CloudWatch-Agent-on-EC2-Instance-commandline-first.html) before mirroring. Install the pinned artifact and start independent host monitoring. Use the [Snap SSM Agent](https://docs.aws.amazon.com/systems-manager/latest/userguide/agent-install-ubuntu-64-snap.html) already present on supported Canonical images. Require one running agent, its expected instance identity and Systems Manager online status. A second deb-based agent is a bootstrap error.
-3. **Resolve the revision.** Read `/otel/example/active` and strongly read `PENDING`, `ROUTES` and this host's `ENROLL#…` in `otel-example-control`. Apply the [launch and rollback rules](rollouts.md#coordinate-releases-and-scale-out). Only [first deployment](../architecture/cdk-contract.md#first-deployment-without-a-circular-dependency) permits a confirmed absent pointer. Require a current bootstrap `PENDING` with null predecessor, the exact enrolled ASG, role, numbered template, route generation and registered manifest. Require a permit for this host and each unit before starting. A read error, stale override or mismatch blocks launch. Obtain the exact S3 object version for `releases/r0042/manifest.json` when selected. Verify the digest and each listed artifact, architecture, component inventory and reader compatibility before executing anything from that release. Select the exact pre-rendered MSK role variant for the approved flags or routes and verify its own digest. Recovery also needs a compatible historical reader and explicit approval for every queue. A [controlled replacement reboot](../automation/protocol.md#replace-a-live-disk-in-standby) is preparation only. Keep the installed predecessor stopped and restage the pending target without activating either revision.
-4. **Establish storage.** For live WAL roles follow the identity and mount gate below. Recovery boots with no data mount and both data services stopped. Wait for the applicable [inspection or replay action](#inspect-a-disposable-wal-copy). Prepare the local action journal on root storage independently. An unavailable data disk must leave inspection, SSM and host monitoring operational.
+3. **Resolve the revision.** For recovery use the [historical preparation record](#inspect-a-disposable-wal-copy). For live hosts read `/otel/example/active` and strongly read `PENDING`, `ROUTES` and this host's `ENROLL#…` in `otel-example-control`. Apply the [launch and rollback rules](rollouts.md#coordinate-releases-and-scale-out). Only [first deployment](../architecture/cdk-contract.md#first-deployment-without-a-circular-dependency) permits a confirmed absent pointer. Require a current bootstrap `PENDING` with null predecessor, the exact enrolled ASG, role, numbered template, route generation and registered manifest. Require a permit for this host and each unit before starting. A read error, stale override or mismatch blocks launch. Obtain the exact S3 object version for `releases/r0042/manifest.json` when selected. Verify the digest and each listed artifact, architecture, component inventory and reader compatibility before executing anything from that release. Select the exact pre-rendered MSK role variant for the approved flags or routes and verify its own digest. A [controlled replacement reboot](../automation/protocol.md#replace-a-live-disk-in-standby) is preparation only. Keep the installed predecessor stopped and restage the pending target without activating either revision.
+4. **Establish storage.** For live WAL roles follow the identity and mount gate below. Recovery boots with no data mount and both data services stopped. Wait for a fenced `stage` for the applicable recovery phase. Prepare the local action journal on root storage independently. An unavailable data disk must leave inspection, SSM and host monitoring operational.
 5. **Stage and activate.** For service starts resolve only the approved, unrevoked secret versions for the selected role and [eligible destinations](../specifications/collector.md). Build the runtime files with a restrictive umask and validate the candidate using the selected binary under the Collector account. Obtain the [start permits](../automation/protocol.md#start-permits-and-route-changes). Start and verify required forwarding listeners before starting the Collector. Report the observed revision and readiness through inspection. The controller verifies results before completing the launch hook, then verifies both NLB registrations for ingress. Only the controller publishes the active parameter at promotion after fleet convergence.
 
 The initial cloud-init run installs the boot units once. Every later boot repeats preparation and the [per-unit start checks](#service-ordering). Treat an interrupted action journal, uncertain prior writer or unresolved revision as recovery work. Keep data services stopped until the controller authorises each start. Require SSM Agent **3.3.2746.0 or later** before accepting commands.
@@ -82,7 +82,7 @@ Reserve numeric UID **981** and GID **981** for the non-login `otelcol` account 
 | --- | --- | --- |
 | `/usr/local/sbin/otel-control` | `root:root` 0750 | Verified host helper called by fixed SSM documents |
 | `/opt/otel/releases/r0042/` | `root:root` 0755 | Read-only release tree for service users. Binaries 0755 and non-secret manifest 0644 |
-| `/opt/otel/current` | Root-owned symlink | One selected release, for example `releases/r0042`. Only the helper can change the parent directory |
+| `/var/lib/otel-control/units/` | `root:root` 0700 | Independent `collector` and `forwarder` records at 0600 for installed, staged and observed state |
 | `/run/otelcol/r0042/` | `root:otelcol` 0750 | Volatile `collector.yaml`, `tls.crt` and `tls.key` at 0640 when required. Root-only `collector.env` at 0600 for systemd |
 | `/run/otel-forwarder/r0042/` | `root:otel-forwarder` 0750 | Separate service-private route files at 0640. Omit A entirely for `r0042` |
 | `/var/lib/otel-control/actions/` | `root:root` 0700 | Atomic, non-secret per-operation journals at 0600. The DynamoDB ledger survives host loss |
@@ -90,7 +90,9 @@ Reserve numeric UID **981** and GID **981** for the non-login `otelcol` account 
 | Mounted XFS root at the same path | `981:981` 0700 | Persistent files owned by `otelcol:otelcol` on active and recovery hosts |
 | `/etc/systemd/system/otel*.service` | `root:root` 0644 | Unit definitions contain paths and non-secret options only |
 
-Each release directory has a root-managed `runtime` symlink to its corresponding volatile directory. Stage into a separate directory on the same filesystem, verify every path and refuse unexpected symlinks. Replace the `current` symlink by atomic rename only after the drain and stop gates. Bind the forwarder's revision to the same selection. Reconstruct volatile files after a reboot. Clean obsolete credentials after activation or rollback. Keep the known compatible binaries for parked queues.
+Stage into a separate directory on the same filesystem, verify every path and reject symlinks. After the drain and stop gates, generate each unit's absolute binary, configuration and environment paths from its verified permit revision. Atomically install that unit's files, reload systemd and verify the loaded paths and graph digest before start. Never switch a shared symlink. Rebuild volatile files after reboot. Retain credentials only while needed and preserve compatible binaries for parked queues.
+
+Journal each unit's revision, presence, graph digest, boot, invocation and last verified stop separately. Staging leaves installed state unchanged. Check `ExpectedRevision` against the addressed unit's running revision or verified last stopped revision, using the prepared revision on first boot. For an omitted forwarder record `ABSENT` against the revision that omitted it and prove no slot, job, process or listener. Use that revision when adding it back. Host-wide actions check the Collector and report both states. After the forwarder moves to `r0042`, a stopped `r0041` Collector still requires `ExpectedRevision=r0041`. Reconcile partial transitions before rollback or retry.
 
 The [runtime environment](../specifications/rendered-configs.md#inputs-and-local-ports) supplies `OTEL_PRIVATE_IP`, `OTEL_TLS_CERT_FILE` and `OTEL_TLS_KEY_FILE` for ingress. Set `OTEL_WAL_DIRECTORY=/var/lib/otelcol/wal` only on verified WAL mounts. Supply `CLICKHOUSE_USERNAME` and `CLICKHOUSE_PASSWORD` only to a ClickHouse writer. Keep Ubuntu's `ca-certificates` current. [ClickHouse Cloud](../specifications/collector.md#clickhouse) uses system roots for verified TLS. Do not install a separate CA file, change global trust or override `SSL_CERT_FILE` or `SSL_CERT_DIR`.
 
@@ -98,7 +100,15 @@ Generate the environment file with systemd-compatible escaping, never by sourcin
 
 Install a persistent default-deny firewall for both IMDS addresses before starting any untrusted service. Permit only root and the explicitly identified bootstrap and managed-agent principals. Block forwarded access, remove network administration privileges from untrusted units and verify denial for data-service and unrelated UIDs after every reboot. Failed firewall verification blocks activation.
 
-For MSK Collectors set `AWS_CONFIG_FILE=/run/otelcol/aws/config` and `AWS_EC2_METADATA_DISABLED=true`. Stage a root-owned, Collector-readable default profile with the pinned AWS SDK's fixed `credential_process`. The unprivileged executable accepts no role argument. It requests short-lived credentials from a root-managed local broker that authenticates the caller's Unix UID and unit and selects the single approved ingress or egress broker role. Return credentials with expiration only to the requesting SDK process. Test renewal through credential expiry and role denial on the locked build. Never expose the EC2 profile, unrelated secrets or broker access to the forwarder. Block launch on unverified credential refresh.
+### Local credential and sender services
+
+T11 orders the applicable root-managed systemd units after `otel-prepare.service`. Use `Type=notify`, `NotifyAccess=main`, a bounded startup timeout and `Restart=no`. Only signal readiness after loading the verified policy and opening the required socket. Add `BindsTo=` and `After=` for each required service to the Collector. Keep the services available through shutdown and final inspection. On loss block new work, close admission, alert and reconcile before controlled restart.
+
+Use Unix stream sockets under `/run/otel-control/` (root-owned, no client writes to the directory), mode 0660 `root:otelcol`. Verify both peers with `SO_PEERCRED`, the expected executable, live PID, process start, UID, systemd unit and invocation. Accept only the authorised client for each verb. Frame each message as a four-byte big-endian length and one UTF-8 JSON object of at most 16 KiB. Require version 1, request ID and a matching reply within five seconds. Reject invalid lengths, duplicate or unknown fields, unexpected peers and timeouts. Never log frames.
+
+- **MSK ingress and egress.** T11 runs `otel-credential-broker.service` as root on `credentials.sock`. Set `AWS_CONFIG_FILE=/run/otelcol/aws/config` and `AWS_EC2_METADATA_DISABLED=true` for the Collector. The root-owned default profile specifies `credential_process = /usr/local/bin/otel-credentials`. Only that unprivileged child of the approved Collector can request `GET` with no arguments. The broker selects the host's single assigned Kafka role. Return only its temporary session to the client, which emits the SDK's `Version`, `AccessKeyId`, `SecretAccessKey`, `SessionToken` and `Expiration` JSON to the requesting SDK. Deny role selection, fallback credentials and forwarder access. Test refresh across expiry and fail closed on renewal failure.
+- **MSK egress and WAL replay.** T28 supplies `observe-sender` for `otel-observe-sender.service` on `sender.sock`. Only the root helper can arm, inspect or seal a launch. Before exec, `consume-start collector` arms the protected journal with the start ID, boot, invocation, revision, routes and inventory or Kafka position reference. Require an acknowledged `HELLO` from the actual Collector main process before dispatch. Follow [sender accounting](../specifications/monitoring.md#sender-accounting) with sequenced `BEGIN`, child attempt and return, and `END` events carrying start and dispatch IDs, route, signal, batch or record identity, applicable attempt ID and bounded outcome. Acknowledge each durable record by sequence before advancing. A gap, full journal, missing acknowledgement or disconnect blocks sends and clean handoff. Preserve outstanding work across failures.
+- **MSK egress only.** T22's root `otel-disposition-client.service` verifies the guard and start slot on `disposition.sock`. Use the instance profile, separate from Kafka credentials, to sign [private REST `POST /dispositions`](../architecture/cdk-contract.md#msk-record-dispositions) with SigV4. Require [current assignment and epoch](../automation/protocol.md#guarded-partition-ownership) before sending or marking.
 
 ## Verify the Nitro disk before mounting
 
@@ -142,7 +152,7 @@ The boot target runs `otel-prepare.service` as a oneshot with `RemainAfterExit=y
 3. Wait for that start job to succeed. Independently verify the running invocation, route digest, ownership of the expected sockets on 14318 and/or 14319, absence of disabled listeners and a valid response at `127.0.0.1:8889/metrics`. Return from the forwarder action. Only after a fresh `inspect` confirms readiness may the controller grant the Collector permit and issue its start. Repeat the local forwarder checks in `consume-start collector` immediately before consuming its own permit. When no route requires forwarding, require the forwarder stopped and both route sockets absent. Ordering alone or a queued `--no-block` job cannot prove readiness.
 4. Bound both starts by their permit and action deadlines. On failed notification, missing or stale evidence, a changed invocation or timeout, refuse the Collector start, keep admission closed and reconcile both slots and any running process. A fresh `inspect` must confirm each actual systemd invocation, revision, graph and listener set before the controller confirms that unit. Keep hook heartbeats independent.
 
-Use the following Collector service as the common base.
+Use the following Collector service for a permit selecting `r0042`. Generate the corresponding revision paths in the WAL drop-in and forwarder unit too.
 
 ```ini
 [Unit]
@@ -157,10 +167,10 @@ Type=simple
 User=otelcol
 Group=otelcol
 UMask=0077
-EnvironmentFile=/opt/otel/current/runtime/collector.env
-ExecStartPre=/opt/otel/current/otelcol-contrib validate --config=/opt/otel/current/runtime/collector.yaml
+EnvironmentFile=/run/otelcol/r0042/collector.env
+ExecStartPre=/opt/otel/releases/r0042/otelcol-contrib validate --config=/run/otelcol/r0042/collector.yaml
 ExecStartPre=+/usr/local/sbin/otel-control consume-start collector
-ExecStart=/opt/otel/current/otelcol-contrib --config=/opt/otel/current/runtime/collector.yaml
+ExecStart=/opt/otel/releases/r0042/otelcol-contrib --config=/run/otelcol/r0042/collector.yaml
 Restart=no
 KillSignal=SIGTERM
 TimeoutStopSec=90s
@@ -182,8 +192,8 @@ AssertPathIsMountPoint=/var/lib/otelcol/wal
 
 [Service]
 ExecStartPre=
-ExecStartPre=/opt/otel/current/otel-check-wal
-ExecStartPre=/opt/otel/current/otelcol-contrib validate --config=/opt/otel/current/runtime/collector.yaml
+ExecStartPre=/opt/otel/releases/r0042/otel-check-wal
+ExecStartPre=/opt/otel/releases/r0042/otelcol-contrib validate --config=/run/otelcol/r0042/collector.yaml
 ExecStartPre=+/usr/local/sbin/otel-control consume-start collector
 ReadWritePaths=/var/lib/otelcol/wal
 ```
@@ -192,11 +202,21 @@ The empty `ExecStartPre=` resets the inherited list so the WAL check runs first.
 
 Under a local exclusive lock, verify the live boot challenge, unconsumed permit, slot, unit, generations, deadline, graph digest, identity, storage and route permissions via strongly consistent controller inputs. Journal the consumed challenge and systemd invocation with sync and atomic rename before returning. Never hold the action lock across a call that waits for this pre-start helper. On stale or uncertain approval fail the unit and leave the slot unresolved for inspection. Reboot, automatic recovery, direct systemd start, rollback and replay cannot reuse a permit. A start racing a fence must be reconciled through [verified withdrawal or abort](../automation/protocol.md#close-a-route-without-racing-a-join), including any queued job. The minute reconciler may initiate a fresh controlled start only after disposition of the previous unit and WAL.
 
-After startup a forwarder failure must preserve retryable work and keep healthy destinations available. The ingress-only `otel-readiness.service` checks the permitted revision, local Collector health at `127.0.0.1:13133/healthz`, both TLS listeners and durable admission. Expose `/readyz` on the private address at 13134 to the NLB security group only. Emit certificate expiry from the actual served chain. A destination outage alone does not make a host unhealthy while it can still accept data durably.
+### Forwarder socket ownership
 
-**ClickHouse gate.** Before starting a writer verify the exact schema, identity, TLS and discovery grants. Discovery can fail during startup and silently omit columns. For a verified empty EBS start, capture the initial scrape and keep external access and readiness closed. Allow only the trusted local helper to submit authorised synthetic markers for this permit's `probeId` to this process at the host's own private address. Use TLS with the approved ingress DNS name for SNI and certificate validation. Require the controller to confirm the private Automation verifier's [T14](../tasks/T14.md) readback of the expected scope attributes, log event name and metric values for those marker IDs. Check the matching `PASS` and `RUNNING` for this boot, invocation, release and schema before opening readiness. Invalidate proof on restart.
+T11 reserves TCP 14318, 14319 and 8889 for the forwarder for the lifetime of the boot, including service failure. Place its root-managed service alone in a dedicated top-level slice, outside `system.slice`. Before starting untrusted workloads, enforce [SocketBindDeny](https://man7.org/linux/man-pages/man5/systemd.resource-control.5.html) for `tcp:14318-14319` and `tcp:8889` on every other workload slice including system, user and machine slices. Cover both IP families, wildcard binds and any additional slices. Restrict creation of new slices, movement between control groups, descriptor passing, network administration and BPF changes to trusted management. Give the forwarder a dedicated non-login UID. Refuse startup unless the host supports and enforces these controls, the ports are outside automatic allocation and there is no other listener. Keep the outgoing Collector UID restriction independently.
 
-For MSK egress and WAL replay, arm the local [T28 observer](../specifications/monitoring.md#collect-evidence-outside-the-export-path) before exec and verify its baseline for this invocation. Account for sender calls including failures before the remote ClickHouse guard can see them. For ClickHouse require the [first-insert guard or qualified build](../specifications/collector.md#startup-and-replay-gate) before joining or opening backlog. Block startup on missing protection.
+Verify actual listener ownership continuously and on any service transition. A missing forwarder must leave failed connects and retryable work, with no replacement listener until fresh activation. On policy loss isolate local forwarding, alert and reconcile exposed attempts as ambiguous before resumption. After startup a forwarder failure must preserve retryable work and keep healthy destinations available.
+
+### Ingress admission and readiness
+
+T11 runs `otel-admission.service` as root on ingress hosts. Order the Collector after it and bind the Collector to it. Signal service readiness once the default-deny rules are verified. Keep access to both private TLS listeners on 4317 and 4318 closed even while the Collector is binding. Monitor the actual process, revision, sockets, served certificates, `127.0.0.1:13133/healthz` and durable admission. Before starting a ClickHouse writer verify schema, identity, TLS and discovery grants.
+
+1. For a verified empty EBS start reserve TCP 14317 exclusively for the Collector using its own top-level slice and `SocketBindDeny=tcp:14317` on every other workload slice as [above](#forwarder-socket-ownership). Verify the serving process owns exactly `127.0.0.1:14317` for this receiver. Independently restrict connects to the admission unit's trusted helper. Only after a successful first scrape allow that helper to send the [marker fixture](../specifications/collector.md#empty-ebs-marker-verification) for this permit's `probeId` by plaintext loopback OTLP/gRPC to **main only**. Never send probes to A or B. Close the exception after use.
+2. Report bounded probe status through `inspect`. The controller checks the private Automation verifier's readback. The admission service strongly reads the exact slot and permit and requires `PASS` with `RUNNING` for the same probe, start, boot, invocation, process start, revision and schema. MSK ingress requires its own verified `RUNNING` and broker admission without the marker.
+3. Open the TLS listeners only through the NLB security group and atomically publish a short-lived root-owned receipt at `/run/otel-control/admission.json`. Refresh only while checks hold. The unprivileged `otel-readiness.service` consumes only that receipt, exposes `/readyz` privately on 13134 to the NLB group and reports certificate expiry from the observed chain. It has no controller or firewall authority. On stale proof, restart or supervision failure invalidate the receipt and close ingress, with expiring firewall allowances as a backstop. A destination outage alone does not evict a host with durable capacity.
+
+For MSK egress and WAL replay require the [sender baseline](#local-credential-and-sender-services) and, for ClickHouse, the [first-insert guard or qualified build](../specifications/collector.md#startup-and-replay-gate) before joining or opening backlog. Block startup on missing protection.
 
 Ingress gets 90 seconds for clean process exit after the [15-minute drain gate](rollouts.md#shared-drain-gate). MSK egress includes shutdown and broker handoff within its 15 minutes. On timeout keep the instance isolated, its start slot unresolved and its data protected. Never force-kill a hung writer or detach a mounted disk. If local shutdown is impossible, require an authorised EC2 stop after ASG isolation, independently verify compute fencing and treat the volume as crash-consistent through [snapshot recovery](../automation/protocol.md#wal-open-and-replay).
 
@@ -280,6 +300,10 @@ This example still serves `r0041`. After isolation and the verified drain, activ
 
 ### Inspect a disposable WAL copy
 
+On recovery boot, wait within the registration budget for a consistent read of `DEPLOY#example` / `RECOVERY#<instanceId>`. Match the isolated host, launch, operation, attempt, source, snapshot, phase and expiry. Verify the [historical revision, registered manifest and reader digest](../automation/protocol.md#recovery-artifacts), then prepare that reader before inspection. Keep the data units stopped. Never substitute the active release. Missing or conflicting projection data blocks recovery.
+
+Use separate fenced `stage` actions for inspection and replay with `ExpectedRevision` and `Revision` both set to the historical revision. The first verifies the offline reader without credentials. For replay, reread the projection after inspection and verified detach. Fetch the [derived replay YAML](../specifications/rendered-configs.md#ebs-recovery) only from its approved S3 bucket, key and version. Verify the digest, reader, new clone, queue set, current route permissions and destination identities. Stage only required runtime inputs. Validate with the historical binary against the verified replay mount. Recheck the projection and unit permit before exec. No caller-supplied location, stage action or inspection result grants a start.
+
 Only the recovery controller may dispatch `inspect-wal-copy` to the isolated recovery host. Bind `VolumeId` and `VolumeGeneration` to the disposable inspection clone, `FilesystemUuid` to the expected XFS UUID, `SnapshotId` to the locked image and `SourceVolumeId` to its detached original. The UUID is shared by restored copies. Require the exact [claim and lineage](../automation/protocol.md#wal-open-and-replay), current host, source and clone leases, matching AZ and verified [Nitro identity](#verify-the-nitro-disk-before-mounting). Reject the source, any live or replay disk, a second attachment, a conflicting job or a stale intent before mounting.
 
 1. Seal both data-service starts and verify absence of serving processes and queued jobs. Journal the dedicated inspection mount and reader invocation. Keep any XFS journal recovery confined to this copy. Require a verified read-only view for the pinned, release-compatible offline reader. Deny network access to that reader and provide no destination credentials. Never format, repair, initialise missing queue state or invoke Collector startup to inspect a queue.
@@ -288,7 +312,7 @@ Only the recovery controller may dispatch `inspect-wal-copy` to the isolated rec
 
 ## Inspect and extend XFS
 
-Merge this [Classic CloudWatch Agent disk configuration](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Agent-common-scenarios.html) into the root-managed `/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json` after verifying the active WAL mount. Preserve the built-in instance expression. Inject the **actual verified volume ID** as a literal custom dimension for this mount only. On every boot or attachment change regenerate the configuration, restart the agent and verify fresh series. Never copy the example volume ID to other hosts.
+Merge this [Classic CloudWatch Agent disk configuration](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Agent-common-scenarios.html) into the root-managed `/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json` after verifying the active WAL mount. Preserve the built-in instance expression. Inject the **actual verified volume ID** as a literal custom dimension for this mount only. Never copy the example volume ID to other hosts.
 
 ```json
 {
@@ -308,6 +332,12 @@ Merge this [Classic CloudWatch Agent disk configuration](https://docs.aws.amazon
 }
 ```
 
+On every boot or attachment change regenerate and atomically replace the complete configuration. Have the privileged helper apply it through the agent control tool. Require successful translation, agent health and fresh series before enrolment or growth.
+
+```bash
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+```
+
 Verify fresh `disk_used_percent`, `disk_free` and `disk_total` series using their complete emitted dimension sets. Match the instance, volume, mount, filesystem and current device before consulting the growth policy. Never substitute host-wide or root metrics. After reattachment, restart the trend window on the new identity and keep historical measurements for incident analysis.
 
 These local reads show the evidence required by the inspection action. Run only on the intended host with authorised diagnostics. The NVMe example assumes inventory already resolved `/dev/nvme1n1` on this boot. Do not persist that name or use it to select a volume on another boot.
@@ -315,8 +345,7 @@ These local reads show the evidence required by the inspection action. Run only 
 ```bash
 systemctl is-active snap.amazon-ssm-agent.amazon-ssm-agent.service
 systemctl is-active amazon-cloudwatch-agent.service otelcol.service
-systemctl show otelcol.service --property=MainPID,ActiveState,SubState,NRestarts
-readlink -e /opt/otel/current
+systemctl show otelcol.service otel-forwarder.service --property=MainPID,ActiveState,SubState,NRestarts,InvocationID,FragmentPath,DropInPaths
 findmnt --target / --output TARGET,SOURCE,FSTYPE,MAJ:MIN
 lsblk --bytes --output NAME,TYPE,PKNAME,MAJ:MIN,SIZE,MODEL,SERIAL,FSTYPE,UUID,MOUNTPOINTS
 nvme id-ctrl -V /dev/nvme1n1

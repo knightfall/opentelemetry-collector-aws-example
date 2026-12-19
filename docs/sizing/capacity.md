@@ -75,7 +75,7 @@ Let `r` be the measured incoming bytes per second for one destination and `c` it
 
 - Set topic retention above outage plus detection, repair, catch-up and safety margin. Check partition byte retention and group offset retention independently. Document how long a disabled exporter can safely stay off. Do not silently reset expired offsets.
 - Size storage from encoded broker ingress × retention × replication factor three. Each signal is produced once. Include segment and index overhead, skew and operational headroom per broker. Account for every active consumer group in read and egress budgets.
-- For example, 1 MiB/s aggregate broker ingress over 48 hours uses 168.75 GiB before replication. Three replicas need 506.25 GiB. On three brokers with overhead 1.20, skew 1.15 and 60% target occupancy, round up to 389 GiB per broker. This retention works only when the measured recovery budget fits.
+- For example, 1 MiB/s aggregate broker ingress over 48 hours uses 168.75 GiB before replication. Three replicas need 506.25 GiB. On three brokers with overhead 1.20, skew 1.15 and 60% target occupancy, round up to 389 GiB per broker. This is a storage calculation only. Qualify the [synchronous disposition budget](#synchronous-disposition-budget) and the complete recovery time separately.
 - Configure bounded [MSK storage autoscaling](https://docs.aws.amazon.com/msk/latest/developerguide/msk-autoexpand.html). Allow for its six-hour interval between scaling actions. Reserve enough capacity before an incident. The EC2 WAL workflow must never target broker storage.
 
 ### Worker memory and synchronous inserts
@@ -99,11 +99,34 @@ Exercise all 108 assignments with the most memory-intensive permitted data. Bloc
 
 Measure synchronous ClickHouse inserts per table and active parts per table partition. MSK egress sends without queue batching. For a synthetic high-request-rate case, suppose each second brings 300 trace records, 300 log records and 300 metric records, each metric record spanning all five metric families. If each record inserts once per applicable table, this requires 300 inserts/s per table, 2,100 inserts/s overall. Clearing a 24-hour backlog in 12 hours with continued arrivals requires **three times** the steady rate, or 900 inserts/s per table and 6,300 total before retries and duplicates. Verify the actual statement counts.
 
-At 12 equally loaded Kafka partitions per signal this example needs 75 records/s per partition during catch-up. With one record in flight, an 80% operating target permits `0.8 / 75` seconds, about 10.7 ms, of mean complete processing time per record. Test skew and slow partitions separately. Measure new parts, active and inactive parts, merge backlog, insert latency, throttling and rejected inserts under the real table partitioning. Bound by the sink owner's approved limits. Reject unbounded part growth, stalls or a missed catch-up deadline even if total bytes per second fit. Requalify larger sender batches or additional sink capacity while preserving synchronous confirmation.
+Measure new parts, active and inactive parts, merge backlog, insert latency, throttling and rejected inserts under the real table partitioning. Bound by the sink owner's approved limits. Reject unbounded part growth, stalls or a missed catch-up deadline even if total bytes per second fit. Requalify larger sender batches or additional sink capacity while preserving synchronous confirmation.
+
+### Synchronous disposition budget
+
+Count eligible Kafka records per destination, independently of SQL statement count. Each successful first attempt requires a [claim and settlement](../architecture/cdk-contract.md#msk-record-dispositions). Both operations call the private API Gateway REST endpoint and invoke Lambda synchronously. Each transaction writes the disposition and checks the current ownership row. At 900 records/s per signal the lower bound is `900 × 3 signals × eligible destinations × 2 calls` per second.
+
+| Work per second | Main only | Main, A and B catching up together |
+| --- | ---: | ---: |
+| Eligible attempts across three signals | 2,700 | 8,100 |
+| REST requests and matching Lambda invocations, each | 5,400 | 16,200 |
+| DynamoDB transactional disposition writes | 5,400 | 16,200 |
+| Transactional ownership condition reads | 5,400 | 16,200 |
+
+Add measured readbacks, marking checks, exclusions, retries, duplicate calls, conflicts and reconciliation. Size for peak bursts as well as sustained rates. A full reassignment of nine groups across 12 partitions needs 108 seals and 108 new [controller epoch grants](../automation/protocol.md#guarded-partition-ownership), even for the same members. Count callback requests, broker and start checks, conditional ownership changes and receipts. Measure the peak transition rate, contention on the ownership keys and time blocked waiting for grants.
+
+Check available regional and account quotas after other workloads, including API rate and burst limits, Lambda invocation rate, concurrency and scaling, and DynamoDB throughput per table and hot partition. Measure actual read and write units for the item sizes and transaction mix. Check peak simultaneous calls against available concurrency. Reject missing measurements or quotas, unbounded retry rates or demand above any approved operating limit. For example, a synthetic remaining allowance of 10,000 REST requests/s already rules out the three-destination case.
+
+At 12 equally loaded partitions per signal, each group needs `900 / 12 = 75` records/s per partition. With one record in flight, an 80% operating target allows `0.8 / 75` seconds, about **10.7 ms for the entire mean record cycle**. Use a monotonic clock on the worker to measure fetch and decode, the helper and both synchronous calls including database work, sink confirmation and marking. Include stalls and retry delays. Verify tail latency against deadlines.
+
+Time catch-up through independently verified commits under continuing input. Keep the recovery clock running through rebalances and epoch changes. Reject missing timing evidence or a retention window too short for the measured outage, detection, repair, catch-up and safety margin.
+
+For balanced load require at least `ceil(records per second per signal × measured seconds per record / operating fraction)` partitions per signal for the slowest group. Check the busiest actual partition separately. At a synthetic 20 ms per cycle, `ceil(900 × 0.020 / 0.8) = 23`. Reject the 12-partition plan. Increasing to 23 would require `23 × 9 = 207` assignments and `207 × 80 + 2,048 = 18,608 MiB` against a 12,288 MiB soft threshold. Recompute worker memory, broker limits, assignment costs and throughput together before approving a new profile.
 
 ## Estimate and control spend
 
 Generate a per-Region worksheet with pricing source, currency, date and stated assumptions. Report steady, one-zone-failure, recovery and maximum-growth cases. Include hours of baseline, surge and retained EC2 capacity, gp3 GiB-months and extra IOPS or throughput, MSK brokers and storage, load balancer and capacity units, NAT and interface endpoints per AZ, transfer by path, telemetry egress, CloudWatch logs and custom metrics, KMS, secrets, S3 versions, Lambda invocations, durable operations and stored state, queues and DynamoDB.
+
+Price the MSK disposition path separately from durable orchestration. Over 12 hours the [two catch-up cases](#synchronous-disposition-budget) require at least 233,280,000 or 699,840,000 REST requests respectively, with the same number of Lambda invocations, transactional writes and ownership checks each. Multiply measured volumes by the applicable rates for requests, endpoint traffic, Lambda duration and memory, DynamoDB capacity, retained rows and point-in-time recovery. Include controller epoch changes, retries and unresolved holds through reconciliation. Count continuing arrivals once during catch-up. Reject an unknown or exceeded cost ceiling.
 
 Expose the incremental cost of each growth request and retained volume. For V20 include 172 additional provisioned GiB after growth. Budget the source throughout retention, encrypted snapshot storage for the full protection period, each full-size gp3 replay clone including failed attempts, attached host hours, any paid restore acceleration, KMS and replay traffic. A single concurrent 515 GiB clone and its 515 GiB source already consume 1,030 provisioned GiB before counting fleet replacements or snapshots. Estimate snapshot charges conservatively from written blocks including test prefill and later changes. Reconcile against billed storage, retention dates and clone lifetimes. Record the approved retry and concurrent clone limits, ownership, key dependencies and evidence of final disposition.
 

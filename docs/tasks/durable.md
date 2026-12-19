@@ -8,12 +8,12 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 **Provide durable TypeScript workflow constructs** · [Focused instructions](T42.md)
 
-- **Prerequisites** — [T01](foundation.md#t01), [T07](infrastructure.md#t07), [T09](infrastructure.md#t09), [T10](infrastructure.md#t10), [T13](infrastructure.md#t13), [T20](data-plane.md#t20)
+- **Prerequisites** — [T01](foundation.md#t01), [T07](infrastructure.md#t07), [T09](infrastructure.md#t09), [T10](infrastructure.md#t10), [T13](infrastructure.md#t13), [T14](data-plane.md#t14), [T20](data-plane.md#t20)
 - **Requirements** — [R17](../requirements/traceability.md#r17)
 - **Contracts** — [workflows](../automation/workflows.md)
 - **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V15](../testing/scenarios.md#v15-durable-replay-and-retries)
 
-- [ ] Create scoped Node.js 24 durable Lambda constructs, named entry points, bounded deadlines, immutable versions and aliases. Provide separate marker, sealed hook and disposition handler bindings with least privilege. Bind T10’s registration validator in the empty phase before the first pointer is created. Own the fixed SSM command schemas, VPC-only broker observer and separate first-position initializer with a dedicated session and network path. Separate short dispatch and scheduled discovery from durable execution.
+- [ ] Create scoped Node.js 24 durable Lambda constructs, named entry points, bounded deadlines, immutable versions and aliases. Bind T14's marker verifier and the sealed hook interface. Implement the disposition handler and its private IAM API with least privilege. Bind T10’s registration validator in the empty phase before the first pointer is created. Own the fixed SSM command schemas, VPC-only broker observer and separate first-position initializer with a dedicated session and network path. Separate short dispatch and scheduled discovery from durable execution.
 - [ ] Synthesis shows durable configuration, pinned dependencies and constrained IAM. Old versions survive active executions. No Step Functions state machine is present.
 
 ## T43

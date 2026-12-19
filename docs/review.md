@@ -65,6 +65,23 @@ Additional findings from the full review cover the operational steps and ownersh
 | Offline reader and extended replay lack actionable steps | [Separate inspection and replay](automation/protocol.md#wal-open-and-replay), preserve gp3 performance and hand off long executions | V08, V15, V20 |
 | Concurrent unit starts can bypass forwarder readiness | [Issue distinct grants and reconcile active slots](automation/protocol.md#start-permits-and-route-changes) | V07, V11 |
 
+## Ownership and evidence checks
+
+- Require [authenticated worker identity](architecture/cdk-contract.md#msk-record-dispositions) and [transactional assignment boundaries](automation/protocol.md#guarded-partition-ownership). Test swapped identities and same-member reassignment in V10 and V19.
+- [Keep local forwarding ports reserved](deployment/ubuntu.md#forwarder-socket-ownership) after service failure. V06 checks that an unrelated process cannot acknowledge delivery.
+- [Retain live EBS evidence independently](specifications/durability.md#independent-ebs-recovery-evidence). In V08 and V20 the controller must recover after losing the root disk without using the test harness as a production data source.
+- Require [T19 before T33 and T28 before T34](tasks/README.md) so the VM and delivery tests have the actual replay helpers and observer.
+
+## Operational follow-up
+
+| Decision | Verification |
+| --- | --- |
+| Use [main-only probes](specifications/collector.md#empty-ebs-marker-verification) and privileged admission. Keep ordinary client routes unchanged. | V05, V06, V11 |
+| Trigger assignment checks at changes and [budget synchronous dispositions](sizing/capacity.md#synchronous-disposition-budget). Verify the [broker credential path](deployment/ubuntu.md#prepare-the-instance) with deployment-supplied seeds. | V10, V19, V22 |
+| Reserve all required zonal spares before fencing. Use per-unit activation and [bounded deployment attempts](automation/protocol.md#deadlines-and-retries). Verify alarms through the entire controller bake. | V13–V15 |
+| [Stage historical recovery artifacts](automation/protocol.md#recovery-artifacts) and verify CloudWatch Agent configuration translation after disk changes. | V08, V11, V20 |
+| [Require T14 before T42 and T28 before T19](tasks/README.md). Keep the active parameter out of CloudFormation and scaling schedules out of bootstrap. | V02, V19 |
+
 ## Approval boundary
 
 Read the [checks performed](testing/example-checks.md) separately from the [qualification scenarios](testing/scenarios.md). This pull request changes the blueprint. It grants no deployment authority and assigns no implementation issue. A workflow cannot convert a missing observation or an unavailable capability into a successful result. Record the approved specification commit before creating the issues.

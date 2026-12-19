@@ -13,7 +13,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [collector](../specifications/collector.md)
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V05](../testing/scenarios.md#v05-ingress-and-delivery), [V06](../testing/scenarios.md#v06-credentials-and-redaction)
 
-- [ ] Render the three signal pipelines, memory limits and receiver protocols. Provide matching ClickHouse DDL and a distinct least-privilege writer using confirmed inserts. Document maturity and upgrade considerations.
+- [ ] Render the three ordinary signal pipelines, isolated main-only EBS probe pipelines, memory limits and receiver protocols. Provide matching ClickHouse DDL and a distinct least-privilege writer using confirmed inserts. Document maturity and upgrade considerations.
 - [ ] Test explicit native TLS, schema checks and restricted writer grants locally. Own startup preflight, the replay schema guard contract and [empty EBS verification](../specifications/collector.md#empty-ebs-marker-verification). Supply the probe fixture, marker views and read-only handler for T42. Reject stale proof, missing fields and shared credentials. T32 checks real TLS and cold starts. T34 compares stored traces, logs and metric families.
 
 ## T15
@@ -68,12 +68,12 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 **Recover retained and orphaned WAL volumes** · [Focused instructions](T19.md)
 
-- **Prerequisites** — [T18](data-plane.md#t18), [T43](durable.md#t43), [T44](durable.md#t44)
+- **Prerequisites** — [T18](data-plane.md#t18), [T28](operations.md#t28), [T43](durable.md#t43), [T44](durable.md#t44)
 - **Requirements** — [R10](../requirements/traceability.md#r10), [R17](../requirements/traceability.md#r17), [R18](../requirements/traceability.md#r18)
 - **Contracts** — [durability](../specifications/durability.md), [workflows](../automation/workflows.md)
 - **Verification** — [V08](../testing/scenarios.md#v08-ebs-queue-crash-recovery), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work), [V20](../testing/scenarios.md#v20-live-ebs-recovery)
 
-- [ ] Implement inventory discovery, exclusive claim, protected snapshot, same-zone clone and isolated replay including unmount. Pin the compatible binary and destination identities. Record cleared, parked and quarantined outcomes separately.
+- [ ] Build and verify the version-locked Go inspection tool and historical artifact projection. Implement inventory discovery, exclusive claim, protected snapshot, same-zone clone and isolated replay including unmount. Pin the compatible binary and destination identities. Record cleared, parked and quarantined outcomes separately.
 - [ ] A duplicate claimant, wrong zone or incompatible reader cannot mount the store. Verify state transitions with controlled adapters. T36 and T38 prove actual eligible recovery after abrupt loss while preserving parked and uncertain disks.
 
 ## T20

@@ -8,6 +8,8 @@
 - Correct first deployment, zonal Standby and retained-host disposal. Fence duplicate lock claims and limit metadata access. Account for active backlog before promising an outage window.
 - Specify the [EBS live dispatch gate](docs/specifications/durability.md#live-dispatch-gate), MSK record guards and staged withdrawal, ClickHouse projections and [HTTP 408 handling](docs/testing/example-checks.md#http-exporter-retry-probe).
 - Define bootstrap promotion, authorized rollback, restricted marker and hook handlers, per-unit readiness, offline inspection and replay handoff. Use system trust for ClickHouse Cloud without a custom CA file. Budget a lone MSK worker.
+- Bind MSK settlements to authenticated workers and assignment changes. Reserve local listener ports through failures. Require independent EBS evidence and align test prerequisites.
+- Separate main-only probes, per-unit activation and historical recovery staging. Budget MSK disposition requests, zonal surge, multi-host rollouts and recovery. Specify private broker discovery and credential renewal.
 - Record [loopback observations](docs/testing/example-checks.md#runtime-metric-probe). Keep cloud qualification and implementation approval outstanding. Use pull requests for all repository changes.
 
 ## Blueprint v3.1 · technical review

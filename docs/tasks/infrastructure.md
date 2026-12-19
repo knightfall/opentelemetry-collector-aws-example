@@ -49,7 +49,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [configuration](../specifications/configuration.md), [controls](../security/controls.md), [workflows](../automation/workflows.md)
 - **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V06](../testing/scenarios.md#v06-credentials-and-redaction), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work)
 
-- [ ] Define storage keys, encrypted S3 artifact versions, manifests, active parameter and protected DynamoDB operation and inventory records. Implement separate S3 staging and the registration validator. Test object identity, renderer compatibility and predecessor with synthetic adapters. T42 owns deployment of the handler.
+- [ ] Define storage keys, encrypted S3 artifact versions, manifests and protected DynamoDB operation and inventory records. For the active parameter define only its name and policy. Implement separate S3 staging and the registration validator. Test object identity, renderer compatibility and predecessor with synthetic adapters. T42 owns deployment of the handler. Never synthesize the active parameter as a CloudFormation resource.
 - [ ] Reject a modified artifact and stale release. Restore a prior manifest by version. No secret, raw telemetry or rendered credential appears in the artifact or history.
 
 ## T11

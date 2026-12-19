@@ -36,6 +36,8 @@ The [restricted forwarding service](collector.md#forwarding-boundary) terminates
 
 ## EBS ingress
 
+Use two receivers in the same Collector. The three client pipelines take only `otlp`. The three [startup probe pipelines](collector.md#empty-ebs-marker-verification) take only `otlp/probe`, a plaintext gRPC receiver on `127.0.0.1:14317` restricted by the host to the admission helper. It accepts synthetic markers only. Keep it off the NLB. Both paths reference the same `clickhouse/main` instance per signal, so the probes add no queues.
+
 This example uses the [worked capacity calculation](../sizing/capacity.md#worked-example). A logical cap of 36,238,786,560 bytes equals 33.75 GiB for **each** of nine signal and exporter queues. The combined logical cap is 303.75 GiB. The example starts with a 343 GiB volume, reserves space for physical overhead and permits controlled expansion. It does not assume a full set of logical queues fits on the initial disk.
 
 Use the [file storage extension](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/v0.167.0/extension/storage/filestorage) and [exporter queue](https://github.com/open-telemetry/opentelemetry-collector/blob/v0.167.0/exporter/exporterhelper/README.md#persistent-queue). The queue accepts work before batching. A batch flushes at 512 KiB or one second, with a 4 MiB target maximum. Verify the largest individual item, serialized request and wire overhead against the sink's real limits. Each queue has four consumers. Account for up to 36 concurrent export attempts and test that the 2 GiB memory limiter and 512 MiB spike allowance leave enough memory for the other services and filesystem.
@@ -76,6 +78,12 @@ receivers:
         include_metadata: false
         max_request_body_size: 4194304
         compression_algorithms: ["", gzip]
+  otlp/probe:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:14317
+        include_metadata: false
+        max_recv_msg_size_mib: 4
 
 processors:
   memory_limiter:
@@ -199,6 +207,18 @@ service:
       receivers: [otlp]
       processors: [memory_limiter]
       exporters: [clickhouse/main, otlp_http/a, otlp_http/b]
+    traces/probe:
+      receivers: [otlp/probe]
+      processors: [memory_limiter]
+      exporters: [clickhouse/main]
+    metrics/probe:
+      receivers: [otlp/probe]
+      processors: [memory_limiter]
+      exporters: [clickhouse/main]
+    logs/probe:
+      receivers: [otlp/probe]
+      processors: [memory_limiter]
+      exporters: [clickhouse/main]
 ```
 
 The [ClickHouse exporter](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/v0.167.0/exporter/clickhouseexporter) expects the `otel` database and all mapped tables to exist. Require verified TLS on the native TCP connection. Test retrieval of known IDs and metric values from a real server. Neither table existence nor grants can be verified by parsing YAML.
@@ -209,7 +229,7 @@ Derive the recovery file from the **original queue-compatible EBS configuration*
 
 1. Mount only the verified clone at `/var/lib/otelcol/wal`. Verify UID and GID `981:981` and mode `0700` on the mount root. Preserve all file paths and the complete `file_storage/wal` definition. Keep both service extensions and local telemetry.
 2. Replace the **entire** `receivers` map with `{otlp: {protocols: {http: {endpoint: "127.0.0.1:14320", include_metadata: false, max_request_body_size: 4194304, compression_algorithms: ["", gzip]}}}}`. Remove all ingress IP, certificate and key inputs. Configure no senders, deny local connections to this port and exclude this host from ASGs and target groups. The receiver only instantiates the pipelines.
-3. For each original signal pipeline, retain the intersection of its original exporter list, the inventoried pending queues approved for this attempt and the currently authorized routes. Preserve signal, pipeline and exporter IDs, ordering, memory limiter and queue settings. Drop pipelines with empty intersections and remove all unreferenced exporters. If nothing remains, do not start. Resolve only the credentials and local listeners for the surviving identities. Require the [first-insert guard](collector.md#startup-and-replay-gate) for any ClickHouse work.
+3. Remove `traces/probe`, `metrics/probe` and `logs/probe` even when replaying ClickHouse. For each original client pipeline, retain the intersection of its original exporter list, the pending queues approved for this attempt and the currently authorized routes. Preserve signal, pipeline and exporter IDs, ordering, memory limiter and queue settings. Drop pipelines with empty intersections and remove all unreferenced exporters. If nothing remains, do not start. Resolve only the credentials and local listeners for the surviving identities. Require the [first-insert guard](collector.md#startup-and-replay-gate) for any ClickHouse work.
 4. For example, replaying only a parked A log queue after `r0043` keeps just `logs` with `receivers: [otlp]`, `processors: [memory_limiter]` and `exporters: [otlp_http/a]`. Retain only `otlp_http/a` unchanged and A's listener on 14318. Validate the result before any authorized replay. Stop on changed ownership, incompatible metadata, unknown outcome or withdrawn permission.
 
 ## MSK ingress
@@ -631,7 +651,9 @@ The same resolver runs for a normal refresh and the SSM fast path. A change is s
 
 For the fully provisioned fixture pre-render MSK egress variants `00`, `10`, `01` and `11` in A,B order. Give each a separate immutable object version and digest in the [release manifest](release-example.md). At startup require a current controller permit matching the variant's exact route set. Isolate the worker if the approved variant is unavailable. Never rewrite the verified artifact locally.
 
-| A | B | EBS exporters in all three pipelines | MSK header values A, B | Egress group families |
+Change only the EBS client exporter lists. Keep all three probe pipelines fixed to `[clickhouse/main]` through disablement, restoration and rollback.
+
+| A | B | EBS exporters per client pipeline | MSK header values A, B | Egress group families |
 | --- | --- | --- | --- | --- |
 | off | off | `clickhouse/main` | `"0"`, `"0"` | main |
 | on | off | `clickhouse/main`, `otlp_http/a` | `"1"`, `"0"` | main, a |
@@ -646,7 +668,7 @@ For the fully provisioned fixture pre-render MSK egress variants `00`, `10`, `01
 | `r0042` | `false` | 6 across main and B | `"0"`, `"1"` | 6 | 14319 only |
 | `r0043` | `true` | 9 across main, A and B | `"1"`, `"1"` | 9 | 14318 and 14319 |
 
-For [the change to `r0042`](../automation/protocol.md), remove `otlp_http/a` and set the EBS exporter list for traces, metrics and logs to `[clickhouse/main, otlp_http/b]`. Preserve A's three queue identities and files. If any work remains, retain the fenced source and use a fresh verified empty volume for live traffic. In MSK mode first retire `kafka/a_traces`, `kafka/a_metrics`, `kafka/a_logs`, their pipelines `traces/a`, `metrics/a`, `logs/a`, `transform/validate_a`, `filter/route_a` and `otlp_http/a`. Keep each group's committed position per partition. Then publish the ingress revision with `otelcol.route.a` set to `"0"`. Omit A's listener and secret lookup on every host without that route.
+For [the change to `r0042`](../automation/protocol.md), remove `otlp_http/a` and set the EBS client exporter list for `traces`, `metrics` and `logs` to `[clickhouse/main, otlp_http/b]`. Preserve A's three queue identities and files. If any work remains, retain the fenced source and use a fresh verified empty volume for live traffic. In MSK mode first retire `kafka/a_traces`, `kafka/a_metrics`, `kafka/a_logs`, their pipelines `traces/a`, `metrics/a`, `logs/a`, `transform/validate_a`, `filter/route_a` and `otlp_http/a`. Keep each group's committed position per partition. Then publish the ingress revision with `otelcol.route.a` set to `"0"`. Omit A's listener and secret lookup on every host without that route.
 
 For `r0043`, restore the original identities and A's listener. For MSK, restore the filtered consumers before enabling new ingress assignments. Apply [drain and rollback rules](../deployment/rollouts.md#shared-drain-gate) to each host. Keep the previous compatible reader until all parked work is accounted for.
 
@@ -661,9 +683,12 @@ A client sends [log `s103`](release-example.md#expected-record-ledger) over HTTP
 
 1. Save each block separately. Use the official Linux `otelcol-contrib` binary matching v0.167.0 and verify its checksum. Supply a synthetic ingress certificate and key, dummy ClickHouse values, `127.0.0.1` for the fixture address and a pre-existing disposable directory for the fixture WAL. Use an isolated SDK profile with metadata disabled for [offline validation](../testing/example-checks.md#collector-configuration). Never point this check at a live queue.
 2. Run `otelcol-contrib validate --config=file:collector.yaml` against each file. Repeat after rendering each switch combination. Reject a missing WAL directory. On a live host the mount identity check is an additional prerequisite.
-3. Check the [delivery scenarios](../testing/scenarios.md) with real test receivers, ClickHouse, Kafka and the authenticated forwarder. Inspect the two raw routing headers, the actual metadata value type, off-period exclusion, non-advancing failed offsets and replay. Validation cannot establish TLS connectivity, secret isolation, crash durability, routing outcomes or 24-hour capacity.
+3. Inspect the graph for each switch pair in table order. Require six EBS ingress pipelines and respectively 3, 6, 6 and 9 distinct signal and exporter queues. Reject any client receiver in a probe pipeline, any optional exporter reachable from `otlp/probe`, or any probe component in MSK or replay. Verify queue counts and isolation at runtime, including an unavailable A or B and a client imitating marker attributes.
+4. Check the [delivery scenarios](../testing/scenarios.md) with real test receivers, ClickHouse, Kafka and the authenticated forwarder. Inspect the two raw routing headers, the actual metadata value type, off-period exclusion, non-advancing failed offsets and replay. Validation cannot establish TLS connectivity, secret isolation, crash durability, routing outcomes or 24-hour capacity.
 
 The three all-enabled examples above passed configuration validation with `otelcol-contrib version 0.167.0` using synthetic local inputs. A separate check parsed the YAML, applied the switch changes in memory and validated all 12 combinations of three roles and four switch states. Each active egress pipeline had a unique group ID. The A-only log recovery configuration derived above also passed. The validator rejected a missing WAL directory as intended.
+
+See the [marker isolation probe](../testing/example-checks.md#marker-isolation-probe) for the separate runtime queue check.
 
 A loopback HTTP receiver using the same compression and body limits as both ingress roles received three gzipped OTLP JSON log requests padded with trailing JSON whitespace. Each compressed body was 4,174 bytes. Decoded sizes of 4,194,303 and 4,194,304 bytes produced HTTP 200 and a debug export. At 4,194,305 bytes it returned HTTP 400 with no export. This isolated check covered the HTTP decoder only. Verify gRPC and the complete TLS pipelines separately.
 

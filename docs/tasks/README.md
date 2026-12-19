@@ -35,10 +35,10 @@ Each wave depends only on earlier waves. Start an individual task as soon as its
 | 11 | [T16](data-plane.md#t16), [T43](durable.md#t43), [T45](durable.md#t45) |
 | 12 | [T17](data-plane.md#t17), [T44](durable.md#t44) |
 | 13 | [T18](data-plane.md#t18), [T21](data-plane.md#t21), [T27](operations.md#t27) |
-| 14 | [T19](data-plane.md#t19), [T22](data-plane.md#t22) |
-| 15 | [T28](operations.md#t28), [T34](verification.md#t34) |
-| 16 | [T23](operations.md#t23), [T29](operations.md#t29), [T37](verification.md#t37) |
-| 17 | [T24](operations.md#t24), [T30](operations.md#t30) |
+| 14 | [T22](data-plane.md#t22) |
+| 15 | [T28](operations.md#t28) |
+| 16 | [T19](data-plane.md#t19), [T23](operations.md#t23), [T29](operations.md#t29), [T34](verification.md#t34) |
+| 17 | [T24](operations.md#t24), [T30](operations.md#t30), [T37](verification.md#t37) |
 | 18 | [T25](operations.md#t25), [T26](operations.md#t26), [T33](verification.md#t33) |
 | 19 | [T35](verification.md#t35), [T36](verification.md#t36), [T46](durable.md#t46), [T47](durable.md#t47) |
 | 20 | [T38](verification.md#t38), [T40](verification.md#t40) |
@@ -67,7 +67,7 @@ Each wave depends only on earlier waves. Start an individual task as soon as its
 | [T16](T16.md) | Implement the header-authorized destination | T09, T14, T15 | Pending |
 | [T17](T17.md) | Enforce independent destination eligibility | T14, T15, T16 | Pending |
 | [T18](T18.md) | Provision EBS WAL and persistent exporter queues | T06, T13, T17 | Pending |
-| [T19](T19.md) | Recover retained and orphaned WAL volumes | T18, T43, T44 | Pending |
+| [T19](T19.md) | Recover retained and orphaned WAL volumes | T18, T28, T43, T44 | Pending |
 | [T20](T20.md) | Provision private replicated MSK and signal topics | T06, T07, T10 | Pending |
 | [T21](T21.md) | Implement synchronous MSK ingestion | T13, T17, T20, T32 | Pending |
 | [T22](T22.md) | Implement independent MSK delivery and replay | T21, T32, T42 | Pending |
@@ -81,8 +81,8 @@ Each wave depends only on earlier waves. Start an individual task as soon as its
 | [T30](T30.md) | Expand gp3 WAL and verify XFS growth | T18, T29, T43, T44 | Pending |
 | [T31](T31.md) | Maintain an emulator capability matrix | T04 | Pending |
 | [T32](T32.md) | Build the local telemetry environment | T12, T14, T31 | Pending |
-| [T33](T33.md) | Verify Ubuntu boot and disk identity in a VM | T11, T18, T23, T30 | Pending |
-| [T34](T34.md) | Verify the complete delivery matrix | T17, T18, T22, T32 | Pending |
+| [T33](T33.md) | Verify Ubuntu boot and disk identity in a VM | T11, T18, T19, T23, T30 | Pending |
+| [T34](T34.md) | Verify the complete delivery matrix | T17, T18, T22, T28, T32 | Pending |
 | [T35](T35.md) | Exercise drain-first changes and rollback | T25, T26, T33, T34, T45 | Pending |
 | [T36](T36.md) | Test persistent queue loss and recovery paths | T19, T30, T33, T34 | Pending |
 | [T37](T37.md) | Test Kafka offset and replica failure paths | T22, T34 | Pending |
@@ -90,7 +90,7 @@ Each wave depends only on earlier waves. Start an individual task as soon as its
 | [T39](T39.md) | Qualify outage and catch-up capacity | T06, T35, T36, T37, T38, T46 | Pending |
 | [T40](T40.md) | Publish and drill operational runbooks | T19, T25, T26, T30, T47 | Pending |
 | [T41](T41.md) | Assess Well-Architected readiness and release | T35, T36, T37, T38, T39, T40, T48 | Pending |
-| [T42](T42.md) | Provide durable TypeScript workflow constructs | T01, T07, T09, T10, T13, T20 | Pending |
+| [T42](T42.md) | Provide durable TypeScript workflow constructs | T01, T07, T09, T10, T13, T14, T20 | Pending |
 | [T43](T43.md) | Fence overlapping operations and replay | T42 | Pending |
 | [T44](T44.md) | Handle retries and reconcile interrupted work | T43 | Pending |
 | [T45](T45.md) | Build the local durable execution harness | T04, T42 | Pending |

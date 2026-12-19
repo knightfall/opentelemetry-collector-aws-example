@@ -14,8 +14,8 @@ Generate a complete role-specific configuration from the immutable release and p
 
 | Role | Input and processing | Output |
 | --- | --- | --- |
-| EBS ingress | One OTLP receiver, one pipeline per signal and a memory limiter first | Fan out to ClickHouse and the selected OTLP exporters, each with persistent sending queues |
-| MSK ingress | Same receiver and signal pipelines, memory limiter first | Synchronous Kafka producer with trusted route flags. No destination credentials on this host |
+| EBS ingress | Client and local probe OTLP receivers, each with three signal pipelines and a memory limiter first | Clients fan out to ClickHouse and selected OTLP exporters. Probes share only the three ClickHouse queues |
+| MSK ingress | Client OTLP receiver and three signal pipelines, memory limiter first | Synchronous Kafka producer with trusted route flags. No destination credentials on this host |
 | MSK egress | Separate consumer and pipeline per active destination and signal. Apply memory limits and the optional destination's record filter | One synchronous sink per pipeline. No public receiver or NLB registration |
 | EBS recovery | Isolated loopback receiver with no senders to construct only approved signal pipelines | Eligible queues on a [verified same-AZ clone only](durability.md#recovery-ownership), under their original component IDs. No live traffic |
 
@@ -25,7 +25,7 @@ Set memory limits below the service's host budget, accounting for file-backed ma
 
 Expose an internal DNS name backed by a dedicated NLB. Use TCP passthrough to each affected host's [OTLP receiver](https://github.com/open-telemetry/opentelemetry-collector/tree/main/receiver/otlpreceiver). Set the receiver's listen endpoints explicitly on the private interface. Terminate TLS at the Collector with the matching DNS certificate and key. Require clients to verify the chain and hostname. Restrict access to the approved networks and NLB security group. Keep health, metrics and local forwarding ports out of both OTLP listeners.
 
-Resolve the ingress TLS secret by ARN and immutable version from the [release](release-example.md). Require exactly two nonempty JSON strings, `certPem` with the leaf followed by its intermediate chain and `keyPem` with the matching PEM private key. Reject unknown or duplicate keys, parse failures, a key mismatch, an untrusted or expired chain and an absent listener DNS name in the certificate SANs. Write the pair to the two service-private volatile paths in the [host specification](../deployment/ubuntu.md). Never use the ingress secret as a trust anchor. Provision the approved destination CA roots in the versioned host trust bundle and verify its identity before use on every writer.
+Resolve the ingress TLS secret by ARN and immutable version from the [release](release-example.md). Require exactly two nonempty JSON strings, `certPem` with the leaf followed by its intermediate chain and `keyPem` with the matching PEM private key. Reject unknown or duplicate keys, parse failures, a key mismatch, an untrusted or expired chain and an absent listener DNS name in the certificate SANs. Write the pair to the two service-private volatile paths in the [host specification](../deployment/ubuntu.md). Never use the ingress secret as a trust anchor. Apply each destination's trust policy independently. [ClickHouse Cloud](#clickhouse) uses system roots.
 
 | Signal | TLS gRPC on 4317 | TLS HTTP on 4318 |
 | --- | --- | --- |
@@ -43,7 +43,7 @@ Bound gRPC connection age at 120 seconds with 20 seconds of grace under the rece
 
 The renderer resolves the switches once per revision. Both optional exporters are disabled by default. ClickHouse remains active. Use stable exporter identities independent of credentials, release number, instance and rollout strategy.
 
-| `exporters.otlpUrl.enabled` (A) | `exporters.otlpHeaders.enabled` (B) | Destinations eligible for each signal |
+| `exporters.otlpUrl.enabled` (A) | `exporters.otlpHeaders.enabled` (B) | Destinations eligible for each client signal |
 | --- | --- | --- |
 | false | false | `clickhouse/main` |
 | true | false | `clickhouse/main`, `otlp_http/a` |
@@ -85,7 +85,9 @@ Require [sender accounting](monitoring.md#sender-accounting) independently for M
 
 #### Empty EBS marker verification
 
-1. The controller assigns a fresh, unpredictable `probeId` to the [start permit](../automation/protocol.md#start-permits-and-route-changes). Keep readiness and client ingress closed. After the initial scrape, allow only the trusted local helper through the host firewall to the serving process's private IP on 4317. Verify TLS against the listener DNS name. Send an approved synthetic fixture on all enabled paths. Set resource attribute `example.probe.id` to the ID, derive the span scope marker and log event name from it and send known values for each metric family.
+Only [EBS ingress](rendered-configs.md#ebs-ingress) runs `otlp/probe` on `127.0.0.1:14317`. Its `traces/probe`, `metrics/probe` and `logs/probe` pipelines each use the serving process's existing `clickhouse/main` exporter and queue for that signal. The receiver alone selects this path. No probe may enqueue to A or B, even on a failed start. Client attributes and metadata must never select or suppress a route. Omit the probe receiver and pipelines from recovery and both MSK roles.
+
+1. The controller assigns a fresh, unpredictable `probeId` to the [start permit](../automation/protocol.md#start-permits-and-route-changes). Keep readiness and ports 4317 and 4318 closed to clients. After the initial scrape, [`otel-admission.service`](../deployment/ubuntu.md#ingress-admission-and-readiness) runs the trusted helper. Allow only that helper to send the approved synthetic fixture over plaintext loopback gRPC during this check. Revoke access after the attempt. Set resource attribute `example.probe.id` to the ID, derive the span scope marker and log event name from it and send known values for each metric family.
 2. During `STARTING` inspect the probe result and actual process. Only the controller invokes T14's synchronous `verifyMarkers` Lambda, bound by T42 in Automation. Pass the deployment, instance, boot, start ID, unit invocation, process start, revision, schema and probe ID. Resolve expected values and fixed queries from the approved fixture for that release. Accept no caller SQL, expected values, endpoint or credentials.
 3. Use T07's private network path and T09's dedicated role. Resolve the EBS-only [`markerVerifier.secretArn` and `markerVerifier.versionId`](../architecture/cdk-contract.md#public-api) from deployment inputs. Fetch that Secrets Manager version privately. Require a distinct ClickHouse account with `username` and `password` and only `SELECT` on reviewed views restricted to marker fields and rows. Deny host access to that secret. Use verified native TLS on the approved ClickHouse route on 9440, including through any gateway. Permit the verifier's parameterized view queries separately from writer operations.
 4. Read back by probe ID within the start deadline. Require matching rows and projected values across all three signals. Return only `PASS` or `BLOCKED`, a bounded reason and the input identity. Reinspect and conditionally bind a matching pass to the same permit at `RUNNING`. Require the host to verify that binding before opening. Missing proof, mismatch or timeout keeps admission closed. Quarantine a failed process, preserve its WAL and obtain fresh proof on every restart.
@@ -106,7 +108,7 @@ For B reject empty maps, invalid field names, repeated case-insensitive names, e
 
 ### Forwarding boundary
 
-1. Bind only to loopback and restrict local access to the intended service. Bind each listener to one immutable destination identity, method and three signal paths. Reject arbitrary URLs, caller-supplied queries, alternate hosts and proxy requests. No listener may select its destination using request data.
+1. Bind only to loopback and require the [host's exclusive listener policy](../deployment/ubuntu.md#forwarder-socket-ownership) even while stopped. Restrict callers to the Collector. Bind each listener to one immutable destination identity, method and three signal paths. Reject arbitrary URLs, caller-supplied queries, alternate hosts and proxy requests. No listener may select its destination using request data.
 2. Verify the destination against the approved identity before activating a revision. Enforce the [egress and credential controls](../security/controls.md). Verify TLS chain and hostname, disable redirects and avoid ambient proxy settings. Never follow an upstream redirect or return its `Location` header to the Collector. Separate request budgets and connections so a stalled A cannot consume B's entire forwarder capacity.
 3. Forward the OTLP body and required content headers unchanged. Set the upstream host from the validated base and add only that destination's authorization. Enforce request and response limits on the wire and after decompression. Bound concurrency and deadlines. The relay owns no durable queue and performs no independent retries. Report a network failure without a response as retryable and track ambiguous writes.
 4. For an OTLP HTTP 200, accept a valid empty Protobuf success or decode the signal-specific `ExportTraceServiceResponse`, `ExportMetricsServiceResponse` or `ExportLogsServiceResponse`. Rebuild a new Protobuf response with only the matching `partial_success` count, respectively `rejected_spans`, `rejected_data_points` or `rejected_log_records`. Preserve warning-only responses using a fixed safe message. Reject negative or impossible counts as ambiguous. Remove upstream text, unknown fields, trailers, cookies and credentials. Recompute framing and return `application/x-protobuf`. Never retry the entire payload on partial success.
@@ -127,7 +129,7 @@ Bind [internal Collector telemetry](https://opentelemetry.io/docs/collector/inte
 
 | Observation | Required interpretation |
 | --- | --- |
-| `otelcol_receiver_accepted_*`, `otelcol_receiver_refused_*` | Per-signal accepted and refused counts. They cannot prove downstream delivery. |
+| `otelcol_receiver_accepted_*`, `otelcol_receiver_refused_*` | Per-signal accepted and refused counts. Separate `otlp/probe` from client admission. These counts cannot prove downstream delivery. |
 | `otelcol_exporter_queue_size`, `otelcol_exporter_queue_capacity` | Logical occupancy and fixed capacity of each enabled persistent queue in its configured unit |
 | `otelcol_exporter_in_flight_requests` | Exports in progress, including retry backoff. Check synchronous Kafka operations as well as WAL dispatch |
 | `otelcol_exporter_sent_*`, `otelcol_exporter_enqueue_failed_*`, `otelcol_exporter_send_failed_*` | Distinguish delivery, admission failure and failed export. Inspect permanent errors and partial rejections separately |

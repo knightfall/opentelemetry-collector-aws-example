@@ -109,7 +109,7 @@ The [capacity calculation](../sizing/capacity.md#worked-example) must emit the f
 {"durability":"ebs","walGiB":343,"maxWalGiB":700,"queueBytesPerSignal":36238786560,"iops":3000,"throughputMiBps":125}
 ```
 
-For a separate MSK example replace `durability`, omit `wal` and `markerVerifier` and specify broker measurements and limits. Use the same example ingestion rate measured at the brokers, 48-hour retention, 1.20 overhead, 1.15 broker skew, 0.60 target occupancy and three brokers. The example's 3 MiB/s delivery capacity per sink against 1 MiB/s continuing input needs at least 12 hours to clear a 24-hour backlog. The remaining 12 hours cover detection, repair and margin. The deployment must verify these assumptions, the selected Kafka release, broker class and partition budget in its target Region.
+For a separate MSK example replace `durability`, omit `wal` and `markerVerifier` and specify broker measurements and limits. Use the same example ingestion rate measured at the brokers, 48-hour retention, 1.20 overhead, 1.15 broker skew, 0.60 target occupancy and three brokers. This calculates **broker storage only**. At an assumed 3 MiB/s delivery rate per sink against 1 MiB/s continuing input, clearing a 24-hour backlog takes at least 12 hours. That leaves at most 12 hours for detection, repair and margin. The deployment must verify these assumptions, the selected Kafka release, broker class and partition budget in its target Region.
 
 ```yaml
 durability: msk
@@ -133,7 +133,7 @@ msk:
 
 The MSK delta adds a separate egress fleet inheriting amd64 architecture and using the locked Ubuntu image and its own accepted template, for example egress version 8. Size and price each worker for the [108-assignment memory budget](../sizing/capacity.md#worker-memory-and-synchronous-inserts). Verify the measured bounds against the rendered egress limiter before activation. Keep the ingress settings unchanged. Never substitute an ingress version number for the egress one.
 
-The live path must reject `measurementRef: fixture-only`. Resolve the measurement reference to the approved load profile, review timestamp, busiest host, measured queue and broker rates, maximum request size, connection distribution, sink results, I/O capacity and cost ceiling. Resolve an actual approved AMI, credentials, domain and network routes independently. A referenced external client VPC requires working private routing and access to the alias.
+The live path must reject `measurementRef: fixture-only`. Resolve the measurement reference to the approved load profile, review timestamp, busiest host, measured queue and broker rates, maximum request size, connection distribution, sink results, I/O capacity and cost ceiling. For MSK require measured [claim, delivery and settlement throughput](../sizing/capacity.md#synchronous-disposition-budget), quotas, per-partition timing, controller epoch changes and costs through catch-up. Resolve an actual approved AMI, credentials, domain and network routes independently. A referenced external client VPC requires working private routing and access to the alias.
 
 ## Release and manifest
 
@@ -142,7 +142,7 @@ The steps below update a running deployment. For [first deployment](../architect
 1. Read the active manifest by exact object version. Confirm its release and digest. For an initialized deployment require `expectedRevision`. Validate candidate booleans strictly. Never merge a fast change onto stale defaults.
 2. For this change, set `deployment.strategy=ssm` and `exporters.otlpUrl.enabled=false`. Leave B, the binary and logical destination identities unchanged. Validate all affected role graphs. Treat a new OS, IAM scope, mount, queue identity or backend as an incompatible fast change.
 3. Render role templates and a manifest with only authorized references. Store every artifact at its deployment bucket key with S3 versioning and a SHA-256 of its exact bytes. Include template, renderer, forwarder, schema and package locks. Reject aliases that point to mutable artifacts. Submit the verified versions and digest to the controller's registration handler. It independently validates approval, destination bindings and all referenced objects before creating the immutable ledger item conditionally. The publisher has no direct table writes.
-4. Example manifest excerpt for EBS follows. The Linux distribution and binary hashes are from [Contrib v0.167.0](https://github.com/open-telemetry/opentelemetry-collector-releases/releases/tag/v0.167.0). The template version and digest below are illustrative. A literal fixture hash cannot substitute for recomputing an artifact digest.
+4. Example manifest excerpt for EBS follows. The Collector distribution and binary hashes are from [Contrib v0.167.0](https://github.com/open-telemetry/opentelemetry-collector-releases/releases/tag/v0.167.0). The template version, template digest and all `offlineReader` fields are synthetic. A literal fixture hash cannot substitute for recomputing an artifact digest.
 
 ```json
 {
@@ -170,9 +170,22 @@ The steps below update a running deployment. For [first deployment](../architect
       "sha256": "0303030303030303030303030303030303030303030303030303030303030303"
     }
   },
-  "storage": {"extension": "file_storage/wal", "layout": 1}
+  "storage": {"extension": "file_storage/wal", "layout": 1},
+  "offlineReader": {
+    "version": "0.1.0-example",
+    "goVersion": "go1.26.1",
+    "sourceRevision": "1919191919191919191919191919191919191919",
+    "objectKey": "releases/r0042/wal-reader-linux-amd64",
+    "versionId": "reader42example",
+    "sha256": "1919191919191919191919191919191919191919191919191919191919191919",
+    "layout": 1
+  }
 }
 ```
+
+Require `offlineReader` for EBS and omit it for MSK. [T12](../tasks/T12.md) defines the lock for a prebuilt artifact and tests it with synthetic inputs. [T19](../tasks/T19.md) implements the Go reader against the matching Collector queue format with a pinned bbolt dependency. Build it with the locked Go toolchain before publication. Require the T12 checks to verify the real source revision, toolchain, architecture, exact S3 object version, digest and compatibility with `storage.layout` before releasing EBS.
+
+Preserve that binding with each WAL's original release. Block [offline inspection](../deployment/ubuntu.md#inspect-a-disposable-wal-copy) on any missing or mismatched field. Install no compiler on the recovery host. Run the verified reader only against the read-only inspection copy.
 
 For MSK, pre-render the four immutable egress switch variants `00`, `01`, `10` and `11` for the pre-authorized destinations. Each carries its own exact S3 key, version ID, digest and selected bindings. Never generate a variant requiring an absent grant. A signed-off worker permit selects the precise variant authorized by the rollout record and current fence. A permitted subset can keep main and B running during A withdrawal. Never edit a verified YAML file to bypass a fence. If the exact candidate is unavailable, isolate the worker. Store compatibility and authorization for both ingress and egress in the pending transition.
 
