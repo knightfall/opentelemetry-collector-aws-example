@@ -62,6 +62,9 @@ wal:
   initialUtilizationTarget: 0.60
   queueHeadroomFactor: 2
   maxGiB: 700
+markerVerifier:
+  secretArn: arn:aws:secretsmanager:ap-southeast-2:111122223333:secret:example/marker-Ver1Fy
+  versionId: 44444444-4444-4444-8444-444444444444
 exporters:
   clickhouse:
     enabled: true
@@ -84,7 +87,7 @@ exporters:
     headersSecretVersionId: 33333333-3333-4333-8333-333333333333
     headersSecretArn: arn:aws:secretsmanager:ap-southeast-2:111122223333:secret:example/b-AbCdEf
 routes:
-  - {destinationId: main-tenant-1, allowedHost: clickhouse.example.invalid, port: 9440, path: private, trustBundleRef: private-ca-v1, allowedCidrs: [10.60.0.0/24], targetSecurityGroupIds: []}
+  - {destinationId: main-tenant-1, allowedHost: clickhouse.example.invalid, port: 9440, path: private, trust: system, allowedCidrs: [10.60.0.0/24], targetSecurityGroupIds: []}
   - {destinationId: a-tenant-1, allowedHost: url.example.invalid, port: 443, path: private, trustBundleRef: private-ca-v1, allowedCidrs: [10.60.1.0/24], targetSecurityGroupIds: []}
   - {destinationId: b-tenant-1, allowedHost: headers.example.invalid, port: 443, path: private, trustBundleRef: private-ca-v1, allowedCidrs: [10.60.2.0/24], targetSecurityGroupIds: []}
 operations:
@@ -98,17 +101,19 @@ operations:
 
 The `allowedHost` for A is independently supplied nonsecret policy data. The forwarder checks the protected URL against it locally. Never expose or derive a hostname carrying credentials. The fixture assumes each destination queues the same number of serialized bytes. Normalize weights by their sum, retain full precision until rounding the final byte limit, and apply measured destination differences for real inputs. Project `compute` plus the verified AMI ID into `host`. Resolve the [phase and accepted fleet templates](../architecture/cdk-contract.md#resolve-each-fleet-independently) from the trusted deployment inventory. For the serving fixture use accepted ingress template 11, `r0041`, and rollback revision `r0040`. Derive `policy` from the immutable operations references, measurement reference, drain timeout and last compatible rollback revision. Preserve `routes` and project only the public trust reference and certificate ARN into listener inputs. Secret selectors belong in the immutable release binding. Map `operations.alarmTopicArn` and `operations.artifactRetentionDays` to the same fields on the CDK environment. Project pre-authorized credential references into `grants` even if a route is parked. Retained work extends artifact protection beyond policy age.
 
+Use the [ClickHouse Cloud](collector.md#clickhouse) native hostname in place of `clickhouse.example.invalid` in both endpoint and route. This fixture assumes preconfigured private connectivity, working DNS and a publicly trusted certificate for that hostname. Select `trust: system` for main. No custom CA file is staged. Project `markerVerifier` separately into the EBS deployment. Only the [Automation marker verifier](collector.md#empty-ebs-marker-verification) may retrieve this pinned Secrets Manager version. Its distinct `username` and `password` allow only `SELECT` on views restricted to synthetic markers. Keep this reference out of host grants and Collector inputs.
+
 The [capacity calculation](../sizing/capacity.md#worked-example) must emit the following CDK buffer plan.
 
 ```json
 {"durability":"ebs","walGiB":343,"maxWalGiB":700,"queueBytesPerSignal":36238786560,"iops":3000,"throughputMiBps":125}
 ```
 
-For a separate MSK example replace `durability`, omit `wal` and specify broker measurements and limits. Use the same example ingestion rate measured at the brokers, 48-hour retention, 1.20 overhead, 1.15 broker skew, 0.60 target occupancy and three brokers. The example's 3 MiB/s delivery capacity per sink against 1 MiB/s continuing input needs at least 12 hours to clear a 24-hour backlog. The remaining 12 hours cover detection, repair and margin. The deployment must verify these assumptions, the selected Kafka release, broker class and partition budget in its target Region.
+For a separate MSK example replace `durability`, omit `wal` and `markerVerifier` and specify broker measurements and limits. Use the same example ingestion rate measured at the brokers, 48-hour retention, 1.20 overhead, 1.15 broker skew, 0.60 target occupancy and three brokers. The example's 3 MiB/s delivery capacity per sink against 1 MiB/s continuing input needs at least 12 hours to clear a 24-hour backlog. The remaining 12 hours cover detection, repair and margin. The deployment must verify these assumptions, the selected Kafka release, broker class and partition budget in its target Region.
 
 ```yaml
 durability: msk
-egress: {instanceType: m7i.large, min: 3, desired: 6, max: 9}
+egress: {instanceType: m7i.2xlarge, min: 3, desired: 6, max: 9}
 msk:
   brokerClass: kafka.m7g.large
   kafkaVersion: 3.9.x.kraft
@@ -126,11 +131,13 @@ msk:
 {"durability":"msk","brokerGiB":389,"maxBrokerGiB":1000,"brokerClass":"kafka.m7g.large","brokers":3,"kafkaVersion":"3.9.x.kraft","partitions":12,"retentionMs":172800000}
 ```
 
-The MSK delta adds a separate egress fleet inheriting amd64 architecture and using the locked Ubuntu image and its own accepted template, for example egress version 8. Keep the ingress settings unchanged. Never substitute an ingress version number for the egress one.
+The MSK delta adds a separate egress fleet inheriting amd64 architecture and using the locked Ubuntu image and its own accepted template, for example egress version 8. Size and price each worker for the [108-assignment memory budget](../sizing/capacity.md#worker-memory-and-synchronous-inserts). Verify the measured bounds against the rendered egress limiter before activation. Keep the ingress settings unchanged. Never substitute an ingress version number for the egress one.
 
 The live path must reject `measurementRef: fixture-only`. Resolve the measurement reference to the approved load profile, review timestamp, busiest host, measured queue and broker rates, maximum request size, connection distribution, sink results, I/O capacity and cost ceiling. Resolve an actual approved AMI, credentials, domain and network routes independently. A referenced external client VPC requires working private routing and access to the alias.
 
 ## Release and manifest
+
+The steps below update a running deployment. For [first deployment](../architecture/cdk-contract.md#first-deployment-without-a-circular-dependency), stage the reviewed r0041 candidate without a predecessor. Stop after S3 readback until the empty phase installs Automation. Registration is mandatory before activation.
 
 1. Read the active manifest by exact object version. Confirm its release and digest. For an initialized deployment require `expectedRevision`. Validate candidate booleans strictly. Never merge a fast change onto stale defaults.
 2. For this change, set `deployment.strategy=ssm` and `exporters.otlpUrl.enabled=false`. Leave B, the binary and logical destination identities unchanged. Validate all affected role graphs. Treat a new OS, IAM scope, mount, queue identity or backend as an incompatible fast change.

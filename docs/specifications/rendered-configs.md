@@ -2,6 +2,8 @@
 
 These three standalone configuration examples target [Collector Contrib v0.167.0](https://github.com/open-telemetry/opentelemetry-collector-releases/releases/tag/v0.167.0) on Ubuntu 24.04. They show the output required from T10–T17 and T20–T23 for one synthetic deployment named `example` in `ap-southeast-2`. **Every YAML block shows revision `r0041` with ClickHouse, A and B enabled.** The [default input](configuration.md#effective-switches) selects only ClickHouse.
 
+Use these fixtures to validate syntax and reproduce faults. The YAML cannot satisfy the [EBS dispatch](durability.md#live-dispatch-gate) or [MSK pre-dispatch](durability.md#pre-dispatch-protection) requirements on its own. Do not open production traffic with the example pin.
+
 | Deployment | Configuration per host | Where the receiver can acknowledge |
 | --- | --- | --- |
 | EBS | [EBS ingress](#ebs-ingress) | After durable enqueue to each selected exporter |
@@ -20,11 +22,15 @@ For release `r0041`, the host prepares `/run/otelcol/r0041/collector.yaml` and a
 | `OTEL_TLS_CERT_FILE` | Both ingress roles | `/run/otelcol/r0041/tls.crt` with the ingress leaf and intermediate chain |
 | `OTEL_TLS_KEY_FILE` | Both ingress roles | `/run/otelcol/r0041/tls.key` readable only by the intended service |
 | `OTEL_WAL_DIRECTORY` | EBS | Exactly `/var/lib/otelcol/wal` after verifying the data volume, filesystem UUID and writable mount |
-| `CLICKHOUSE_USERNAME`, `CLICKHOUSE_PASSWORD` | EBS and MSK egress | Host-resolved `username` and `password` from `exporters.clickhouse.secretArn` |
+| `CLICKHOUSE_USERNAME`, `CLICKHOUSE_PASSWORD` | EBS and MSK egress with ClickHouse | Host-resolved `username` and `password` from `exporters.clickhouse.secretArn` |
+| `AWS_CONFIG_FILE` | MSK ingress and egress | `/run/otelcol/aws/config` with the root-owned [credential process profile](../deployment/ubuntu.md#files-and-principals) for the host's role |
+| `AWS_EC2_METADATA_DISABLED` | MSK ingress and egress | `true` to disable SDK metadata fallback |
 
 Every host exposes Collector liveness at `http://127.0.0.1:13133/healthz` and [internal metrics](https://opentelemetry.io/docs/collector/internal-telemetry/) at `http://127.0.0.1:8888/metrics`. Each active forwarder exposes its own metrics at `http://127.0.0.1:8889/metrics`. The separate ingress readiness service answers the NLB on the private interface at port 13134 and path `/readyz`. It checks the local role, revision, listeners and required storage. An upstream outage with a usable buffer must not trigger a fleet replacement. Keep these ports inaccessible to producers.
 
-For both ClickHouse writers resolve the approved destination trust bundle into the verified host CA file at `/etc/ssl/certs/ca-certificates.crt` before activation. Replace the endpoint hostname and TLS verification name together. Keep `connection_params.secure` as the string `"true"`. Reject arbitrary DSN options. Apply the [TLS tests and startup gate](collector.md#clickhouse) even when configuration validation passes. Both ingress configurations accept identity and gzip HTTP bodies, with a 4 MiB [decoded limit](collector.md#ingress-protocol).
+Both writers connect to [ClickHouse Cloud](collector.md#clickhouse) using the operating system trust store. No custom CA file or CA variable is configured. Keep the listener certificate and key separate from outbound trust.
+
+Replace the endpoint hostname and TLS verification name together. Keep `connection_params.secure` as the string `"true"`. Reject arbitrary DSN options. Apply the [TLS tests and startup gate](collector.md#clickhouse) even when configuration validation passes. Both ingress configurations accept identity and gzip HTTP bodies, with a 4 MiB [decoded limit](collector.md#ingress-protocol).
 
 The [restricted forwarding service](collector.md#forwarding-boundary) terminates the local HTTP hop on ports 14318 and 14319. It resolves A's SSM SecureString URL or B's HTTPS base and Secrets Manager header map. Only the enabled listener's service may read its credentials. Neither secret is an input to the Collector. For A, a POST to `http://127.0.0.1:14318/v1/logs` becomes a verified HTTPS request with `/v1/logs` appended to the authorized base path before its query. For B, the same signal on port 14319 goes to B's path with B's headers. Reject redirects and preserve retry and partial-success semantics.
 
@@ -83,7 +89,6 @@ exporters:
     connection_params:
       secure: "true"
     tls:
-      ca_file: /etc/ssl/certs/ca-certificates.crt
       server_name_override: clickhouse.example.invalid
       min_version: "1.2"
       insecure: false
@@ -318,6 +323,8 @@ service:
 
 One worker can receive assignments for any of the nine groups. The YAML merge key `<<` copies the receiver settings for that signal, then the explicit `group_id` supplies the independent offset namespace. A group ID is stable across workers and revisions. The three receiver templates are active ClickHouse consumers. The other six receivers read the same topics independently.
 
+Use the [egress memory budget](../sizing/capacity.md#worker-memory-and-synchronous-inserts) for all 108 assignments on one `m7i.2xlarge`. The 16,384 MiB limiter with 4,096 MiB spike allowance gives a 12,288 MiB soft threshold. The processor runs **after** fetch and decode. A refusal can leave the same batches resident throughout retries. Require independent bounds on those allocations and verify progress under pressure before enabling consumption. Keep the 2,048/512 MiB limits on both ingress roles.
+
 | Topic | ClickHouse group | A group | B group |
 | --- | --- | --- | --- |
 | `example.traces` | `example.main.traces` | `example.a.traces` | `example.b.traces` |
@@ -471,8 +478,8 @@ receivers:
 processors:
   memory_limiter:
     check_interval: 1s
-    limit_mib: 2048
-    spike_limit_mib: 512
+    limit_mib: 16384
+    spike_limit_mib: 4096
   transform/validate_a:
     error_mode: propagate
     trace_statements: &validate_a
@@ -522,7 +529,6 @@ exporters:
     connection_params:
       secure: "true"
     tls:
-      ca_file: /etc/ssl/certs/ca-certificates.crt
       server_name_override: clickhouse.example.invalid
       min_version: "1.2"
       insecure: false
@@ -653,7 +659,7 @@ A client sends [log `s103`](release-example.md#expected-record-ledger) over HTTP
 
 ## Validation procedure
 
-1. Save each block separately. Use the official Linux `otelcol-contrib` binary matching v0.167.0 and verify its checksum. Supply a synthetic certificate and key, dummy ClickHouse values, `127.0.0.1` for the fixture address and a pre-existing disposable directory for the fixture WAL. Never point this check at a live queue.
+1. Save each block separately. Use the official Linux `otelcol-contrib` binary matching v0.167.0 and verify its checksum. Supply a synthetic ingress certificate and key, dummy ClickHouse values, `127.0.0.1` for the fixture address and a pre-existing disposable directory for the fixture WAL. Use an isolated SDK profile with metadata disabled for [offline validation](../testing/example-checks.md#collector-configuration). Never point this check at a live queue.
 2. Run `otelcol-contrib validate --config=file:collector.yaml` against each file. Repeat after rendering each switch combination. Reject a missing WAL directory. On a live host the mount identity check is an additional prerequisite.
 3. Check the [delivery scenarios](../testing/scenarios.md) with real test receivers, ClickHouse, Kafka and the authenticated forwarder. Inspect the two raw routing headers, the actual metadata value type, off-period exclusion, non-advancing failed offsets and replay. Validation cannot establish TLS connectivity, secret isolation, crash durability, routing outcomes or 24-hour capacity.
 
@@ -663,4 +669,4 @@ A loopback HTTP receiver using the same compression and body limits as both ingr
 
 An isolated loopback OTLP/HTTP fixture exercised the exact transform and filter pairs with client metadata enabled **only in the test receiver**. Across both routes and all three signals, a single `1` produced HTTP 200 and a debug export. A single `0` produced HTTP 200 with no export. Missing, empty, `X`, duplicate `1,1` and conflicting `0,1` values each produced HTTP 503 without an export. These 42 probes tested processor behavior. Broker headers, commits and failure recovery still require Kafka integration tests.
 
-These checks exercised the example configurations only. They did not run a deployment renderer, start a Collector or contact a broker, destination or AWS service. Recheck the files whenever the [release lock](configuration.md#compatibility-and-migration) changes.
+Static validation did not start a serving Collector. The separate [runtime probes](../testing/example-checks.md) used disposable Collector processes with local fixtures. None of these checks ran a deployment renderer or contacted external brokers, destinations or AWS services. Recheck the files whenever the [release lock](configuration.md#compatibility-and-migration) changes.

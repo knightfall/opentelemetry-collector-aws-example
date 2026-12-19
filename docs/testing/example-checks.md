@@ -22,6 +22,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
 export OTEL_WAL_DIRECTORY="$PWD/wal" OTEL_PRIVATE_IP=127.0.0.1
 export OTEL_TLS_CERT_FILE="$PWD/cert.pem" OTEL_TLS_KEY_FILE="$PWD/key.pem"
 export CLICKHOUSE_USERNAME=example CLICKHOUSE_PASSWORD=synthetic
+printf '[default]\nregion = ap-southeast-2\n' > aws-config
+export AWS_CONFIG_FILE="$PWD/aws-config" AWS_EC2_METADATA_DISABLED=true
 ./otelcol-contrib --version
 ./otelcol-contrib components > inventory.txt
 for config in ebs.yaml producer.yaml consumer.yaml
@@ -55,6 +57,18 @@ The pinned process was started separately for each of the three r0041 roles with
 Use the exact labels `data_type` and `exporter` on observed queue and in-flight series. Receiver labels included `receiver="otlp"` and `transport="http"`. Do not synthesize zeros for an unreachable scrape, changed process or vanished series. A never-used signal requires a continuous baseline and independent evidence that no work entered that path. Recheck all signal and transport combinations on upgrade. No Kafka egress traffic was generated in this probe.
 
 A separate loopback probe substituted HTTP metadata and a recording exporter for the broker and sink. It exercised both route validators for all three signals. Across 42 cases, a single `1` passed, `0` was excluded, and missing, blank, invalid, duplicate and conflicting values produced an error with no export. Test broker metadata, commits and replay separately under V07 and V10.
+
+## HTTP exporter retry probe
+
+With the same verified Linux binary, a disposable OTLP/HTTP logs pipeline enqueued one synthetic log to a temporary fsynced file queue per run. The local sink returned the selected error once and HTTP 200 on a subsequent attempt. The exporter used one consumer, a 100 ms initial retry interval, a 200 ms maximum interval and no elapsed limit. In each 1.5-second observation the sender received HTTP 200.
+
+| First sink response | Requests observed | Collector evidence |
+| --- | ---: | --- |
+| 408 | 1 | Export error and drop |
+| 503 | 2 | Retry and successful second response |
+| 400 | 1 | Export error and drop |
+
+These runs tested the pinned exporter's classification directly. V05 and V06 must prove the [forwarder's 408 conversion](../specifications/collector.md#forwarding-boundary), TLS, redaction and end-to-end recovery.
 
 ## CDK declarations and property examples
 

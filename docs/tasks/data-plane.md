@@ -14,7 +14,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V05](../testing/scenarios.md#v05-ingress-and-delivery), [V06](../testing/scenarios.md#v06-credentials-and-redaction)
 
 - [ ] Render the three signal pipelines, memory limits and receiver protocols. Provide matching ClickHouse DDL and a distinct least-privilege writer using confirmed inserts. Document maturity and upgrade considerations.
-- [ ] Prove the renderer sets explicit native TLS, schema checks and restricted writer grants in local fixtures. Own the startup and replay schema guard contract and its deployment preflight. T32 owns real TLS and cold-start field checks. T34 owns stored traces, logs and metric family comparisons.
+- [ ] Test explicit native TLS, schema checks and restricted writer grants locally. Own startup preflight, the replay schema guard contract and [empty EBS verification](../specifications/collector.md#empty-ebs-marker-verification). Supply the probe fixture, marker views and read-only handler for T42. Reject stale proof, missing fields and shared credentials. T32 checks real TLS and cold starts. T34 compares stored traces, logs and metric families.
 
 ## T15
 
@@ -110,4 +110,4 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Verification** — [V07](../testing/scenarios.md#v07-destination-switches-and-backlog), [V10](../testing/scenarios.md#v10-kafka-durability-and-isolation), [V21](../testing/scenarios.md#v21-live-msk-recovery)
 
 - [ ] Create stable per-signal destination groups, fail-closed routing filters and synchronous sink delivery. Mark after processing and verify committed progress and partition isolation.
-- [ ] Use T32 fixtures for broker offsets and destination receipts. Require invalid metadata to halt the affected partition. T37 owns full fault evidence for successful eligibility filtering, recovery from worker loss, blocked failed offsets, progress of healthy partitions and safe handling of expired records.
+- [ ] Use T32 fixtures for broker offsets and destination receipts. Require raw validation before metadata normalization and persistent holds for terminal rejections across reassignment. Block production when either protection is missing. T37 owns full fault evidence for successful eligibility filtering, recovery from worker loss, blocked failed offsets, progress of healthy partitions and safe handling of expired records.

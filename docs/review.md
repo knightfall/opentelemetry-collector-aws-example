@@ -34,6 +34,37 @@ Two independent reviews of [v3.1](https://github.com/knightfall/opentelemetry-co
 
 A second pass added [enrollment after parking](automation/protocol.md#replace-a-live-disk-in-standby), explicit [initial commits for idle partitions](specifications/durability.md#commit-and-resume) and [first-dispatch accounting](specifications/monitoring.md) for automatic workers that can send before a scrape. The policy also distinguishes declared nonsecret DNS from secret URL contents and defines the host-readable control partition. A further pass separated the private initializer from the observer and added the topic-read permission required to commit initial offsets. V06, V08, V10, V19 and V20 cover those paths.
 
+## Full-tree review of PR #1
+
+The [82-file review baseline](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/6bc6afc65c8f9cad8f63cb69d87a13b72b1e55bc) includes the register itself. The pull request records independent review rounds and commit IDs. These corrections define test obligations for future implementation.
+
+| Failure | Revised contract | Verification |
+| --- | --- | --- |
+| Live WAL dispatch can delete an unread item | [Block unqualified EBS traffic](specifications/durability.md#live-dispatch-gate) and separate live loss from recovery on a clone | V08, V20 |
+| HTTP 408 can complete a queue item without delivery | [Translate the retryable timeout](specifications/collector.md#forwarding-boundary) and retain its actual classification. See the [local reproduction](testing/example-checks.md#http-exporter-retry-probe). | V05, V06 |
+| Header collisions and redelivery of terminal Kafka errors | [Validate raw records and guard every dispatch](specifications/durability.md#pre-dispatch-protection). Require a durable hold across reassignment. | V07, V10, V21 |
+| Stalled route during multiworker closure | [Verify individual departures before final group emptiness](automation/protocol.md#msk-withdrawal-proof) | V07, V21 |
+| First release before registration exists | [Stage, install, register, then activate](architecture/cdk-contract.md#first-deployment-without-a-circular-dependency) | V19 |
+| Standby can replace unrelated instances | [Guard zonal placement and target only the owned spare](automation/protocol.md#zonal-capacity-guard) | V14 |
+| Retained host cannot produce live samples | [Prove offline disposition under the next hook](automation/protocol.md#disposal-after-retention). Reconcile replacements racing suspension. | V13, V20 |
+| Stale acquire can reclaim a released lock | [Bind acquisitions to attempts and prior generations](automation/protocol.md#acquire-renew-and-release) | V16 |
+| Unrelated services could read instance credentials | [Deny metadata access by default](security/controls.md#enforce-each-boundary) | V06, V19 |
+| Initial backlog shortens the outage window | [Size each queue with its own starting occupancy](sizing/capacity.md#ebs-envelope) | V04, V22 |
+| Numeric or log fields change in storage | [Declare supported ClickHouse projections](specifications/collector.md#clickhouse) and reject incompatible profiles | V05 |
+
+Additional findings from the full review cover the operational steps and ownership below.
+
+| Failure | Revised contract | Verification |
+| --- | --- | --- |
+| Initial publication before fleet verification | [Reserve the bootstrap strategy for empty groups](automation/protocol.md#bootstrap-only), then create the pointer after convergence | V19 |
+| Automatic rollback can restore a forbidden route | [Prepare surge before fencing and order rollback](automation/protocol.md#promotion-and-rollback) | V13, V14 |
+| No independent verifier or evidence before a scrape | [Read synthetic marker views](specifications/collector.md#empty-ebs-marker-verification) and [account for sender calls](specifications/monitoring.md#sender-accounting) locally | V05, V08, V10 |
+| A private bundle could overwrite system roots | [Assume ClickHouse Cloud](specifications/collector.md#clickhouse) with publicly trusted native TLS. Never replace the OS trust store or require a separate CA file. | V06 |
+| One consumer may receive all partitions | [Budget the full assignment](sizing/capacity.md#worker-memory-and-synchronous-inserts) including retained retry work | V04, V10 |
+| Hook credentials and worker identity need owners | [Seal lifecycle tokens and bind lock claims](automation/protocol.md#ledger-and-fencing) | V16, V19 |
+| Offline reader and extended replay lack actionable steps | [Separate inspection and replay](automation/protocol.md#wal-open-and-replay), preserve gp3 performance and hand off long executions | V08, V15, V20 |
+| Concurrent unit starts can bypass forwarder readiness | [Issue distinct grants and reconcile active slots](automation/protocol.md#start-permits-and-route-changes) | V07, V11 |
+
 ## Approval boundary
 
 Read the [checks performed](testing/example-checks.md) separately from the [qualification scenarios](testing/scenarios.md). This pull request changes the blueprint. It grants no deployment authority and assigns no implementation issue. A workflow cannot convert a missing observation or an unavailable capability into a successful result. Record the approved specification commit before creating the issues.

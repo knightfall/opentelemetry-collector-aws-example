@@ -15,14 +15,14 @@ Use bytes and seconds internally. One MiB is 2²⁰ bytes. One GiB is 2³⁰ byt
 For each signal and potential destination, estimate backlog on the busiest surviving host.
 
 1. Normalize the three `sizing.signalWeights` by their sum. For each signal and destination multiply the total input bytes per second by the normalized weight, measured busiest-host share, outage seconds and that destination's measured `sizing.destinationEncodingFactors` ratio. Include all destinations that can be enabled without changing infrastructure. Keep each result in bytes without intermediate rounding.
-2. For the initial disk, sum the **actual pair estimates** for the outage. Multiply by measured physical bytes per logical byte, including database pages. Add fixed allocations, filesystem metadata, pre-existing backlog, any parked data that must coexist and peak temporary compaction space once. Divide by the planning occupancy of 0.60 and round up to GiB.
-3. For the shared `queueBytesPerSignal`, take the **largest pair estimate across all signals and destinations**, multiply by the headroom factor and round up to a whole byte. The example uses a factor of two. Give every configured queue that same limit. Test the limit against the pinned binary.
-4. For the maximum disk check, multiply that uniform limit by the number of possible queues, apply the physical multiplier and add the same reservations. Reject if the initial size or this worst-case footprint exceeds the operator's maximum. Warn if no first growth step fits.
+2. For each live pair add the worst permitted starting occupancy in logical bytes to the outage estimate. Reject unknown starting bounds. For the initial disk, sum these **occupied plus projected** pair estimates. Multiply by measured physical bytes per logical byte, including database pages. Add fixed allocations, filesystem metadata, parked data outside those live caps that must coexist and peak temporary compaction space once. Divide by the planning occupancy of 0.60 and round up to GiB.
+3. For the shared `queueBytesPerSignal`, take the **largest occupied plus projected pair estimate across all signals and destinations**, multiply by the headroom factor and round up to a whole byte. The example uses a factor of two. Give every configured queue that same limit. Test the limit against the pinned binary.
+4. For the maximum disk check, multiply that uniform limit by the number of possible queues, apply the physical multiplier and add the same fixed, separate parked and temporary reservations. Active starting data already fits inside the limits. Never count it twice. Budget offline sources, snapshots and clones separately. Reject if the initial size or this worst-case footprint exceeds the operator's maximum. Warn if no first growth step fits.
 5. Use the measured per-volume ingest and replay I/O to select gp3 performance independently of capacity. Confirm instance EBS throughput and concurrent write and recovery load.
 
 ### Worked example
 
-Suppose the fleet accepts 1 MiB/s of measured queue payload split equally across three signals. After an AZ failure one host handles 60% of each signal. Three destinations could all be unavailable. Assume identical encoding factors, 1.30 physical overhead and 8 GiB of fixed reserves, with online compaction disabled.
+Suppose the fleet accepts 1 MiB/s of measured queue payload split equally across three signals. After an AZ failure one host handles 60% of each signal. Three destinations could all be unavailable. Assume empty live queues, no parked data, identical encoding factors, 1.30 physical overhead and 8 GiB of fixed reserves, with online compaction disabled.
 
 | Calculation | Result |
 | --- | ---: |
@@ -35,6 +35,8 @@ Suppose the fleet accepts 1 MiB/s of measured queue payload split equally across
 | Estimated footprint at all nine limits | 402.875 GiB |
 
 With an example approved ceiling of 700 GiB, a first 50% growth step from 343 GiB requires at least 515 GiB. A second such step from 515 GiB would need 773 GiB. Alert immediately when another safe step cannot fit. A 700 GiB disk cannot make a 33.75 GiB logical queue accept more data.
+
+The 24-hour window is conditional on the starting profile. If one queue already holds 20 GiB, only 13.75 GiB remain at the example limit. That is less than the 16.875 GiB forecast. Reject the unchanged profile even with ample physical space. With the same factor of two the recomputed shared cap is 73.75 GiB and its nine-queue footprint is 870.875 GiB, beyond the 700 GiB ceiling. Recompute and alert on remaining runway as occupancy changes.
 
 For a negative test keep identical destination factors of 1 and change traces, metrics and logs to 15%, 5% and 80%. The busiest host now needs 7.59375, 2.53125 and 40.5 GiB per destination respectively. The summed outage remains 151.875 GiB and the initial disk remains 343 GiB. The shared queue limit becomes 81 GiB. At all nine limits the estimated footprint is `9 × 81 × 1.30 + 8 = 955.7 GiB`. Reject the 700 GiB ceiling.
 
@@ -78,7 +80,22 @@ Let `r` be the measured incoming bytes per second for one destination and `c` it
 
 ### Worker memory and synchronous inserts
 
-Calculate the maximum simultaneous assignments per worker after loss, skew and reassignment. With 12 partitions per signal and all nine groups, one worker could hold 108 partition assignments unless a stricter bound is enforced. One active and one prefetched batch of 8 MiB per assignment gives `108 × 2 × 8 = 1,728 MiB` of encoded batches alone. This stress case already exceeds the 1,536 MiB soft threshold implied by the example 2,048 MiB limiter and 512 MiB spike allowance. The fetch setting is not a hard process memory bound. Add decoded objects, decompression, client buffers, runtime overhead, concurrent exports and retry state. Check process peak and host memory separately, including agents, forwarders, kernel and filesystem cache on the 8 GiB fixture. Reject this assignment envelope until a tested smaller bound or a larger measured budget fits. A normal six-worker average cannot establish safety during reassignment.
+Size each [MSK egress worker](../specifications/rendered-configs.md#msk-egress) for all `12 partitions × 9 groups = 108` assignments during loss, skew or reassignment. Count every group that can be enabled. Never divide the bound by the desired fleet size. The [release example](../specifications/release-example.md#environment-fixture) uses a 32 GiB `m7i.2xlarge` for egress with these synthetic upper bounds.
+
+| Concurrent memory on one worker | Calculation | MiB |
+| --- | --- | ---: |
+| Active and prefetched encoded batches | 108 × 2 × 8 MiB | 1,728 |
+| Decompression of both batches, decoded objects, export copies and retry state | 108 × 64 MiB with one record in flight per assignment | 6,912 |
+| Shared Collector baseline including Kafka client buffers and runtime overhead | Once per process | 2,048 |
+| Total against the limiter | 1,728 + 6,912 + 2,048 | 10,688 |
+
+Require this total strictly below the soft threshold, `16,384 − 4,096 = 12,288 MiB`, leaving 1,600 MiB. Verify that growth between one-second checks fits the 4,096 MiB spike allowance. Check resident and host peaks separately. Budget 4,096 MiB for additional Collector RSS beyond the limiter and 8,192 MiB for agents, forwarders, kernel and filesystem cache. At the hard threshold the plan uses `16,384 + 4,096 + 8,192 = 28,672 MiB` of 32,768 MiB. Measure actual headroom under the host and service limits. A processor threshold cannot cap RSS.
+
+**Rejection fixture.** On the old 8 GiB `m7i.large` egress profile with a 2,048 MiB limiter and 512 MiB spike allowance, encoded batches alone exceed soft (`1,728 > 1,536 MiB`). Reject that profile even if broker storage fits. Both ingress roles retain those smaller limiter settings and require their own measurements.
+
+The limiter runs after fetch and decode. If retained work alone exceeds soft, retries can refuse the same records indefinitely. Require bounded allocations before processing, including extra fetch responses, overlapping assignments during revocation and worst-case expansion of compressed batches and decoded objects. The 8 MiB fetch setting alone proves no such bound. Reject any unverified or exceeded allowance.
+
+Exercise all 108 assignments with the most memory-intensive permitted data. Block one sink, verify healthy partitions still commit and then restore the sink. Require retries to drain without a restart, reassignment or skipped offset. Reject any profile that relies on a refused record completing to free the memory needed to admit it.
 
 Measure synchronous ClickHouse inserts per table and active parts per table partition. MSK egress sends without queue batching. For a synthetic high-request-rate case, suppose each second brings 300 trace records, 300 log records and 300 metric records, each metric record spanning all five metric families. If each record inserts once per applicable table, this requires 300 inserts/s per table, 2,100 inserts/s overall. Clearing a 24-hour backlog in 12 hours with continued arrivals requires **three times** the steady rate, or 900 inserts/s per table and 6,300 total before retries and duplicates. Verify the actual statement counts.
 

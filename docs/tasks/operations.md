@@ -14,7 +14,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Verification** — [V12](../testing/scenarios.md#v12-graceful-drain-and-timeout), [V15](../testing/scenarios.md#v15-durable-replay-and-retries)
 
 - [ ] Implement two-target isolation checks, local counter windows, queue and in-flight sampling, consumer handoff and verified process exit. Distinguish parked queues from drained work.
-- [ ] A busy or unobserved path prevents clean completion. An ordinary healthy host drains. After the 15-minute deadline the workflow preserves data and pauses its parent.
+- [ ] Require local [sender evidence](../specifications/monitoring.md#sender-accounting). A busy or unobserved path prevents clean completion. An ordinary healthy host drains. After the 15-minute deadline the workflow preserves data and pauses its parent.
 
 ## T24
 
@@ -25,8 +25,8 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [durability](../specifications/durability.md), [rollouts](../deployment/rollouts.md)
 - **Verification** — [V12](../testing/scenarios.md#v12-graceful-drain-and-timeout), [V13](../testing/scenarios.md#v13-native-refresh-and-rollback), [V20](../testing/scenarios.md#v20-live-ebs-recovery)
 
-- [ ] Set lifecycle hooks, explicit ASG heartbeats, retention on abandonment and independent discovery of waiting or stranded hosts. Fence real termination against ongoing Standby maintenance.
-- [ ] Dropped events, callback delay and timeout cause no premature success. A timed-out refresh retains its host outside traffic and blocks additional replacements.
+- [ ] Use the privileged hook action handler for every heartbeat and completion. Set lifecycle hooks, explicit ASG heartbeats, retention on abandonment and independent discovery of waiting or stranded hosts. Fence real termination against ongoing Standby maintenance.
+- [ ] Dropped events, callback delay and timeout cause no premature success. On timeout retain the host outside traffic, block new controller grants and promotion, request and verify suspension if active and reconcile all AWS replacements that raced suspension.
 
 ## T25
 
@@ -61,7 +61,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [configuration](../specifications/configuration.md), [rollouts](../deployment/rollouts.md), [workflows](../automation/workflows.md)
 - **Verification** — [V13](../testing/scenarios.md#v13-native-refresh-and-rollback), [V14](../testing/scenarios.md#v14-ssm-rollout-and-rollback), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work)
 
-- [ ] Build the parent release controller with a pending revision, protected promotion and predecessor read-back. Define scale-out resolution for refresh, SSM, rollback and mixed states.
+- [ ] Build the parent release controller with first activation, pre-fence surge reservation, a pending revision, protected promotion and predecessor read-back. Define scale-out resolution for refresh, SSM, rollback and mixed states.
 - [ ] Inject a launch around promotion, stale inputs and a lost parameter write response. Only one owner can promote. Divergent hosts keep the release visibly incomplete.
 
 ## T28
@@ -73,7 +73,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [monitoring](../specifications/monitoring.md)
 - **Verification** — [V09](../testing/scenarios.md#v09-wal-resize-and-limits), [V17](../testing/scenarios.md#v17-monitoring-and-notification)
 
-- [ ] Configure CloudWatch Agent and sanitized logs, dashboard views, release-specific metric mapping and explicit measurement of parked queues. Bound cardinality and retention.
+- [ ] Implement the pre-exec host observer and synchronous sender handshake. Configure CloudWatch Agent and sanitized logs, dashboard views, release-specific metric mapping and explicit measurement of parked queues. Bound cardinality and retention.
 - [ ] Demonstrate independent physical, logical and consumer lag views per relevant route. A missing series or host replacement cannot masquerade as successful delivery.
 
 ## T29

@@ -13,7 +13,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [workflows](../automation/workflows.md)
 - **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V15](../testing/scenarios.md#v15-durable-replay-and-retries)
 
-- [ ] Create scoped Node.js 24 durable Lambda constructs, named entry points, bounded deadlines, immutable versions and aliases. Own the fixed SSM command schemas, VPC-only broker observer and separate first-position initializer with a dedicated session and network path. Separate short dispatch and scheduled discovery from durable execution.
+- [ ] Create scoped Node.js 24 durable Lambda constructs, named entry points, bounded deadlines, immutable versions and aliases. Provide separate marker, sealed hook and disposition handler bindings with least privilege. Bind T10’s registration validator in the empty phase before the first pointer is created. Own the fixed SSM command schemas, VPC-only broker observer and separate first-position initializer with a dedicated session and network path. Separate short dispatch and scheduled discovery from durable execution.
 - [ ] Synthesis shows durable configuration, pinned dependencies and constrained IAM. Old versions survive active executions. No Step Functions state machine is present.
 
 ## T43

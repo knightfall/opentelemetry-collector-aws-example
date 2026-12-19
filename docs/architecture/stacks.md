@@ -30,11 +30,11 @@ An arrow points from prerequisite to consumer. Keep deployment dependencies acyc
 | Stack | Owns | Contract with its consumers |
 | --- | --- | --- |
 | Networking | VPC or import, route tables for owned networks, endpoints, security groups and rules, internal NLB, listeners, two target groups and private DNS alias | VPC, per-AZ subnet IDs, security group IDs, target group ARNs and client name |
-| Storage | Keys, private versioned artifact bucket, lock and recovery ledger table, retention settings, optional MSK cluster and topics | Key ARNs, artifact prefix, table, WAL specification, bootstrap discovery and topic IDs |
+| Storage | Keys, private versioned artifact bucket, lock and recovery ledger table, retention settings, optional MSK cluster, topics and disposition table | Key ARNs, artifact prefix, table, WAL specification, bootstrap discovery and topic IDs |
 | Permissions | Collector, producer, consumer, recovery, operator and narrowly scoped automation roles and profiles | Role and instance profile references. Operators cannot obtain destination values by default. |
 | Collector | Numbered launch templates, Auto Scaling groups, instance lifecycle policy, termination hooks and instance bootstrap, EBS-only recovery template | Group names, template IDs, host role tags, hook names and revision discovery |
 | Monitoring | Log groups, metrics, alarms, dashboard, SNS topic binding and alarm routing inputs | Named alarm ARNs and notification destination. Discover workflow names by agreed deployment prefix. |
-| Automation | Versioned TypeScript durable functions, dispatchers, schedules, event rules, SSM documents, failure queues, recovery orchestration, lifecycle watchdog, dynamic attachment alarms and MSK-only private observer | Entrypoints for deploy, inspect, recover and reconcile operations |
+| Automation | Versioned TypeScript durable functions, dispatchers, schedules, event rules, SSM documents, failure queues, recovery orchestration, lifecycle watchdog, dynamic attachment alarms, release registration, sealed hook actions, EBS-only marker verification and MSK-only observer, initializer and [disposition handler](cdk-contract.md#msk-record-dispositions) | Entrypoints for deploy, inspect, recover and reconcile operations |
 
 Use a retained, encrypted table with point-in-time recovery. Distinguish operations and locks from WAL inventory. A volume is created per launch through the Collector launch template using Storage's policy. The root is disposable. The WAL has deletion on termination disabled. No shared multi-attach volume. In MSK mode omit WAL devices, growth permissions and WAL alarm triggers. In EBS mode omit the brokers, topics and egress fleet.
 
@@ -53,7 +53,7 @@ Use a retained, encrypted table with point-in-time recovery. Distinguish operati
 3. Identify the EBS device by its actual AWS volume ID. Verify tags, instance, role, AZ and encryption. Only a positively identified new, unformatted WAL volume with a matching creation record may be initialized. Never automatically reopen an uncertain or nonempty original. Preserve it, snapshot and recover from a verified clone under [exclusive ownership](../specifications/durability.md#recovery-ownership). Mount by filesystem UUID at `/var/lib/otelcol/wal`. A recovery launch can never format a volume.
 4. Fetch the appropriate immutable configuration by release ID. Verify its digest and binary compatibility. Resolve necessary credentials on-host, validate configuration and start unprivileged systemd units. Make startup depend on the verified mount in EBS mode. A stopped mount must not redirect writes to root.
 5. Report release ID, boot health and WAL identity, then verify readiness through both target groups. Egress and replay hosts have no ingress target. Require their own processing and health signals.
-6. Before exposing a new deployment, bring up monitoring, lifecycle handling and automation with the groups empty. Publish the first revision and then raise capacity through the deployment workflow. Suppress only expected bootstrap noise during that bounded window.
+6. Before exposing a new deployment, bring up monitoring, lifecycle handling and automation with the groups empty. Upload the first manifest before the empty phase. Register it through Automation only after that stack exists. Use the [activation sequence](cdk-contract.md#first-deployment-without-a-circular-dependency) to raise capacity. Suppress only expected bootstrap noise during that bounded window.
 
 ## Lifecycle safeguards
 

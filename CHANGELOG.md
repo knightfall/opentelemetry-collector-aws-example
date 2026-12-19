@@ -5,6 +5,9 @@
 - Record [technical findings, decisions and test obligations](docs/review.md). Strengthen the release gate for both storage modes and protect replay with [ADR-11](docs/decisions/README.md#adr-11).
 - Require explicit ClickHouse TLS and schema fidelity, exact secret versions, per-start authorization, route validation before exclusion, and private broker and disk observation.
 - Define the two-fleet CDK contract, immutable SSM documents, separated IAM authority, bootstrap phases and runtime ownership. Reorder tasks to make prerequisites and verification owners explicit.
+- Correct first deployment, zonal Standby and retained-host disposal. Fence duplicate lock claims and limit metadata access. Account for active backlog before promising an outage window.
+- Specify the [EBS live dispatch gate](docs/specifications/durability.md#live-dispatch-gate), MSK record guards and staged withdrawal, ClickHouse projections and [HTTP 408 handling](docs/testing/example-checks.md#http-exporter-retry-probe).
+- Define bootstrap promotion, authorized rollback, restricted marker and hook handlers, per-unit readiness, offline inspection and replay handoff. Use system trust for ClickHouse Cloud without a custom CA file. Budget a lone MSK worker.
 - Record [loopback observations](docs/testing/example-checks.md#runtime-metric-probe). Keep cloud qualification and implementation approval outstanding. Use pull requests for all repository changes.
 
 ## Blueprint v3.1 · technical review
