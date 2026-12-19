@@ -92,7 +92,7 @@ Reserve numeric UID **981** and GID **981** for the non-login `otelcol` account 
 
 Stage into a separate directory on the same filesystem, verify every path and reject symlinks. After the drain and stop gates, generate each unit's absolute binary, configuration and environment paths from its verified permit revision. Atomically install that unit's files, reload systemd and verify the loaded paths and graph digest before start. Never switch a shared symlink. Rebuild volatile files after reboot. Retain credentials only while needed and preserve compatible binaries for parked queues.
 
-Journal each unit's revision, presence, graph digest, boot, invocation and last verified stop separately. Staging leaves installed state unchanged. Check `ExpectedRevision` against the addressed unit's running revision or verified last stopped revision, using the prepared revision on first boot. For an omitted forwarder record `ABSENT` against the revision that omitted it and prove no slot, job, process or listener. Use that revision when adding it back. Host-wide actions check the Collector and report both states. After the forwarder moves to `r0042`, a stopped `r0041` Collector still requires `ExpectedRevision=r0041`. Reconcile partial transitions before rollback or retry.
+Journal each unit's revision, presence, graph digest, boot, invocation and last verified stop separately. Staging leaves installed state unchanged. For mutations check `ExpectedRevision` against the addressed unit's running revision or verified last stopped revision, using the prepared revision on first boot. For an omitted forwarder record `ABSENT` against the revision that omitted it and prove no slot, job, process or listener. Use that revision when adding it back. Host-wide mutations check the Collector. After the forwarder moves to `r0042`, a stopped `r0041` Collector still requires `ExpectedRevision=r0041`. Use [read-only inspection](#read-only-inspection) to reconcile partial transitions before rollback or retry.
 
 The [runtime environment](../specifications/rendered-configs.md#inputs-and-local-ports) supplies `OTEL_PRIVATE_IP`, `OTEL_TLS_CERT_FILE` and `OTEL_TLS_KEY_FILE` for ingress. Set `OTEL_WAL_DIRECTORY=/var/lib/otelcol/wal` only on verified WAL mounts. Supply `CLICKHOUSE_USERNAME` and `CLICKHOUSE_PASSWORD` only to a ClickHouse writer. Keep Ubuntu's `ca-certificates` current. [ClickHouse Cloud](../specifications/collector.md#clickhouse) uses system roots for verified TLS. Do not install a separate CA file, change global trust or override `SSL_CERT_FILE` or `SSL_CERT_DIR`.
 
@@ -109,6 +109,7 @@ Use Unix stream sockets under `/run/otel-control/` (root-owned, no client writes
 - **MSK ingress and egress.** T11 runs `otel-credential-broker.service` as root on `credentials.sock`. Set `AWS_CONFIG_FILE=/run/otelcol/aws/config` and `AWS_EC2_METADATA_DISABLED=true` for the Collector. The root-owned default profile specifies `credential_process = /usr/local/bin/otel-credentials`. Only that unprivileged child of the approved Collector can request `GET` with no arguments. The broker selects the host's single assigned Kafka role. Return only its temporary session to the client, which emits the SDK's `Version`, `AccessKeyId`, `SecretAccessKey`, `SessionToken` and `Expiration` JSON to the requesting SDK. Deny role selection, fallback credentials and forwarder access. Test refresh across expiry and fail closed on renewal failure.
 - **MSK egress and WAL replay.** T28 supplies `observe-sender` for `otel-observe-sender.service` on `sender.sock`. Only the root helper can arm, inspect or seal a launch. Before exec, `consume-start collector` arms the protected journal with the start ID, boot, invocation, revision, routes and inventory or Kafka position reference. Require an acknowledged `HELLO` from the actual Collector main process before dispatch. Follow [sender accounting](../specifications/monitoring.md#sender-accounting) with sequenced `BEGIN`, child attempt and return, and `END` events carrying start and dispatch IDs, route, signal, batch or record identity, applicable attempt ID and bounded outcome. Acknowledge each durable record by sequence before advancing. A gap, full journal, missing acknowledgement or disconnect blocks sends and clean handoff. Preserve outstanding work across failures.
 - **MSK egress only.** T22's root `otel-disposition-client.service` verifies the guard and start slot on `disposition.sock`. Use the instance profile, separate from Kafka credentials, to sign [private REST `POST /dispositions`](../architecture/cdk-contract.md#msk-record-dispositions) with SigV4. Require [current assignment and epoch](../automation/protocol.md#guarded-partition-ownership) before sending or marking.
+- **EBS ingress and WAL replay only.** T18's root `otel-journal.service` accepts events on `journal.sock` only from the verified Collector under its matching permit. Sign [`POST /journal/events`](../architecture/cdk-contract.md#external-ebs-evidence) with the instance role. Require synchronous, matching receipts at each [journal boundary](../specifications/durability.md#independent-ebs-recovery-evidence). Preserve unresolved work on missing proof. Give MSK hosts no journal socket or access.
 
 ## Verify the Nitro disk before mounting
 
@@ -147,8 +148,8 @@ The privileged preparation helper loads the generated unit, asks systemd to moun
 
 The boot target runs `otel-prepare.service` as a oneshot with `RemainAfterExit=yes`. Publish preparation state to SSM and exit with both data units stopped. Neither unit can start if preparation fails. A separate launch helper ordered **after** preparation polls the assigned slots and permits every 5 seconds on a normal launch. Neither data unit depends on the helper completing. Disable this launch path on replacement and recovery boots. Only `activate` or `replay-wal`, respectively, may initiate their starts.
 
-1. A fenced `inspect` returns a separate challenge for each required unit, `forwarder` when needed and `collector`. Persist each challenge under the local lock with the boot ID, unit, prepared revision, graph digest, routes and storage identity. Observations must preserve any outstanding challenge. For SSM use a separate `activate` or `replay-wal` action ID per unit. Bind the unit and its [one-use permit](../automation/protocol.md#start-permits-and-route-changes) in the trusted intent. Only the Collector grant can transition a WAL to `OPEN`.
-2. Use the same synchronous sequence for launch, activation, rollback and replay. Start the required forwarder first. Run `otel-forwarder.service` as `otel-forwarder` with `Requires=otel-prepare.service`, `After=otel-prepare.service`, `Type=notify`, `NotifyAccess=main` and `Restart=no`. Its last pre-start command is `ExecStartPre=+/usr/local/sbin/otel-control consume-start forwarder`. The main process sends `READY=1` only after loading the approved routes and credentials and binding exactly the enabled loopback listeners and restricted metrics endpoint.
+1. During preparation or fenced staging, persist a separate challenge for each required unit under the local lock with the boot ID, unit, prepared revision, graph digest, routes and storage identity. A fenced `inspect` only reads those challenges. Resolve outstanding grants before replacing a challenge. For SSM use a separate `activate` or `replay-wal` action ID per unit. Bind the unit and its [one-use permit](../automation/protocol.md#start-permits-and-route-changes) in the trusted intent. Only the Collector grant can transition a WAL to `OPEN`.
+2. Use the same synchronous sequence for launch, activation, rollback and replay. Start the required forwarder first. Run `otel-forwarder.service` as `otel-forwarder` with `Requisite=otel-prepare.service`, `After=otel-prepare.service`, `Type=notify`, `NotifyAccess=main` and `Restart=no`. Its last pre-start command is `ExecStartPre=+/usr/local/sbin/otel-control consume-start forwarder`. The main process sends `READY=1` only after loading the approved routes and credentials and binding exactly the enabled loopback listeners and restricted metrics endpoint.
 3. Wait for that start job to succeed. Independently verify the running invocation, route digest, ownership of the expected sockets on 14318 and/or 14319, absence of disabled listeners and a valid response at `127.0.0.1:8889/metrics`. Return from the forwarder action. Only after a fresh `inspect` confirms readiness may the controller grant the Collector permit and issue its start. Repeat the local forwarder checks in `consume-start collector` immediately before consuming its own permit. When no route requires forwarding, require the forwarder stopped and both route sockets absent. Ordering alone or a queued `--no-block` job cannot prove readiness.
 4. Bound both starts by their permit and action deadlines. On failed notification, missing or stale evidence, a changed invocation or timeout, refuse the Collector start, keep admission closed and reconcile both slots and any running process. A fresh `inspect` must confirm each actual systemd invocation, revision, graph and listener set before the controller confirms that unit. Keep hook heartbeats independent.
 
@@ -157,13 +158,14 @@ Use the following Collector service for a permit selecting `r0042`. Generate the
 ```ini
 [Unit]
 Description=OpenTelemetry Collector Contrib
-Requires=otel-prepare.service
+Requisite=otel-prepare.service
 After=network-online.target otel-prepare.service otel-forwarder.service
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
 [Service]
 Type=simple
+Slice=otelcol.slice
 User=otelcol
 Group=otelcol
 UMask=0077
@@ -182,11 +184,20 @@ PrivateTmp=yes
 LimitCORE=0
 ```
 
-Add the following EBS-only drop-in at `/etc/systemd/system/otelcol.service.d/wal.conf`. The unprivileged preflight helper compares the current mount with the trusted preparation record on every start. [Binding and ordering the mount](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html) also propagates an unexpected disappearance to the service.
+Generate exactly one `/etc/systemd/system/otelcol.service.d/role.conf` with the following `[Unit]` entries. Check the loaded dependencies after every reload. Keep the admission service off egress and replay hosts.
+
+| Role | Required services | Startup order |
+| --- | --- | --- |
+| EBS ingress | `BindsTo=otel-admission.service otel-journal.service` | `After=otel-admission.service otel-journal.service` |
+| MSK ingress | `BindsTo=otel-admission.service otel-credential-broker.service` | `After=otel-admission.service otel-credential-broker.service` |
+| MSK egress | `BindsTo=otel-credential-broker.service otel-observe-sender.service otel-disposition-client.service` | `After=otel-credential-broker.service otel-observe-sender.service otel-disposition-client.service` |
+| WAL replay | `BindsTo=otel-observe-sender.service otel-journal.service` | `After=otel-observe-sender.service otel-journal.service` |
+
+Add `/etc/systemd/system/otelcol.service.d/wal.conf` only for EBS ingress and replay. [Requisite and After](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html) require an already active mount without starting it. Never pull the mount into a service start with `BindsTo=`, `Requires=` or an automount. The unprivileged preflight helper compares the live mount with the trusted preparation receipt on every start. The bound admission service or replay observer must continue watching that identity. On loss or change block admission and sends, stop the Collector and preserve the WAL.
 
 ```ini
 [Unit]
-BindsTo=var-lib-otelcol-wal.mount
+Requisite=var-lib-otelcol-wal.mount
 After=var-lib-otelcol-wal.mount
 AssertPathIsMountPoint=/var/lib/otelcol/wal
 
@@ -203,6 +214,14 @@ The empty `ExecStartPre=` resets the inherited list so the WAL check runs first.
 Under a local exclusive lock, verify the live boot challenge, unconsumed permit, slot, unit, generations, deadline, graph digest, identity, storage and route permissions via strongly consistent controller inputs. Journal the consumed challenge and systemd invocation with sync and atomic rename before returning. Never hold the action lock across a call that waits for this pre-start helper. On stale or uncertain approval fail the unit and leave the slot unresolved for inspection. Reboot, automatic recovery, direct systemd start, rollback and replay cannot reuse a permit. A start racing a fence must be reconciled through [verified withdrawal or abort](../automation/protocol.md#close-a-route-without-racing-a-join), including any queued job. The minute reconciler may initiate a fresh controlled start only after disposition of the previous unit and WAL.
 
 ### Forwarder socket ownership
+
+Reserve `otelcol.slice` for the Collector alone. Install the following restrictions in `/etc/systemd/system/otelcol.slice` for every role. Also deny `tcp:14317` in this slice outside EBS ingress.
+
+```ini
+[Slice]
+SocketBindDeny=tcp:14318-14319
+SocketBindDeny=tcp:8889
+```
 
 T11 reserves TCP 14318, 14319 and 8889 for the forwarder for the lifetime of the boot, including service failure. Place its root-managed service alone in a dedicated top-level slice, outside `system.slice`. Before starting untrusted workloads, enforce [SocketBindDeny](https://man7.org/linux/man-pages/man5/systemd.resource-control.5.html) for `tcp:14318-14319` and `tcp:8889` on every other workload slice including system, user and machine slices. Cover both IP families, wildcard binds and any additional slices. Restrict creation of new slices, movement between control groups, descriptor passing, network administration and BPF changes to trusted management. Give the forwarder a dedicated non-login UID. Refuse startup unless the host supports and enforces these controls, the ports are outside automatic allocation and there is no other listener. Keep the outgoing Collector UID restriction independently.
 
@@ -227,13 +246,13 @@ Use a separate immutable Command document per verb, schema `2.2`, exactly one do
 | Document | Literal helper verb | Host effect after validation |
 | --- | --- | --- |
 | `otel-example-StageRevision-v3` | `stage` | Verify the target release, render protected inputs and validate the staged graph. Keep the serving process intact |
-| `otel-example-InspectCollector-v3` | `inspect` | Report boot, per-unit preparation challenges or actual processes, revision, mount, socket, queue, offline reader and in-flight observations with sample time. Exclude TCP `LISTEN` and `TIME_WAIT` from active ingress counts |
+| `otel-example-InspectCollector-v3` | `inspect` | [Read both unit states](#read-only-inspection) even when the installed revision is unknown or differs from the controller's record. No `ExpectedRevision` |
 | `otel-example-StopCollector-v3` | `stop` | Require the approved isolation, cancellation or handoff phase for the role. Seal starts, cancel queued jobs, request graceful stop and verify exit |
 | `otel-example-ActivateRevision-v3` | `activate` | Select the staged revision, start the permitted unit and verify what actually loaded. Use fresh actions with the prior revision for rollback |
 | `otel-example-GrowWal-v3` | `grow-wal` | Extend the verified, mounted data filesystem after the cloud resize. Report measured geometry |
 | `otel-example-UnmountWal-v3` | `unmount-wal` | Require fenced and stopped readers and writers, verified volume identity and no holders. Stop the generated mount unit, disable remount and confirm absence of all mounts by device. No lazy or forced unmount |
 | `otel-example-InspectWalCopy-v3` | `inspect-wal-copy` | Start one offline reader on the fenced disposable inspection clone only. Never start the Collector, forwarder or replay |
-| `otel-example-ReplayWal-v3` | `replay-wal` | On an isolated recovery host open only claimed eligible queues on a distinct qualified replay clone with one-use permits and a compatible reader. Keep live ingress closed |
+| `otel-example-ReplayWal-v3` | `replay-wal` | On the isolated host use the trusted intent to select mount-only preparation or a separate unit start for eligible queues with a compatible reader and one-use permit. Keep live ingress closed |
 
 All parameters are strings. Constrain identifiers with allowlists and anchored patterns. Use [environment-variable interpolation](https://docs.aws.amazon.com/systems-manager/latest/userguide/documents-syntax-data-elements-parameters.html) and require [SSM Agent 3.3.2746.0 or later](https://docs.aws.amazon.com/systems-manager/latest/userguide/parameter-troubleshooting.html). Fail closed when a required variable is absent. This illustrative stage document demonstrates how a fixed command receives validated identifiers.
 
@@ -276,7 +295,7 @@ mainSteps:
         - exec /usr/local/sbin/otel-control stage
 ```
 
-The helper reads `SSM_DeploymentId`, `SSM_OperationId`, `SSM_ActionId`, `SSM_HostGeneration` and `SSM_ExpectedRevision` for every action. Stage and activate add `SSM_Revision`. Growth, unmount, copy inspection and replay add `SSM_VolumeId`, `SSM_VolumeGeneration` and `SSM_FilesystemUuid`. Only growth adds `SSM_TargetGiB`. Only copy inspection adds `SSM_SnapshotId` and `SSM_SourceVolumeId`. Validate numeric values as bounded integers and reject any input inconsistent with the trusted operation. Never interpolate inputs into shell text.
+The helper reads `SSM_DeploymentId`, `SSM_OperationId`, `SSM_ActionId` and `SSM_HostGeneration` for every action. Every verb except `inspect` also requires `SSM_ExpectedRevision`, including `inspect-wal-copy`. Stage and activate add `SSM_Revision`. Growth, unmount, copy inspection and replay add `SSM_VolumeId`, `SSM_VolumeGeneration` and `SSM_FilesystemUuid`. Only growth adds `SSM_TargetGiB`. Only copy inspection adds `SSM_SnapshotId` and `SSM_SourceVolumeId`. Validate numeric values as bounded integers and reject any input inconsistent with the trusted operation. Never interpolate inputs into shell text.
 
 1. For `deploy-r0042-01` and `stage-001`, take a local action lock. Read the [host projection](../automation/protocol.md#ledger-and-fencing) from `otel-example-control` using `pk=DEPLOY#example` and `sk=INTENT#i-0123456789abcdef0#deploy-r0042-01#stage-001`. Verify the verb, deployment, local instance `i-0123456789abcdef0`, expiry, expected `r0041` and requested `r0042`. Only `ISSUING` or `OBSERVING` permits action execution. A service start also requires its own permit. Resolve the manifest from `RELEASE#example` and `REV#r0042`. The host has no operation-partition access or ledger write permissions.
 2. Check the host lease at `DEPLOY#example` and `LOCK#HOST#i-0123456789abcdef0`. The owner must match and the host generation must be `18`. Inspect the volume lease for storage actions. Use strongly consistent reads immediately before effects. Reject a new mutation unless more than 60 seconds remain on each applicable lease. Keep deployment, host and volume generations distinct. Observe the pending egress route fence on restarts and scale-out.
@@ -298,6 +317,12 @@ The helper reads `SSM_DeploymentId`, `SSM_OperationId`, `SSM_ActionId`, `SSM_Hos
 
 This example still serves `r0041`. After isolation and the verified drain, activate the forwarder and confirm B's listener ready and A's listener absent. A separate `activate-001` action must show the `r0042` Collector running. If A has parked work, retain the original volume and locked snapshot, then enrol a fresh active disk before activation. Only the controller returns a healthy host to service.
 
+### Read-only inspection
+
+`InspectCollector-v3` takes only the four common parameters. Require the authorised caller, pinned document, exact deployment and local instance, current operation and action intent, permitted phase, live lease owner and generation, local lock and deadline. Reject stale authority. Never require the caller to predict a revision or refuse a valid observation because the host state is unexpected or unknown. After a lost response use a fresh inspection action ID.
+
+Return a bounded, sanitised sample with boot ID, sample time and one record each for `collector` and `forwarder`. Report prepared, installed, staged, last stopped and running revisions separately, graph digest, challenge if present, slot, queued job, invocation, PID and process start, listeners, readiness and relevant journal evidence. Distinguish verified `ABSENT`, stopped and `UNKNOWN` states. Include applicable mount identity, offline reader, queue and in-flight observations. Exclude TCP `LISTEN` and `TIME_WAIT` from active ingress counts. Missing evidence stays unknown. A successful inspection establishes only what was observed. It never changes a challenge, starts a unit, mounts storage or clears a conflicting action.
+
 ### Inspect a disposable WAL copy
 
 On recovery boot, wait within the registration budget for a consistent read of `DEPLOY#example` / `RECOVERY#<instanceId>`. Match the isolated host, launch, operation, attempt, source, snapshot, phase and expiry. Verify the [historical revision, registered manifest and reader digest](../automation/protocol.md#recovery-artifacts), then prepare that reader before inspection. Keep the data units stopped. Never substitute the active release. Missing or conflicting projection data blocks recovery.
@@ -309,6 +334,12 @@ Only the recovery controller may dispatch `inspect-wal-copy` to the isolated rec
 1. Seal both data-service starts and verify absence of serving processes and queued jobs. Journal the dedicated inspection mount and reader invocation. Keep any XFS journal recovery confined to this copy. Require a verified read-only view for the pinned, release-compatible offline reader. Deny network access to that reader and provide no destination credentials. Never format, repair, initialise missing queue state or invoke Collector startup to inspect a queue.
 2. Return a bounded launch receipt. Fresh `inspect` actions observe that same job through exit. Record its reader digest, source and copy identities, per-queue metadata, pending ranges, dispatched counts, decodability results and inventory digest. Return only bounded, sanitised evidence. Missing entries, an incomplete scan, an unknown gap or unreadable state blocks replay. Reconcile an interrupted command against the journal and actual job before taking another action.
 3. Verify reader exit, no holders and `unmount-wal` for that copy. The controller independently verifies normal detach and records the inspection copy as held. Preserve and isolate on uncertainty. Never promote this disk to `REPLAY_READY`. Only a fresh, distinct clone of the same protected image may enter the [replay workflow](../automation/workflows.md#recover-a-retained-wal).
+
+### Mount-only replay preparation
+
+For [`PREPARE_MOUNT`](../automation/protocol.md#mount-the-replay-clone) execute only the mounting branch of `replay-wal`. Verify the signed-off inspection result, boot and operation, live leases, replay purpose, snapshot lineage, untouched clone attachment, Nitro serial, unpartitioned XFS UUID and empty mount point under the local action lock. Require no other mount or matching UUID, no serving processes and no unit permits. Journal and sync the identity before a normal XFS mount at `/var/lib/otelcol/wal`. Any journal recovery occurs only on this disposable replay clone. Never format, initialize queues, repair or open a database.
+
+Sync a receipt with action, boot, volume, generation, device, UUID, mount ID and verified writable path. Bind later checks to that same mount. Reconcile an interrupted mount with `inspect`. A different boot, conflicting evidence or uncertain mutation blocks reuse. Require `REPLAY_MOUNTED` before final staging. Each `START_UNIT` must verify the same live mount and a fresh unit permit. A missing mount fails the start without remounting.
 
 ## Inspect and extend XFS
 

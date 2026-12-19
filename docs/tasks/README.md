@@ -37,9 +37,9 @@ Each wave depends only on earlier waves. Start an individual task as soon as its
 | 13 | [T18](data-plane.md#t18), [T21](data-plane.md#t21), [T27](operations.md#t27) |
 | 14 | [T22](data-plane.md#t22) |
 | 15 | [T28](operations.md#t28) |
-| 16 | [T19](data-plane.md#t19), [T23](operations.md#t23), [T29](operations.md#t29), [T34](verification.md#t34) |
-| 17 | [T24](operations.md#t24), [T30](operations.md#t30), [T37](verification.md#t37) |
-| 18 | [T25](operations.md#t25), [T26](operations.md#t26), [T33](verification.md#t33) |
+| 16 | [T19](data-plane.md#t19), [T23](operations.md#t23), [T29](operations.md#t29) |
+| 17 | [T24](operations.md#t24), [T30](operations.md#t30), [T34](verification.md#t34) |
+| 18 | [T25](operations.md#t25), [T26](operations.md#t26), [T33](verification.md#t33), [T37](verification.md#t37) |
 | 19 | [T35](verification.md#t35), [T36](verification.md#t36), [T46](durable.md#t46), [T47](durable.md#t47) |
 | 20 | [T38](verification.md#t38), [T40](verification.md#t40) |
 | 21 | [T39](verification.md#t39), [T48](durable.md#t48) |
@@ -74,7 +74,7 @@ Each wave depends only on earlier waves. Start an individual task as soon as its
 | [T23](T23.md) | Verify shared drain and shutdown behavior | T18, T22, T28, T43, T44 | Pending |
 | [T24](T24.md) | Protect launch and termination lifecycle actions | T13, T19, T23 | Pending |
 | [T25](T25.md) | Coordinate native instance refresh | T24, T27, T29 | Pending |
-| [T26](T26.md) | Coordinate SSM canary and fast rollout | T23, T24, T27, T29 | Pending |
+| [T26](T26.md) | Coordinate SSM canary and fast rollout | T19, T23, T24, T27, T29 | Pending |
 | [T27](T27.md) | Implement revision convergence and compensation | T10, T17, T43, T44 | Pending |
 | [T28](T28.md) | Collect health, delivery and capacity metrics | T13, T18, T22 | Pending |
 | [T29](T29.md) | Alarm on impact and forecast exhaustion | T06, T28, T42, T43, T44 | Pending |
@@ -82,7 +82,7 @@ Each wave depends only on earlier waves. Start an individual task as soon as its
 | [T31](T31.md) | Maintain an emulator capability matrix | T04 | Pending |
 | [T32](T32.md) | Build the local telemetry environment | T12, T14, T31 | Pending |
 | [T33](T33.md) | Verify Ubuntu boot and disk identity in a VM | T11, T18, T19, T23, T30 | Pending |
-| [T34](T34.md) | Verify the complete delivery matrix | T17, T18, T22, T28, T32 | Pending |
+| [T34](T34.md) | Verify the complete delivery matrix | T17, T18, T19, T22, T28, T32 | Pending |
 | [T35](T35.md) | Exercise drain-first changes and rollback | T25, T26, T33, T34, T45 | Pending |
 | [T36](T36.md) | Test persistent queue loss and recovery paths | T19, T30, T33, T34 | Pending |
 | [T37](T37.md) | Test Kafka offset and replica failure paths | T22, T34 | Pending |

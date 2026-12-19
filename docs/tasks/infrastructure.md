@@ -13,7 +13,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [stacks](../architecture/stacks.md), [controls](../security/controls.md)
 - **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V19](../testing/scenarios.md#v19-live-network-and-access-controls)
 
-- [ ] Add owned VPC and explicit import paths, private application and broker subnets, endpoints, DNS, controlled egress and security groups. Validate distinct zones and available addresses.
+- [ ] Add owned VPC and explicit import paths, private application and broker subnets, endpoints, DNS, controlled egress and security groups. Restrict the EBS marker verifier route. Check private access for [EBS journal clients](../architecture/cdk-contract.md#external-ebs-evidence), MSK brokers and dispositions. Validate distinct zones and available addresses.
 - [ ] Synthesize both paths. Imported subnets remain caller-owned. Routing and reachability checks show no public host or broker exposure.
 
 ## T08
@@ -25,7 +25,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [stacks](../architecture/stacks.md), [collector](../specifications/collector.md)
 - **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V05](../testing/scenarios.md#v05-ingress-and-delivery), [V19](../testing/scenarios.md#v19-live-network-and-access-controls)
 
-- [ ] Create an internal cross-zone NLB, two TCP target groups, private DNS and scoped readiness checks. Configure deregistration timing, connection closure and the certificate reference.
+- [ ] Create an internal cross-zone NLB, two empty TCP target groups, private DNS and NLB-only readiness checks on `13134/readyz`. Configure 180-second deregistration, connection closure and the certificate reference.
 - [ ] Both protocols reach verified TLS listeners. Denied sources, mismatched names and public management access fail. A sink outage with queue room does not trigger fleet replacement.
 
 ## T09
@@ -37,8 +37,8 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [controls](../security/controls.md)
 - **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V06](../testing/scenarios.md#v06-credentials-and-redaction), [V19](../testing/scenarios.md#v19-live-network-and-access-controls)
 
-- [ ] Implement role and key boundaries, including ASG service grants, host profiles, operation-specific runtime roles and the restricted live CI role. Bind resource-specific policies when their owning stacks are added.
-- [ ] Positive and negative policies cover producers, consumers, recovery, promotion and resizing. A host cannot resize its own disk or promote a revision. Document any resource wildcard.
+- [ ] Implement role and key boundaries, including ASG service grants, host profiles, operation-specific runtime roles and the restricted live CI role. Separate publishing, registration, sealed hooks, marker verification, broker observation, offset initialization and disposition handling. Bind resource-specific policies when their owning stacks are added.
+- [ ] Test allowed and denied actions for journal writers, recovery readers, replacement, enrollment, producers, consumers, promotion and resizing. A host cannot resize its own disk or promote a revision. Document any resource wildcard.
 
 ## T10
 
@@ -61,8 +61,8 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [stacks](../architecture/stacks.md), [durability](../specifications/durability.md)
 - **Verification** — [V11](../testing/scenarios.md#v11-ubuntu-bootstrap-and-volume-identity), [V20](../testing/scenarios.md#v20-live-ebs-recovery)
 
-- [ ] Resolve and pin a Canonical 24.04 AMI. Verify SSM, install CloudWatch Agent and XFS tools, restrict service accounts, order systemd units and enforce the role-specific mount gate.
-- [ ] Own the pinned host runtime, `otel-control` dispatch contract, UID protections, readiness service and every-start permit check. Close on repeated synthetic boot, disk and mount failure tests. T33 owns actual VM restart and wrong-device evidence.
+- [ ] Pin a verified Canonical 24.04 AMI. Verify SSM, install CloudWatch Agent and XFS tools, restrict accounts and generate role-specific systemd dependencies. A service start cannot mount a WAL. [Read-only inspection](../deployment/ubuntu.md#read-only-inspection) reports both units without an expected revision.
+- [ ] Own the pinned runtime, `otel-control`, per-unit revisions and permits, continuous port reservations and UID isolation. Provide the [root credential broker](../deployment/ubuntu.md#local-credential-and-sender-services), unprivileged client, service and socket checks for T18, T22 and T28, [privileged admission](../deployment/ubuntu.md#ingress-admission-and-readiness) and unprivileged readiness. Test repeated boots, mount failures, foreign peers and lost marker proof. T33 verifies VM restarts and wrong devices.
 
 ## T12
 
@@ -73,7 +73,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [configuration](../specifications/configuration.md), [stacks](../architecture/stacks.md)
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V11](../testing/scenarios.md#v11-ubuntu-bootstrap-and-volume-identity)
 
-- [ ] Resolve the latest stable upstream build per supported architecture during release preparation. Check provenance, checksums and component inventory. Cache exact assets with a compatible renderer and rollback record.
+- [ ] Resolve the latest stable upstream build per supported architecture during release preparation. Check provenance, checksums and component inventory. Cache exact assets with a compatible renderer and rollback record. Define the offline reader lock. Verify and retain T19's binary at release.
 - [ ] A moving upstream tag cannot change an existing launch. Reject digest mismatches. Record binary version, actual metric inventory, startup result and queue compatibility test.
 
 ## T13
@@ -85,5 +85,5 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [stacks](../architecture/stacks.md), [rollouts](../deployment/rollouts.md)
 - **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V11](../testing/scenarios.md#v11-ubuntu-bootstrap-and-volume-identity), [V13](../testing/scenarios.md#v13-native-refresh-and-rollback)
 
-- [ ] Create private On-Demand hosts, numbered templates, readiness reporting, health and scaling policies with replacement headroom. Split ingress and egress by mode. Bootstrap empty until safety controls are active.
+- [ ] Create private On-Demand hosts, numbered templates, readiness reporting, health and scaling policies with replacement headroom. Split ingress and egress by mode. Provide a separate EBS recovery template without an ASG, client listeners or live WAL. Bootstrap empty until safety controls are active.
 - [ ] Templates require IMDSv2, dedicated roles and encrypted disks. Validate private target registration, explicit AMI selection and rejection of inadequate maintenance capacity.

@@ -82,6 +82,16 @@ Additional findings from the full review cover the operational steps and ownersh
 | [Stage historical recovery artifacts](automation/protocol.md#recovery-artifacts) and verify CloudWatch Agent configuration translation after disk changes. | V08, V11, V20 |
 | [Require T14 before T42 and T28 before T19](tasks/README.md). Keep the active parameter out of CloudFormation and scaling schedules out of bootstrap. | V02, V19 |
 
+## Full-review refinements
+
+| Failure | Resolution | Verification |
+| --- | --- | --- |
+| Replay validation precedes a verified mount | [Mount in a separate volume-bound phase](automation/protocol.md#mount-the-replay-clone), then stage and authorize. T34 requires T19. | V08, V20 |
+| A failed deployment can still issue a grant or hide the current revision | [Check the grant gate transactionally](automation/protocol.md#authorize-one-host). Read-only inspection reports actual state even after a lost response. Bound synchronous control calls independently of durable children. | V13–V16 |
+| Host and recovery authorities overlap | Use [role-specific unit dependencies](deployment/ubuntu.md#service-ordering) and [delegate disk replacement](automation/workflows.md#standby-replacement). Only growth may dispatch filesystem extension. | V11, V14, V20 |
+| Missing deployment bindings | Supply route roles, scoped keys, verified broker seeds and the [external journal contract](architecture/cdk-contract.md#external-ebs-evidence). Include [evidence costs](sizing/capacity.md#ebs-evidence-journal). | V02, V04, V19 |
+| MSK callback or recovery blocks all progress | [Reconcile assignment events outside callbacks](automation/workflows.md#assignment-reconciliation) and budget transactional writes including ownership checks. | V10, V21, V22 |
+
 ## Approval boundary
 
 Read the [checks performed](testing/example-checks.md) separately from the [qualification scenarios](testing/scenarios.md). This pull request changes the blueprint. It grants no deployment authority and assigns no implementation issue. A workflow cannot convert a missing observation or an unavailable capability into a successful result. Record the approved specification commit before creating the issues.

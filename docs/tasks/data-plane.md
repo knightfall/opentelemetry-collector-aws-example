@@ -13,8 +13,8 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [collector](../specifications/collector.md)
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V05](../testing/scenarios.md#v05-ingress-and-delivery), [V06](../testing/scenarios.md#v06-credentials-and-redaction)
 
-- [ ] Render the three ordinary signal pipelines, isolated main-only EBS probe pipelines, memory limits and receiver protocols. Provide matching ClickHouse DDL and a distinct least-privilege writer using confirmed inserts. Document maturity and upgrade considerations.
-- [ ] Test explicit native TLS, schema checks and restricted writer grants locally. Own startup preflight, the replay schema guard contract and [empty EBS verification](../specifications/collector.md#empty-ebs-marker-verification). Supply the probe fixture, marker views and read-only handler for T42. Reject stale proof, missing fields and shared credentials. T32 checks real TLS and cold starts. T34 compares stored traces, logs and metric families.
+- [ ] Render the three ordinary signal pipelines, isolated main-only EBS probe pipelines, memory limits and receiver protocols. Verify all six EBS pipelines share three ClickHouse queues. Provide matching ClickHouse DDL and a distinct least-privilege writer using confirmed inserts. Document maturity and upgrade considerations.
+- [ ] Test ClickHouse Cloud native TLS with system trust, schema checks and restricted writer grants locally. Own startup preflight, the replay schema guard contract and [empty EBS verification](../specifications/collector.md#empty-ebs-marker-verification). Supply the probe fixture, marker views and read-only handler for T42. Reject stale proof, missing fields and shared credentials. T32 checks real TLS and cold starts. T34 compares stored traces, logs and metric families.
 
 ## T15
 
@@ -26,7 +26,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V05](../testing/scenarios.md#v05-ingress-and-delivery), [V06](../testing/scenarios.md#v06-credentials-and-redaction)
 
 - [ ] Resolve an encrypted SSM parameter on the authorized host. Add the fixed loopback route, authenticated HTTPS forwarding, safe signal-path joining, bounded I/O and sanitized responses.
-- [ ] Exercise path and query credentials with escaped segments. Reject redirects, alternate hosts and malformed URLs. Preserve retry and partial-success semantics without exposing test secrets.
+- [ ] Exercise path and query credentials with escaped segments. Reject redirects, alternate hosts and malformed URLs. Map upstream 408 to loopback 503 for the pinned exporter. Preserve retry and partial-success semantics without exposing test secrets.
 
 ## T16
 
@@ -37,7 +37,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [collector](../specifications/collector.md), [controls](../security/controls.md)
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V05](../testing/scenarios.md#v05-ingress-and-delivery), [V06](../testing/scenarios.md#v06-credentials-and-redaction)
 
-- [ ] Add an isolated route for B and a validated Secrets Manager header map. Separate credentials, listener, upstream connection pool and limits. Prevent inbound metadata and header injection.
+- [ ] Add an isolated route for B and a validated Secrets Manager header map. Verify exclusive listener ownership. Separate credentials, upstream connection pool and limits. Prevent inbound metadata and header injection.
 - [ ] Verify independent rotation. Reject invalid header names, framing overrides and unsafe redirects. Neither destination receives the other’s secret or can exhaust the other’s request pool.
 
 ## T17
@@ -50,7 +50,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V07](../testing/scenarios.md#v07-destination-switches-and-backlog)
 
 - [ ] Materialize the same four eligible route sets for normal and fast releases. Bind each to logical destination identity, retain parked backlog and publish per-revision selection evidence.
-- [ ] Verify no disabled credential fetch, no off-period replay and safe re-enable. Refuse backend reassignment of a queue. Use the same fixtures in T18 and T21–T22.
+- [ ] Verify no disabled credential fetch, no off-period replay and safe re-enable. Refuse backend reassignment of a queue. Use the same fixtures in T18 and T21–T22. T34 verifies all 72 delivery cases.
 
 ## T18
 
@@ -61,8 +61,8 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [capacity](../sizing/capacity.md), [durability](../specifications/durability.md)
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V08](../testing/scenarios.md#v08-ebs-queue-crash-recovery), [V11](../testing/scenarios.md#v11-ubuntu-bootstrap-and-volume-identity)
 
-- [ ] Create a dedicated encrypted gp3 device and verified mount, stable file storage identities, synchronized persistence, byte caps, exporter batching and retry rules. Disable deletion at termination.
-- [ ] Test stable identities, admission limits and post-enqueue batching locally. T36 verifies actual interrupted writes, retry, saturation, duplicates and failed recovery. No broker resources appear.
+- [ ] Create a dedicated encrypted gp3 device and verified mount, stable file storage identities, synchronized persistence, byte caps, exporter batching and retry rules. Disable deletion at termination. Supply the privileged [journal adapter](../architecture/cdk-contract.md#external-ebs-evidence) for live and replay writers.
+- [ ] Gate live and replay queues on [safe dispatch](../specifications/durability.md#live-dispatch-gate) and an [independent external journal](../specifications/durability.md#independent-ebs-recovery-evidence). Require per-branch admission evidence before acknowledgment or dispatch and recorded outcomes before releasing the last copy. Test queue identity, caps and post-enqueue batching locally. T36 verifies dispatch faults, interrupted writes, retry, saturation, duplicates and failed recovery. No broker resources appear.
 
 ## T19
 
@@ -73,8 +73,8 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [durability](../specifications/durability.md), [workflows](../automation/workflows.md)
 - **Verification** — [V08](../testing/scenarios.md#v08-ebs-queue-crash-recovery), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work), [V20](../testing/scenarios.md#v20-live-ebs-recovery)
 
-- [ ] Build and verify the version-locked Go inspection tool and historical artifact projection. Implement inventory discovery, exclusive claim, protected snapshot, same-zone clone and isolated replay including unmount. Pin the compatible binary and destination identities. Record cleared, parked and quarantined outcomes separately.
-- [ ] A duplicate claimant, wrong zone or incompatible reader cannot mount the store. Verify state transitions with controlled adapters. T36 and T38 prove actual eligible recovery after abrupt loss while preserving parked and uncertain disks.
+- [ ] Build the locked Go reader and historical artifact projection. Claim the source exclusively, lock its snapshot and inspect a disposable same-zone copy against the external journal. Verify reader exit, unmount and detach. Confirm [mount-only preparation](../automation/protocol.md#mount-the-replay-clone) of a fresh clone before final staging and unit permits. Replay only eligible queues. Verify clean stop, unmount and detach.
+- [ ] Own [Standby replacement](../automation/workflows.md#standby-replacement) in `recoverWalVolume` mode `replace-standby`. Under T26's delegation acquire volume leases and use separate recovery and enrollment sessions. Verify reboot and return `NEW_EMPTY` without starting a writer. Test duplicate claims, wrong zone, incompatible readers and fenced handoff. Distinguish cleared, parked and quarantined work. T33 verifies VM paths. T36 and T38 verify recovery after abrupt loss.
 
 ## T20
 
@@ -85,8 +85,8 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [capacity](../sizing/capacity.md), [durability](../specifications/durability.md)
 - **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V10](../testing/scenarios.md#v10-kafka-durability-and-isolation), [V21](../testing/scenarios.md#v21-live-msk-recovery)
 
-- [ ] Add mode-specific private brokers, encryption, IAM, three precreated signal topics, replication and ISR policy, retention, partition sizing, broker storage scaling and exported ARNs. T09 owns the client permissions.
-- [ ] Check replication factor three and minimum ISR two. Demonstrate no plaintext or public clients. EBS mode provisions no broker and MSK mode no local telemetry WAL.
+- [ ] Add mode-specific private brokers, encryption, IAM, three precreated signal topics, replication and ISR policy, retention, partition sizing, broker storage scaling and exported ARNs. Supply verified IAM bootstrap addresses and the retained [disposition table](../architecture/cdk-contract.md#msk-record-dispositions). T09 owns client permissions.
+- [ ] Decode Base64 topic settings and compare readback. Check replication factor three and minimum ISR two. Demonstrate no plaintext or public clients. EBS mode provisions no broker and MSK mode no local telemetry WAL.
 
 ## T21
 
@@ -98,7 +98,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V07](../testing/scenarios.md#v07-destination-switches-and-backlog), [V10](../testing/scenarios.md#v10-kafka-durability-and-isolation)
 
 - [ ] Produce OTLP Protobuf with all-replica acknowledgement and trusted eligibility headers. Align request limits, disable automatic topic creation and keep volatile queues out of the acknowledgement path.
-- [ ] Use T32 fixtures to read actual broker headers. Confirm a spoofed input cannot change eligibility. An insufficient replica set or oversized request never produces a false acceptance.
+- [ ] Use T32 fixtures to read actual broker headers and test bounded admission during ambiguous timeouts. Confirm a spoofed input cannot change eligibility. An insufficient replica set or oversized request never produces a false acceptance.
 
 ## T22
 
@@ -109,5 +109,5 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [durability](../specifications/durability.md)
 - **Verification** — [V07](../testing/scenarios.md#v07-destination-switches-and-backlog), [V10](../testing/scenarios.md#v10-kafka-durability-and-isolation), [V21](../testing/scenarios.md#v21-live-msk-recovery)
 
-- [ ] Create stable per-signal destination groups, fail-closed routing filters and synchronous sink delivery. Mark after processing and verify committed progress and partition isolation.
-- [ ] Use T32 fixtures for broker offsets and destination receipts. Require raw validation before metadata normalization and persistent holds for terminal rejections across reassignment. Block production when either protection is missing. T37 owns full fault evidence for successful eligibility filtering, recovery from worker loss, blocked failed offsets, progress of healthy partitions and safe handling of expired records.
+- [ ] Create stable per-signal groups. Seed first-use positions once through T42. Filter before mixing and deliver synchronously. Implement the root [SigV4 disposition client](../architecture/cdk-contract.md#msk-record-dispositions). Pause on callbacks and submit events outside them. Require the current [assignment epoch](../automation/protocol.md#guarded-partition-ownership) before sending or marking, including same-member reassignment. Mark only successful processing.
+- [ ] Use T32 fixtures for broker offsets and destination receipts. Block production without raw validation before metadata normalization, verified ownership and durable rejection holds across reassignment. T37 verifies eligibility, worker loss, blocked offsets, progress on healthy partitions and expired records.

@@ -1,6 +1,6 @@
 # What was checked for blueprint v3.2
 
-These are checks on the **documentation examples** in an isolated Linux amd64 directory. The [implementation scenarios](scenarios.md) remain unverified. The local runtime probes below started disposable Collector processes. No real broker, EC2 instance, AWS emulator, Lambda or database was started. No Luna or Sol evaluation was performed.
+These are checks on the **documentation examples** in an isolated Linux amd64 directory. The [implementation scenarios](scenarios.md) remain unverified. The local runtime probes below started disposable Collector processes. No real broker, EC2 instance, AWS emulator, Lambda or database was started.
 
 ## Collector configuration
 

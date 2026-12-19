@@ -37,19 +37,19 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [stacks](../architecture/stacks.md), [strategy](../testing/strategy.md)
 - **Verification** — [V11](../testing/scenarios.md#v11-ubuntu-bootstrap-and-volume-identity), [V12](../testing/scenarios.md#v12-graceful-drain-and-timeout)
 
-- [ ] Provision a disposable Ubuntu 24.04 test VM and secondary disk. Run production systemd and bootstrap paths with synthetic artifacts, a wrong mount and a recovered filesystem.
+- [ ] Provision a disposable Ubuntu 24.04 test VM and secondary disk. Run production systemd and bootstrap paths with synthetic artifacts, a wrong mount and a recovered filesystem. Verify translated CloudWatch Agent settings and replacement dimensions.
 - [ ] Prove service ordering, non-root runtime, duplicate boot safety and online XFS growth on the mounted disposable VM disk. No test may operate on the developer machine’s own disks.
 
 ## T34
 
 **Verify the complete delivery matrix** · [Focused instructions](T34.md)
 
-- **Prerequisites** — [T17](data-plane.md#t17), [T18](data-plane.md#t18), [T22](data-plane.md#t22), [T28](operations.md#t28), [T32](verification.md#t32)
+- **Prerequisites** — [T17](data-plane.md#t17), [T18](data-plane.md#t18), [T19](data-plane.md#t19), [T22](data-plane.md#t22), [T28](operations.md#t28), [T32](verification.md#t32)
 - **Requirements** — [R07](../requirements/traceability.md#r07), [R08](../requirements/traceability.md#r08), [R09](../requirements/traceability.md#r09), [R19](../requirements/traceability.md#r19)
 - **Contracts** — [collector](../specifications/collector.md), [durability](../specifications/durability.md), [strategy](../testing/strategy.md)
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V05](../testing/scenarios.md#v05-ingress-and-delivery), [V06](../testing/scenarios.md#v06-credentials-and-redaction), [V07](../testing/scenarios.md#v07-destination-switches-and-backlog)
 
-- [ ] Build the external sender and destination ledgers, synthetic credentials, role configuration checks and end-to-end signal and protocol cases. Include incompatible schemas and partial successes.
+- [ ] Build the external sender and destination ledgers, synthetic credentials, role configuration checks and end-to-end signal and protocol cases. Include incompatible schemas and partial successes. Use T19 replay for parked EBS work and T28 accounting for automatic senders.
 - [ ] Report all 72 mode, switch, signal and encoding cells with missing, duplicate and unexpected IDs. Reject any off-period delivery or secret in diagnostic output.
 
 ## T35

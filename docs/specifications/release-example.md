@@ -62,7 +62,15 @@ wal:
   initialUtilizationTarget: 0.60
   queueHeadroomFactor: 2
   maxGiB: 700
+evidence:
+  apiId: abcde12345
+  stage: live
+  endpointId: vpce-0123456789abcdef0
+  host: abcde12345.execute-api.ap-southeast-2.amazonaws.com
+  contractVersion: journal-v1
+  limitsRef: journal-measurements-v1
 markerVerifier:
+  viewsRef: ch-v1-marker-views
   secretArn: arn:aws:secretsmanager:ap-southeast-2:111122223333:secret:example/marker-Ver1Fy
   versionId: 44444444-4444-4444-8444-444444444444
 exporters:
@@ -79,6 +87,7 @@ exporters:
     enabled: true
     destinationId: a-tenant-1
     endpointParameter: /otel/example/otlp-url
+    kmsKeyArn: arn:aws:kms:ap-southeast-2:111122223333:key/12345678-1234-4123-8123-123456789abc
     parameterVersion: 7
   otlpHeaders:
     enabled: true
@@ -87,9 +96,9 @@ exporters:
     headersSecretVersionId: 33333333-3333-4333-8333-333333333333
     headersSecretArn: arn:aws:secretsmanager:ap-southeast-2:111122223333:secret:example/b-AbCdEf
 routes:
-  - {destinationId: main-tenant-1, allowedHost: clickhouse.example.invalid, port: 9440, path: private, trust: system, allowedCidrs: [10.60.0.0/24], targetSecurityGroupIds: []}
-  - {destinationId: a-tenant-1, allowedHost: url.example.invalid, port: 443, path: private, trustBundleRef: private-ca-v1, allowedCidrs: [10.60.1.0/24], targetSecurityGroupIds: []}
-  - {destinationId: b-tenant-1, allowedHost: headers.example.invalid, port: 443, path: private, trustBundleRef: private-ca-v1, allowedCidrs: [10.60.2.0/24], targetSecurityGroupIds: []}
+  - {role: main, destinationId: main-tenant-1, allowedHost: clickhouse.example.invalid, port: 9440, path: private, trust: system, allowedCidrs: [10.60.0.0/24], targetSecurityGroupIds: []}
+  - {role: a, destinationId: a-tenant-1, allowedHost: url.example.invalid, port: 443, path: private, trustBundleRef: private-ca-v1, allowedCidrs: [10.60.1.0/24], targetSecurityGroupIds: []}
+  - {role: b, destinationId: b-tenant-1, allowedHost: headers.example.invalid, port: 443, path: private, trustBundleRef: private-ca-v1, allowedCidrs: [10.60.2.0/24], targetSecurityGroupIds: []}
 operations:
   alarmsRef: alarm-policy-v1
   costCeilingRef: cost-policy-v1
@@ -109,7 +118,9 @@ The [capacity calculation](../sizing/capacity.md#worked-example) must emit the f
 {"durability":"ebs","walGiB":343,"maxWalGiB":700,"queueBytesPerSignal":36238786560,"iops":3000,"throughputMiBps":125}
 ```
 
-For a separate MSK example replace `durability`, omit `wal` and `markerVerifier` and specify broker measurements and limits. Use the same example ingestion rate measured at the brokers, 48-hour retention, 1.20 overhead, 1.15 broker skew, 0.60 target occupancy and three brokers. This calculates **broker storage only**. At an assumed 3 MiB/s delivery rate per sink against 1 MiB/s continuing input, clearing a 24-hour backlog takes at least 12 hours. That leaves at most 12 hours for detection, repair and margin. The deployment must verify these assumptions, the selected Kafka release, broker class and partition budget in its target Region.
+The EBS-only `evidence` binding is synthetic and grants no access. Supply a real [journal contract](../architecture/cdk-contract.md#external-ebs-evidence) before production use. Map the main database and schema to `clickhouse` and resolve its route by role. Project A's name and customer key into `grants.url`, B's secret into `grants.headers` and the main secret into `grants.clickhouseSecretArn`. These Secrets Manager fixtures assume service-managed keys. For customer keys supply each corresponding key ARN, including the listener and verifier. Do not pool decrypt grants.
+
+For a separate MSK example supply `brokerSeeds` from [Storage readiness](../architecture/cdk-contract.md#first-deployment-without-a-circular-dependency) after foundations, replace `durability`, omit `wal`, `evidence` and `markerVerifier` and specify broker measurements and limits. Use the same example ingestion rate measured at the brokers, 48-hour retention, 1.20 overhead, 1.15 broker skew, 0.60 target occupancy and three brokers. This calculates **broker storage only**. At an assumed 3 MiB/s delivery rate per sink against 1 MiB/s continuing input, clearing a 24-hour backlog takes at least 12 hours. That leaves at most 12 hours for detection, repair and margin. The deployment must verify these assumptions, the selected Kafka release, broker class and partition budget in its target Region.
 
 ```yaml
 durability: msk

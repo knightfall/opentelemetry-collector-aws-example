@@ -38,9 +38,9 @@ type Environment = {
   env: { account: string, region: string }
   network: Network
   listener: { fqdn: string, zoneId: string, allowedCidrs: readonly string[],
-              allowedSecurityGroupIds: readonly string[], tlsSecretArn: string, trustBundleRef: string }
+              allowedSecurityGroupIds: readonly string[], tlsSecretArn: string, tlsKmsKeyArn?: string, trustBundleRef: string }
   host: Fleet
-  routes: readonly ({ destinationId: string, allowedHost: string, port: number,
+  routes: readonly ({ role: 'main' | 'a' | 'b', destinationId: string, allowedHost: string, port: number,
                       path: 'private' | 'filtered-egress',
                       allowedCidrs: readonly string[], targetSecurityGroupIds: readonly string[] }
                     & ({ trust: 'system', trustBundleRef?: never }
@@ -48,15 +48,23 @@ type Environment = {
   policy: { alarmsRef: string, costCeilingRef: string, measurementRef: string,
             drainTimeoutSeconds: number, rollbackRevision: string | null }
   release: { revision: string, manifestKey: string, versionId: string, sha256: string } | null
-  grants: { clickhouseSecretArn: string, urlParameterName?: string,
-            headersSecretArn?: string, decryptKeyArns: readonly string[] }
+  clickhouse: { database: string, schemaVersion: string }
+  grants: { clickhouseSecretArn: string, clickhouseKmsKeyArn?: string,
+            url?: { parameterName: string, kmsKeyArn: string },
+            headers?: { secretArn: string, kmsKeyArn?: string } }
   alarmTopicArn: string
   artifactRetentionDays: number
   phase: 'foundations' | 'empty' | 'serving'
 } & (
   | { buffer: Extract<BufferPlan, { durability: 'ebs' }>, egress?: never,
-      markerVerifier: { secretArn: string, versionId: string } }
-  | { buffer: Extract<BufferPlan, { durability: 'msk' }>, egress: Fleet, markerVerifier?: never }
+      brokerSeeds?: never
+      markerVerifier: { secretArn: string, versionId: string, kmsKeyArn?: string,
+                        viewsRef: string }
+      evidence: { apiId: string, stage: string, endpointId: string, host: string,
+                  contractVersion: string, limitsRef: string } }
+  | { buffer: Extract<BufferPlan, { durability: 'msk' }>, egress: Fleet, markerVerifier?: never,
+      evidence?: never, brokerSeeds: { clusterArn: string, region: string,
+        hosts: readonly string[], observedAt: string, sha256: string } | null }
 )
 
 type CollectorStacks = {
@@ -91,6 +99,8 @@ const example = createCollectorStacks(app, 'Example', resolved)
 
 `host` always means ingress. Only MSK accepts `egress`. Validate each steady-state triple as `3 ≤ min ≤ desired < max` with enough zone-local headroom for one failure plus configured maintenance. Check the measured requirement before every operation, including an SSM decrement. If desired equals minimum, add verified temporary surge first. Capacity fields are targets. For `foundations` and `empty` render actual ASG minimum and desired as zero. `foundations` alone allows a null release, `empty` requires the verified candidate, and `serving` requires the accepted template ID and positive version of every live fleet. Never pass `$Latest`. An already initialized group cannot return to either bootstrap phase.
 
+Require one main route and one route per configured optional destination. Match role, stable ID, verified DNS name, port and trust policy to each enabled or pre-authorized binding. Reject duplicates. Resolve the verifier's target only from `role: 'main'` and `clickhouse`. Resolve `viewsRef` to reviewed, immutable query and view definitions for that exact database and schema. Require a matching key ARN alongside each customer-key resource. Only verified service-managed keys may omit that field. Grant each identity its own per-resource decrypt permissions.
+
 Resolve the policy references to approved, immutable values before synthesis. Compare projected resource cost, including recovery headroom, with the declared ceiling. Reject a missing policy. Validate private or filtered routes for every pre-authorized logical destination, including currently disabled grants. Keep credential-bearing URLs out of this projection. Accept only independently declared nonsecret DNS and port allowlists. Reject a DNS name that contains authentication material. Require at least one approved CIDR or security group at each boundary. For filtered egress select a reviewed DNS-aware gateway or proxy path. Provision NAT per AZ only on explicit request for public egress, and reject incompatible `nat: none` routes. Require `trust: system` and no custom trust reference for ClickHouse Cloud, including marker readback. Resolve the listener and other routes' versioned trust references separately. Do not infer a route from producer-supplied metadata. Populate every applicable workflow alias. Require all four common aliases and the two WAL aliases in EBS only. `deploymentAliasArn` is the `deployConfiguration` alias. Provide the nonsecret trust bundle reference and dashboard URL. Restrict operational outputs to authorized readers.
 
 ## Stack bindings
@@ -111,6 +121,7 @@ Keep the active pointer and other runtime ledger state out of recurring template
 ## First deployment without a circular dependency
 
 1. For an explicitly approved bootstrap only, resolve `release: null`. Deploy Networking, Storage and Permissions. Synthesize Collector with minimum and desired capacity zero. The input `host.desired` is the eventual steady-state target. No launch may fall back to an unversioned object.
+   In MSK mode only, foundations accepts `brokerSeeds: null`. Before the empty synthesis, deployment CI performs [Storage readiness discovery](#msk-topic-fixture) and supplies the exact cluster-bound seed object. Require it for both later phases, including the initializer and observer. No empty or serving binding may contain a null, expired or conflicting seed list. In EBS mode verify the [external evidence service](#external-ebs-evidence) before activation.
 2. **Upload only.** Put r0041 artifacts in the new bucket, then upload the manifest and verify its exact version and digest. This staged reference has no ledger entry, no authority to start hosts and no dependency on a running controller. With `phase: 'empty'` and the staged reference, deploy Collector, Monitoring and Automation. Confirm zero minimum and desired capacity, no scaling schedules, working hooks, numbered launch templates, alarms, command documents and the registration handler. Do not enable client traffic or autonomous launches.
 3. **Register.** Submit that exact [candidate](../specifications/release-example.md#release-and-manifest) to the installed registration handler with a null predecessor. Require independent verification and a matching immutable release receipt. Reject a different object version or digest. On failure keep groups empty and the pointer absent. Resume the same intent by verifying existing resources and reading the registration record through the handler.
 4. **Activate.** Under the deployment lock confirm registration, absence of an active pointer and empty groups. Initialize route ownership and record the initial pending operation. Use the [bootstrap strategy](../automation/protocol.md#bootstrap-only) with minimum zero. Verify MSK egress before raising ingress. Only after proving launch receipts, delivery and both target groups create the active pointer once and read it back. Raise minimums only after verification. Declare any approved scaling schedules only through the subsequent `serving` deployment. Bootstrap never suspends or resumes `ScheduledActions`. Keep clients isolated until the [launch checks](../deployment/rollouts.md#prepare-the-first-deployment) pass. On failure keep the pending state, block traffic and reconcile the partial fleet. Never repeat the create as an overwrite.
@@ -182,13 +193,21 @@ A failed launch stays outside traffic. The [termination retention trigger](https
 
 ### Restricted control handlers
 
-These synchronous handlers are separate from the six durable workflows. T42 binds them to versioned aliases and T09 grants distinct roles. The registration alias accepts only [authorized publishers](../automation/protocol.md#requests-and-named-executions). T24 implements the privileged [hook handler](../automation/protocol.md#ledger-and-fencing), including sealed token storage and ASG calls. Only that handler can use the dedicated token key from Storage. In EBS mode T14 supplies the [marker verifier](../specifications/collector.md#empty-ebs-marker-verification). T07 provides its network path. Resolve `markerVerifier` only inside the private verifier function. Treat the reference as deployment policy, outside the host artifact.
+These synchronous handlers are separate from the six durable workflows. T42 binds them to versioned aliases and T09 grants distinct roles. The registration alias accepts only [authorized publishers](../automation/protocol.md#requests-and-named-executions). T42 also binds `recoverWalVolume` to its EBS-only replacement and enrollment sessions and the existing reconciler to the MSK ownership handler. T24 implements the privileged [hook handler](../automation/protocol.md#ledger-and-fencing), including sealed token storage and ASG calls. Only that handler can use the dedicated token key from Storage. In EBS mode T14 supplies the [marker verifier](../specifications/collector.md#empty-ebs-marker-verification). T07 provides its network path. Resolve `markerVerifier` only inside the private verifier function. Treat the reference as deployment policy, outside the host artifact.
+
+### External EBS evidence
+
+The consumer supplies an existing private IAM-authenticated API Gateway REST service satisfying the [journal contract](../specifications/durability.md#independent-ebs-recovery-evidence). T07 validates its `execute-api` interface endpoint, regional private DNS and TCP 443 reachability from writer hosts and the private recovery adapter. T09 scopes SigV4 invocation to the exact API, stage and assigned operation. Storage owns no external journal service. Bind its identity, availability, retention, latency, quota and cost evidence to `limitsRef`. Reject missing evidence or unauthorized network paths. Keep unavailable integrations limited to isolated qualification. The service is independent of MSK dispositions.
+
+T18 supplies a privileged local journal adapter for EBS ingress and replay using a dedicated `journal.sock` under the [host IPC contract](../deployment/ubuntu.md#local-credential-and-sender-services). Require the verified Collector and a matching permit. Start `otel-journal.service` before the writer, with `BindsTo` and `After` on the writer. Exchanges must complete synchronously before the corresponding boundary. The helper signs `POST /journal/events` with its instance role. The external service binds the caller to its enrolled writer and validates ordered state transitions and idempotency. Only the scoped recovery adapter can read verified intervals using `GET /journal/intervals`. Return bounded receipts scoped to the verified operation or paged history, including gaps. T42 binds a private read-only Lambda adapter to the evidence API for the recovery controller. T07 provides private network access and T09 supplies a dedicated read role. The adapter neither appends nor acknowledges an event. Never log event contents.
 
 ### MSK record dispositions
 
 For [pre-dispatch protection](../specifications/durability.md#pre-dispatch-protection) use a separate synchronous Automation handler and a retained Storage table partitioned by deployment, cluster, topic ID, group and partition with offset as numeric sort key. Keep it independent of workflow checkpoints. T07 provides the private endpoint, T09 defines the caller and handler roles and table permissions, T20 defines the encrypted, point-in-time recoverable table, T42 binds a [private REST API](https://docs.aws.amazon.com/apigateway/latest/developerguide/apigateway-private-apis.html) and the handler and T22 integrates the synchronous record guard. Use deterministic names to avoid stack cycles. No EBS installation needs these resources.
 
 The trusted root helper verifies the local guard's unit, process and active start slot. Sign `POST /dispositions` via SigV4 with the EC2 instance profile. Require `AWS_IAM` on the method, a restricted API resource policy and [Lambda proxy integration](https://docs.aws.amazon.com/apigateway/latest/developerguide/set-up-lambda-proxy-integrations.html). Lambda receives identity from API Gateway's `requestContext.identity.caller`, never from worker input. Require the expected [EC2 role ID and instance ID](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html) and a match to the live registered boot, start and member. Reject absent or ambiguous context. Verify the exact context format in V19. Direct Lambda invocation by workers is forbidden.
+
+The disposition handler accepts assignment, revocation, claim and settlement operations on this same method. It verifies live start, slot, route and group projections via consistent reads and records accepted ownership events in the disposition table. Resolve assignments asynchronously through the [reconciliation path](../automation/workflows.md#assignment-reconciliation). The helper polls using the same event ID. Claims can proceed only on a verified current grant.
 
 Use the [assignment protocol](../automation/protocol.md#guarded-partition-ownership) to establish a controller epoch. Transact each claim and settlement against that ownership row. Reject unknown or stale assignments. A new owner must resolve prior claims before proceeding. Make repeated identical requests idempotent and reject conflicts. Store no record body or credential. Preserve holds until authorized reconciliation. On a confirmed successful replay lookup, finish marking without a second send. Measure at least claim and settlement writes per eligible attempt, readback, contention, invocation quotas and catch-up latency in V10 and V22. Failure to intercept any send, observe its result or fence stale work blocks production.
 
