@@ -32,7 +32,7 @@ Two independent reviews of [v3.1](https://github.com/knightfall/opentelemetry-co
 
 ## Follow-up review
 
-A second pass added [enrollment after parking](automation/protocol.md#replace-a-live-disk-in-standby), explicit [initial commits for idle partitions](specifications/durability.md#commit-and-resume) and [first-dispatch accounting](specifications/monitoring.md) for automatic workers that can send before a scrape. The policy also distinguishes declared nonsecret DNS from secret URL contents and defines the host-readable control partition. V06, V08, V10, V19 and V20 cover those paths.
+A second pass added [enrollment after parking](automation/protocol.md#replace-a-live-disk-in-standby), explicit [initial commits for idle partitions](specifications/durability.md#commit-and-resume) and [first-dispatch accounting](specifications/monitoring.md) for automatic workers that can send before a scrape. The policy also distinguishes declared nonsecret DNS from secret URL contents and defines the host-readable control partition. A further pass separated the private initializer from the observer and added the topic-read permission required to commit initial offsets. V06, V08, V10, V19 and V20 cover those paths.
 
 ## Approval boundary
 

@@ -104,7 +104,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 **Implement independent MSK delivery and replay** · [Focused instructions](T22.md)
 
-- **Prerequisites** — [T21](data-plane.md#t21), [T32](verification.md#t32)
+- **Prerequisites** — [T21](data-plane.md#t21), [T32](verification.md#t32), [T42](durable.md#t42)
 - **Requirements** — [R09](../requirements/traceability.md#r09), [R11](../requirements/traceability.md#r11)
 - **Contracts** — [durability](../specifications/durability.md)
 - **Verification** — [V07](../testing/scenarios.md#v07-destination-switches-and-backlog), [V10](../testing/scenarios.md#v10-kafka-durability-and-isolation), [V21](../testing/scenarios.md#v21-live-msk-recovery)

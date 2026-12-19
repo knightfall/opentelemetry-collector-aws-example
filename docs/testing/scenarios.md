@@ -181,6 +181,8 @@ Force first delivery before the first successful scrape. Reconcile the independe
 
 ### V19 Live network and access controls
 
+In MSK mode verify the observer and initializer have distinct private network paths and roles. Remove `kafka-cluster:ReadData` from a test initialization session, keeping group permissions. Require authorization failure and no changed offset. Repeat with the complete, exact [initialization grant](../security/controls.md#enforce-each-boundary). Verify the approved first commit and independent readback, plus denial on unrelated groups and topics. Prove the observer can inspect offsets but cannot read records, join a group or change an offset.
+
 1. Verify the [network and role boundaries](../security/controls.md) in the approved environment. From an allowed private producer, resolve the private endpoint and exercise all three wire formats through the dedicated NLB across the three zones. Verify the server identity, TLS trust chain and target health on both ports.
 2. Test denied sources, plaintext, the wrong certificate name and an untrusted CA. Verify no ingestion in each case. Confirm readiness, management, metrics and forwarding ports are inaccessible to unauthorised clients. Verify egress and recovery hosts are absent from ingress targets.
 3. Exercise the actual instance profiles and controller roles. Require only the intended artifact, KMS, parameter, secret, topic, group, volume and command access. Attempt out-of-scope operations only on dedicated negative fixtures. Confirm denied access and inspect the relevant audit events.
@@ -197,6 +199,8 @@ Force first delivery before the first successful scrape. Reconcile the independe
 4. Restore the sink and reconcile eligible IDs from each cohort, including interrupted attempts. Verify a disabled destination stays parked until explicitly resumed. Record the snapshot lock expiry, approved holds, source and clone lifetimes, actual and projected remaining cost and disposal owner. Require verified replay completion before cleanup and confirm fleet capacity recovery.
 
 ### V21 Live MSK recovery
+
+Use the T42 private initializer before the first member joins. Exercise the [V19 missing ReadData denial](#v19-live-network-and-access-controls) on a new test group, then verify successful seeding with the authorized session and independent offset readback. Prove idle partitions have initial positions. Refuse a second bootstrap for an established group.
 
 1. Connect the real ingress, egress and independent observer roles over TLS with IAM. Verify topic replication, minimum in-sync replicas, retention, group identity and denial of cross-role writes or reads. Prove the observer can describe groups, assignments, committed positions and log bounds, and cannot join, commit, reset or produce. Compare per-partition lag, actual delivery and offsets for a signal cohort.
 2. Stop one destination, continue ingestion, replace an egress instance and observe partition reassignment. Confirm healthy destinations progress and blocked work remains replayable. Verify an absent lag metric during rebalance cannot masquerade as zero lag. See [MSK lag reporting conditions](https://docs.aws.amazon.com/msk/latest/developerguide/consumer-lag.html).

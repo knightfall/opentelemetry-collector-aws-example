@@ -70,7 +70,7 @@ Each wave depends only on earlier waves. Start an individual task as soon as its
 | [T19](T19.md) | Recover retained and orphaned WAL volumes | T18, T43, T44 | Pending |
 | [T20](T20.md) | Provision private replicated MSK and signal topics | T06, T07, T10 | Pending |
 | [T21](T21.md) | Implement synchronous MSK ingestion | T13, T17, T20, T32 | Pending |
-| [T22](T22.md) | Implement independent MSK delivery and replay | T21, T32 | Pending |
+| [T22](T22.md) | Implement independent MSK delivery and replay | T21, T32, T42 | Pending |
 | [T23](T23.md) | Verify shared drain and shutdown behavior | T18, T22, T28, T43, T44 | Pending |
 | [T24](T24.md) | Protect launch and termination lifecycle actions | T13, T19, T23 | Pending |
 | [T25](T25.md) | Coordinate native instance refresh | T24, T27, T29 | Pending |
