@@ -2,6 +2,10 @@
 
 **Current stage** — specification review. Wait for approval of the specification commit before opening issues or implementing tasks. Live AWS work needs separate approval.
 
+## Pull requests
+
+Work on a topic branch. Submit every change through a pull request and merge the reviewed head through GitHub. Keep the approved base revision, evidence and any remaining qualification work visible in the PR. Never push changes directly to the default branch.
+
 ## Start or resume
 
 1. Open the assigned file, for example [T30](docs/tasks/T30.md). If you only have a title, use the [index](docs/tasks/README.md#issue-index). Check the assigned issue, approved revision, local diff and previous handoff.
