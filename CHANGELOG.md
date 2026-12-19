@@ -1,5 +1,12 @@
 # Change history
 
+## Blueprint v3.1 · technical review
+
+- Adopt the [Apache License 2.0](LICENSE) for this repository.
+- Add a [worked release](docs/specifications/release-example.md) with complete Collector YAML, TypeScript CDK interfaces, Ubuntu units, CloudWatch settings, versioned SSM requests, operation records, deadlines and failure cases.
+- Provide [one small guide per proposed issue](docs/tasks/README.md#issue-index), including the exact section to read, proposed file locations, expected observations and verification commands.
+- Record [checks performed on the documentation examples](docs/testing/example-checks.md). The architecture and approval gates remain unchanged.
+
 ## Blueprint v3 · initial review
 
 The first repository revision captures the decisions reached during design. Versions 1 and 2 describe earlier design discussions. They were never deployed.

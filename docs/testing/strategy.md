@@ -56,6 +56,8 @@ Capture time-aligned [Collector metrics](https://opentelemetry.io/docs/collector
 
 ## Run order and evidence
 
+Scope the planned `test:unit` command to `tests/unit`, `tests/quality` and `tests/durable`, `test:cdk` to `tests/infrastructure` and `test:integration` to `tests/integration` and `tests/resilience` with local fixtures. Forward a task’s filename filter to the runner. Zero selected tests must fail. Keep live `tests/aws` behind a separate environment gate.
+
 ### Planned developer commands
 
 T01–T04 establish the following package script contract. Add each test target with its implementation. A missing suite must be reported as outstanding until delivered. These commands are the intended interface for the future package.
@@ -63,11 +65,13 @@ T01–T04 establish the following package script contract. Add each test target 
 | Command | Required result |
 | --- | --- |
 | `npm ci` | Reproduce the checked-in dependency graph on Node.js 24 |
+| `npm run build` | Build the TypeScript library and example app with the pinned compiler |
 | `npm run format:check`, `npm run lint`, `npm run typecheck` | Prettier check, type-aware ESLint with zero warnings, ShellCheck and strict TypeScript without emitted files |
 | `npm run test:unit`, `npm run test:cdk` | Vitest behavior, lease and durable replay checks plus positive and negative template assertions |
 | `npm run cdk:nag`, `npm run synth` | Run the AWS Solutions pack and strict, offline synthesis across all four deployment variants |
 | `npm run test:collector` | Verify the pinned binary and validate role and switch combinations |
 | `npm run test:emulator`, `npm run test:integration` | Probe the selected emulators and execute the local Compose delivery and fault cases |
+| `npm run test:host` | Run the isolated Ubuntu VM checks on a capable host. Refuse to operate on local system disks. |
 | `npm run docs:validate` | Verify links, identifiers, acyclic dependencies, reciprocal task associations and evidence references |
 
 Maintain a separate manual job for authorized AWS tests. No standard local script may obtain deployment credentials.

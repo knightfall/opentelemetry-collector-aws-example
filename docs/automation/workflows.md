@@ -1,5 +1,7 @@
 # Automation workflow contract
 
+See the [controller protocol](protocol.md) for request fields, the DynamoDB layout, command contracts and lost-response examples.
+
 T42–T48 define the orchestration layer. T19, T23–T27 and T30 supply the host, release and storage operations. This is a design and acceptance contract. Implementation status belongs in the task ledger.
 
 Use **AWS Lambda durable functions** for orchestration, authored in TypeScript on Node.js 24. The Automation stack owns the functions, versioned aliases, event routing, schedules and failure queues. No Step Functions state machines are required. See [stack ownership](../architecture/stacks.md), [rollout gates](../deployment/rollouts.md), [durability](../specifications/durability.md) and [operator recovery](../runbooks/operations.md).

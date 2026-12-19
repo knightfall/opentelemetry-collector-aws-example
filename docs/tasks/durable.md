@@ -6,7 +6,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T42
 
-**Provide durable TypeScript workflow constructs**
+**Provide durable TypeScript workflow constructs** · [Focused instructions](T42.md)
 
 - **Prerequisites** — [T01](foundation.md#t01), [T09](infrastructure.md#t09), [T10](infrastructure.md#t10)
 - **Requirements** — [R17](../requirements/traceability.md#r17)
@@ -18,7 +18,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T43
 
-**Fence overlapping operations and replay**
+**Fence overlapping operations and replay** · [Focused instructions](T43.md)
 
 - **Prerequisites** — [T42](durable.md#t42)
 - **Requirements** — [R17](../requirements/traceability.md#r17), [R18](../requirements/traceability.md#r18)
@@ -30,7 +30,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T44
 
-**Handle retries and reconcile interrupted work**
+**Handle retries and reconcile interrupted work** · [Focused instructions](T44.md)
 
 - **Prerequisites** — [T43](durable.md#t43)
 - **Requirements** — [R17](../requirements/traceability.md#r17), [R18](../requirements/traceability.md#r18)
@@ -42,7 +42,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T45
 
-**Build the local durable execution harness**
+**Build the local durable execution harness** · [Focused instructions](T45.md)
 
 - **Prerequisites** — [T04](foundation.md#t04), [T42](durable.md#t42)
 - **Requirements** — [R17](../requirements/traceability.md#r17), [R19](../requirements/traceability.md#r19)
@@ -54,7 +54,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T46
 
-**Inject replay and interruption faults**
+**Inject replay and interruption faults** · [Focused instructions](T46.md)
 
 - **Prerequisites** — [T25](operations.md#t25), [T26](operations.md#t26), [T30](operations.md#t30), [T44](durable.md#t44), [T45](durable.md#t45)
 - **Requirements** — [R17](../requirements/traceability.md#r17), [R18](../requirements/traceability.md#r18), [R19](../requirements/traceability.md#r19)
@@ -66,7 +66,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T47
 
-**Observe durable execution and dead letters**
+**Observe durable execution and dead letters** · [Focused instructions](T47.md)
 
 - **Prerequisites** — [T28](operations.md#t28), [T29](operations.md#t29), [T44](durable.md#t44)
 - **Requirements** — [R16](../requirements/traceability.md#r16), [R17](../requirements/traceability.md#r17)
@@ -78,7 +78,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T48
 
-**Reconcile workflow documentation with delivery**
+**Reconcile workflow documentation with delivery** · [Focused instructions](T48.md)
 
 - **Prerequisites** — [T40](verification.md#t40), [T46](durable.md#t46), [T47](durable.md#t47)
 - **Requirements** — [R17](../requirements/traceability.md#r17), [R21](../requirements/traceability.md#r21)

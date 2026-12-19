@@ -1,4 +1,4 @@
-# Blueprint v3 · EC2 Collector service
+# Blueprint v3.1 · EC2 Collector service
 
 **Status** — architecture selected, specification awaiting owner review. All behavior described below is a design target. No deployment or passing test is implied.
 
@@ -56,6 +56,8 @@ A normal release can update the OS, Collector binary and configuration. An SSM r
 Changes take effect per ingress revision during a rolling update. Expose the mixed-revision interval. A successful release requires full convergence, including scale-outs. Switching durability modes is a planned migration to a parallel deployment with explicit cutover, old-buffer reconciliation and rollback. The fast path cannot perform that migration.
 
 ## Design map
+
+For exact input and output, start with the [worked r0041 → r0042 change](specifications/release-example.md). Compare it with the [complete Collector YAML](specifications/rendered-configs.md), the [CDK type and resource contracts](architecture/cdk-contract.md), the [Ubuntu service files](deployment/ubuntu.md) and [control API examples](automation/protocol.md). For a single assignment use the [task guides](tasks/README.md#issue-index).
 
 | Need | Canonical contract |
 | --- | --- |

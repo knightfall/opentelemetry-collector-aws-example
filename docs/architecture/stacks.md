@@ -1,5 +1,7 @@
 # CDK composition and instance lifecycle
 
+See [TypeScript props, references and synthesis fixtures](cdk-contract.md) for the concrete resource bindings.
+
 Related tasks T01, T05, T07–T13, T18–T21, T24, T28 and T42. Verify through V01, V02, V11 and V19.
 
 ## Public composition
@@ -30,7 +32,7 @@ An arrow points from prerequisite to consumer. Keep deployment dependencies acyc
 | Storage | Keys, private versioned artifact bucket, lock and recovery ledger table, retention settings, optional MSK cluster and topics | Key ARNs, artifact prefix, table, WAL specification, bootstrap discovery and topic IDs |
 | Permissions | Collector, producer, consumer, recovery, operator and narrowly scoped automation roles and profiles | Role and instance profile references. Operators cannot obtain destination values by default. |
 | Collector | Numbered launch templates, Auto Scaling groups, instance lifecycle policy, termination hooks and instance bootstrap | Group names, template IDs, host role tags, hook names and revision discovery |
-| Monitoring | Log groups, metrics, alarms, dashboard, SNS and alarm routing inputs | Named alarm ARNs and notification destination. Discover workflow names by agreed deployment prefix. |
+| Monitoring | Log groups, metrics, alarms, dashboard, SNS topic binding and alarm routing inputs | Named alarm ARNs and notification destination. Discover workflow names by agreed deployment prefix. |
 | Automation | Versioned TypeScript durable functions, dispatchers, schedules, event rules, SSM documents, failure queues, recovery orchestration and associated alarms | Entrypoints for deploy, inspect, recover and reconcile operations |
 
 Use a retained, encrypted table with point-in-time recovery. Distinguish operations and locks from WAL inventory. A volume is created per launch through the Collector launch template using Storage's policy. The root is disposable. The WAL has deletion on termination disabled. No shared multi-attach volume. In MSK mode omit WAL devices, growth permissions and WAL alarm triggers. In EBS mode omit the brokers, topics and egress fleet.

@@ -1,5 +1,7 @@
 # Deploying and changing a Collector fleet
 
+Follow [r0042 on the controller](../automation/protocol.md#release-sequence) and [on Ubuntu](ubuntu.md#ssm-action-boundary) to see the concrete inputs and receipts.
+
 This document specifies the release contract for T10, T12, T13, T17 and T23–T27. It describes the intended system. Use the [configuration contract](../specifications/configuration.md) for input names, the [stack design](../architecture/stacks.md) for ownership and the [workflow contract](../automation/workflows.md) for execution and recovery.
 
 ## Choose the change
@@ -16,10 +18,10 @@ Both strategies consume the same immutable release manifest. ClickHouse remains 
 ## Prepare the first deployment
 
 1. Select one account, Region and deployment identifier. Use the default dedicated VPC spanning three Availability Zones or import an existing VPC with explicit private subnets in three zones. Verify subnet and zonal capacity for normal operation, loss of a zone and a surge replacement. Verify DNS, security groups, private AWS API access or controlled egress, and client and destination TLS trust. Confirm that the selected Region supports every enabled feature, including retention on abandoned termination hooks.
-2. Resolve the release to an explicit Ubuntu 24.04 LTS AMI ID, a pinned and verified Collector Contrib distribution, a compatible configuration renderer and immutable package versions. Cache approved artifacts in private versioned S3 storage. Production startup must not resolve a moving latest tag.
+2. Resolve the release to an explicit Ubuntu 24.04 LTS AMI ID, a pinned and verified Collector Contrib distribution, a compatible configuration renderer and immutable package versions. Stage verified artifacts locally. Publish them to the private versioned S3 bucket once Storage exists. Production startup must not resolve a moving latest tag.
 3. Provide references to secrets. Keep secret values, credential-bearing URLs, rendered headers and plaintext Collector configuration out of CDK context, CloudFormation, user data, S3 manifests, Systems Manager command arguments and workflow history. Resolve secrets on the target host. Verify all enabled exporters with the exact binary and redacted fixtures before publishing.
 4. Check [storage and throughput headroom](../sizing/capacity.md), instance and volume quotas, the selected durability backend, CloudWatch and alarm delivery. Confirm the recovery operator can access retained volumes and the applicable encryption keys. Review the stack diff for replacements, IAM scope and retained data before deploying.
-5. Provision dependencies in stack order. Install lifecycle hooks with each Auto Scaling group (ASG) initially at zero desired capacity. Keep traffic closed until the first release, active pointer, controller aliases, hook handlers, metrics and alarms are ready. Then raise capacity through the deployment workflow.
+5. Follow the [first deployment sequence](../architecture/cdk-contract.md#first-deployment-without-a-circular-dependency). Install lifecycle hooks with each Auto Scaling group (ASG) initially at zero desired capacity. Keep traffic closed until the first release, active pointer, controller aliases, hook handlers, metrics and alarms are ready. Then raise capacity through the deployment workflow.
 6. Each launch must identify its ASG and role, resolve its release, verify checksums, prepare storage, validate the configuration and start the service. In EBS mode require the correct writable encrypted data volume mounted at `/var/lib/otelcol/wal` before starting the Collector. Fail closed on a missing or ambiguous mount. The mount directory alone does not establish storage identity.
 7. Complete the launch hook only after local readiness passes. Then wait for ASG registration and both NLB target checks on ingress hosts. Exercise TLS OTLP/gRPC on 4317 and TLS OTLP/HTTP protobuf and JSON on 4318 from an allowed client. Verify traces, metrics and logs arrive only at intended destinations. Establish baseline queue, error, storage, target and revision metrics.
 

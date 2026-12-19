@@ -1,6 +1,6 @@
 # Architecture decision records
 
-The following records capture the architecture chosen for blueprint v3. The specification is pending owner review. Each decision has a stable ID. Read the linked contract for implementation detail and the [requirements matrix](../requirements/traceability.md) for affected tasks and tests.
+The following records capture the architecture chosen for blueprint v3 and expanded in v3.1. The specification is pending owner review. Each decision has a stable ID. Read the linked contract for implementation detail and the [requirements matrix](../requirements/traceability.md) for affected tasks and tests.
 
 ## ADR-01
 

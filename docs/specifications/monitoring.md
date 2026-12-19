@@ -1,5 +1,7 @@
 # Monitoring and response contract
 
+The [host configuration](../deployment/ubuntu.md#inspect-and-extend-xfs) includes the CloudWatch Agent disk block and a worked resize.
+
 T28–T30 and T47 own instrumentation and notifications. V09, V12, V15–V17 and V20–V23 verify thresholds, missing signals, routing and recovery.
 
 ## Collect evidence outside the export path

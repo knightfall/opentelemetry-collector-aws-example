@@ -6,7 +6,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T23
 
-**Verify shared drain and shutdown behavior**
+**Verify shared drain and shutdown behavior** · [Focused instructions](T23.md)
 
 - **Prerequisites** — [T18](data-plane.md#t18), [T22](data-plane.md#t22), [T43](durable.md#t43), [T44](durable.md#t44)
 - **Requirements** — [R12](../requirements/traceability.md#r12), [R17](../requirements/traceability.md#r17)
@@ -18,7 +18,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T24
 
-**Protect launch and termination lifecycle actions**
+**Protect launch and termination lifecycle actions** · [Focused instructions](T24.md)
 
 - **Prerequisites** — [T13](infrastructure.md#t13), [T19](data-plane.md#t19), [T23](operations.md#t23)
 - **Requirements** — [R10](../requirements/traceability.md#r10), [R12](../requirements/traceability.md#r12), [R13](../requirements/traceability.md#r13)
@@ -30,7 +30,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T25
 
-**Coordinate native instance refresh**
+**Coordinate native instance refresh** · [Focused instructions](T25.md)
 
 - **Prerequisites** — [T24](operations.md#t24), [T27](operations.md#t27), [T29](operations.md#t29)
 - **Requirements** — [R12](../requirements/traceability.md#r12), [R13](../requirements/traceability.md#r13), [R17](../requirements/traceability.md#r17)
@@ -42,7 +42,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T26
 
-**Coordinate SSM canary and fast rollout**
+**Coordinate SSM canary and fast rollout** · [Focused instructions](T26.md)
 
 - **Prerequisites** — [T23](operations.md#t23), [T24](operations.md#t24), [T27](operations.md#t27), [T29](operations.md#t29)
 - **Requirements** — [R12](../requirements/traceability.md#r12), [R14](../requirements/traceability.md#r14), [R17](../requirements/traceability.md#r17)
@@ -54,7 +54,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T27
 
-**Implement revision convergence and compensation**
+**Implement revision convergence and compensation** · [Focused instructions](T27.md)
 
 - **Prerequisites** — [T10](infrastructure.md#t10), [T17](data-plane.md#t17), [T43](durable.md#t43), [T44](durable.md#t44)
 - **Requirements** — [R02](../requirements/traceability.md#r02), [R13](../requirements/traceability.md#r13), [R14](../requirements/traceability.md#r14), [R18](../requirements/traceability.md#r18)
@@ -66,7 +66,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T28
 
-**Collect health, delivery and capacity metrics**
+**Collect health, delivery and capacity metrics** · [Focused instructions](T28.md)
 
 - **Prerequisites** — [T13](infrastructure.md#t13), [T18](data-plane.md#t18), [T22](data-plane.md#t22)
 - **Requirements** — [R16](../requirements/traceability.md#r16)
@@ -78,7 +78,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T29
 
-**Alarm on impact and forecast exhaustion**
+**Alarm on impact and forecast exhaustion** · [Focused instructions](T29.md)
 
 - **Prerequisites** — [T06](foundation.md#t06), [T28](operations.md#t28)
 - **Requirements** — [R15](../requirements/traceability.md#r15), [R16](../requirements/traceability.md#r16)
@@ -90,7 +90,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T30
 
-**Expand gp3 WAL and verify XFS growth**
+**Expand gp3 WAL and verify XFS growth** · [Focused instructions](T30.md)
 
 - **Prerequisites** — [T18](data-plane.md#t18), [T29](operations.md#t29), [T43](durable.md#t43), [T44](durable.md#t44)
 - **Requirements** — [R15](../requirements/traceability.md#r15), [R17](../requirements/traceability.md#r17), [R18](../requirements/traceability.md#r18)

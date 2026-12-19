@@ -6,7 +6,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T14
 
-**Implement OTLP receivers and ClickHouse delivery**
+**Implement OTLP receivers and ClickHouse delivery** · [Focused instructions](T14.md)
 
 - **Prerequisites** — [T05](foundation.md#t05), [T12](infrastructure.md#t12)
 - **Requirements** — [R07](../requirements/traceability.md#r07)
@@ -18,7 +18,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T15
 
-**Implement the parameter-backed URL destination**
+**Implement the parameter-backed URL destination** · [Focused instructions](T15.md)
 
 - **Prerequisites** — [T09](infrastructure.md#t09), [T14](data-plane.md#t14)
 - **Requirements** — [R08](../requirements/traceability.md#r08), [R05](../requirements/traceability.md#r05)
@@ -30,7 +30,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T16
 
-**Implement the header-authorized destination**
+**Implement the header-authorized destination** · [Focused instructions](T16.md)
 
 - **Prerequisites** — [T09](infrastructure.md#t09), [T14](data-plane.md#t14), [T15](data-plane.md#t15)
 - **Requirements** — [R08](../requirements/traceability.md#r08), [R05](../requirements/traceability.md#r05)
@@ -42,7 +42,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T17
 
-**Enforce independent destination eligibility**
+**Enforce independent destination eligibility** · [Focused instructions](T17.md)
 
 - **Prerequisites** — [T14](data-plane.md#t14), [T15](data-plane.md#t15), [T16](data-plane.md#t16)
 - **Requirements** — [R09](../requirements/traceability.md#r09)
@@ -54,7 +54,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T18
 
-**Provision EBS WAL and persistent exporter queues**
+**Provision EBS WAL and persistent exporter queues** · [Focused instructions](T18.md)
 
 - **Prerequisites** — [T06](foundation.md#t06), [T13](infrastructure.md#t13), [T17](data-plane.md#t17)
 - **Requirements** — [R03](../requirements/traceability.md#r03), [R10](../requirements/traceability.md#r10)
@@ -66,7 +66,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T19
 
-**Recover retained and orphaned WAL volumes**
+**Recover retained and orphaned WAL volumes** · [Focused instructions](T19.md)
 
 - **Prerequisites** — [T18](data-plane.md#t18), [T43](durable.md#t43), [T44](durable.md#t44)
 - **Requirements** — [R10](../requirements/traceability.md#r10), [R17](../requirements/traceability.md#r17), [R18](../requirements/traceability.md#r18)
@@ -78,7 +78,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T20
 
-**Provision private replicated MSK and signal topics**
+**Provision private replicated MSK and signal topics** · [Focused instructions](T20.md)
 
 - **Prerequisites** — [T06](foundation.md#t06), [T07](infrastructure.md#t07), [T09](infrastructure.md#t09)
 - **Requirements** — [R03](../requirements/traceability.md#r03), [R11](../requirements/traceability.md#r11)
@@ -90,7 +90,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T21
 
-**Implement synchronous MSK ingestion**
+**Implement synchronous MSK ingestion** · [Focused instructions](T21.md)
 
 - **Prerequisites** — [T13](infrastructure.md#t13), [T17](data-plane.md#t17), [T20](data-plane.md#t20)
 - **Requirements** — [R07](../requirements/traceability.md#r07), [R09](../requirements/traceability.md#r09), [R11](../requirements/traceability.md#r11)
@@ -102,7 +102,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T22
 
-**Implement independent MSK delivery and replay**
+**Implement independent MSK delivery and replay** · [Focused instructions](T22.md)
 
 - **Prerequisites** — [T21](data-plane.md#t21)
 - **Requirements** — [R09](../requirements/traceability.md#r09), [R11](../requirements/traceability.md#r11)

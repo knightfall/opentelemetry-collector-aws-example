@@ -1,6 +1,6 @@
 # OpenTelemetry Collector on AWS
 
-**Design review · Blueprint v3 · Documentation only**
+**Specification review · Blueprint v3.1 · [Apache License 2.0](LICENSE)**
 
 This example is for teams running OpenTelemetry Collector Contrib on Ubuntu 24.04 EC2 instances. It specifies two ways to keep accepting telemetry while a destination is unavailable. Both use an internal Network Load Balancer, a three-zone Auto Scaling fleet and AWS CDK in TypeScript.
 
@@ -11,7 +11,22 @@ This example is for teams running OpenTelemetry Collector Contrib on Ubuntu 24.0
 
 ClickHouse receives traces, metrics and logs by default. Two independently switchable OTLP exporters accept a secret endpoint URL or authorization headers. A normal release replaces instances. The fast path uses SSM to update them in place. Both drain active delivery work first and pause on uncertainty.
 
-## Start here
+## Technical examples
+
+Follow one change across the system. In **r0041** all three destinations receive telemetry. In **r0042** an operator disables A and keeps ClickHouse and B running. In **r0043** A resumes its earlier eligible backlog. A must never receive a log admitted under r0042.
+
+| What to inspect | Open the relevant example |
+| --- | --- |
+| Collector configuration | [Complete EBS YAML](docs/specifications/rendered-configs.md#ebs-ingress) · [MSK producer YAML](docs/specifications/rendered-configs.md#msk-ingress) · [MSK consumer YAML](docs/specifications/rendered-configs.md#msk-egress) |
+| Input to output | [Deployment file and manifest](docs/specifications/release-example.md) · [Expected delivery IDs](docs/specifications/release-example.md#expected-record-ledger) |
+| AWS resources | [CDK TypeScript API, stack bindings and resource properties](docs/architecture/cdk-contract.md) |
+| Instance behavior | [Ubuntu launch template, disk verification, systemd and SSM](docs/deployment/ubuntu.md) |
+| Configuration change | [Durable execution requests, lock records and retry rules](docs/automation/protocol.md) · [Canary sequence](docs/automation/protocol.md#ssm-sequence-for-one-canary) |
+| Recovery after a timeout | [Lost API responses](docs/automation/protocol.md#lost-response-traces) · [343 to 515 GiB WAL example](docs/deployment/ubuntu.md#example-growth-decision) |
+
+For one implementation task, open [the short contributor guide](AGENTS.md) and the assigned file under [the task index](docs/tasks/README.md#issue-index). Examples include [T01 CDK setup](docs/tasks/T01.md), [T17 exporter switching](docs/tasks/T17.md) and [T30 WAL expansion](docs/tasks/T30.md). Each file contains the inputs, expected result, proposed files, three steps, and a focused test.
+
+## Architecture and review
 
 1. Read the [blueprint](docs/blueprint.md) and [architecture decisions](docs/decisions/README.md).
 2. Review the [deployment inputs](docs/specifications/configuration.md), [capacity model](docs/sizing/capacity.md) and [security boundaries](docs/security/controls.md).
@@ -22,8 +37,10 @@ The design targets 24 hours of downstream unavailability at **measured** load. D
 
 ## Review status
 
-The architecture has been selected. This first commit is the specification for owner review. No application, infrastructure templates or executable tests are included. No cloud resources have been provisioned or tested.
+The architecture has been selected. The specification and examples are for owner review. The [validation record](docs/testing/example-checks.md) distinguishes checks performed on the examples from work still required. There is no deployable application yet. No cloud resources have been provisioned or tested.
 
 The next gate is approval of this specification at a specific Git commit. After approval, create the linked implementation issues, follow their dependencies and attach evidence as work is completed. Live AWS tests have their own authorization and cost controls.
 
-Contributors and coding assistants should start with [AGENTS.md](AGENTS.md).
+## License
+
+This repository is licensed under the [Apache License, Version 2.0](LICENSE). SPDX identifier `Apache-2.0`.

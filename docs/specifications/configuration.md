@@ -1,5 +1,7 @@
 # Deployment and release inputs
 
+For a full fixture, read the [environment inputs, release manifest and expected record sets](release-example.md).
+
 Applies to T05, T06, T10, T12 and T14–T17. Validate the examples and invalid variants under V01, V04, V06 and V07.
 
 ## One input model

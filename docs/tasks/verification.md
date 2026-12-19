@@ -6,7 +6,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T31
 
-**Maintain an emulator capability matrix**
+**Maintain an emulator capability matrix** · [Focused instructions](T31.md)
 
 - **Prerequisites** — [T04](foundation.md#t04)
 - **Requirements** — [R19](../requirements/traceability.md#r19)
@@ -18,7 +18,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T32
 
-**Build the local telemetry environment**
+**Build the local telemetry environment** · [Focused instructions](T32.md)
 
 - **Prerequisites** — [T12](infrastructure.md#t12), [T14](data-plane.md#t14), [T31](verification.md#t31)
 - **Requirements** — [R19](../requirements/traceability.md#r19)
@@ -30,7 +30,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T33
 
-**Verify Ubuntu boot and disk identity in a VM**
+**Verify Ubuntu boot and disk identity in a VM** · [Focused instructions](T33.md)
 
 - **Prerequisites** — [T11](infrastructure.md#t11), [T18](data-plane.md#t18)
 - **Requirements** — [R06](../requirements/traceability.md#r06), [R19](../requirements/traceability.md#r19)
@@ -42,7 +42,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T34
 
-**Verify the complete delivery matrix**
+**Verify the complete delivery matrix** · [Focused instructions](T34.md)
 
 - **Prerequisites** — [T17](data-plane.md#t17), [T18](data-plane.md#t18), [T22](data-plane.md#t22), [T32](verification.md#t32)
 - **Requirements** — [R07](../requirements/traceability.md#r07), [R08](../requirements/traceability.md#r08), [R09](../requirements/traceability.md#r09), [R19](../requirements/traceability.md#r19)
@@ -54,7 +54,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T35
 
-**Exercise drain-first changes and rollback**
+**Exercise drain-first changes and rollback** · [Focused instructions](T35.md)
 
 - **Prerequisites** — [T25](operations.md#t25), [T26](operations.md#t26), [T33](verification.md#t33), [T34](verification.md#t34), [T45](durable.md#t45)
 - **Requirements** — [R12](../requirements/traceability.md#r12), [R13](../requirements/traceability.md#r13), [R14](../requirements/traceability.md#r14), [R19](../requirements/traceability.md#r19)
@@ -66,7 +66,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T36
 
-**Test persistent queue loss and recovery paths**
+**Test persistent queue loss and recovery paths** · [Focused instructions](T36.md)
 
 - **Prerequisites** — [T19](data-plane.md#t19), [T30](operations.md#t30), [T33](verification.md#t33), [T34](verification.md#t34)
 - **Requirements** — [R10](../requirements/traceability.md#r10), [R15](../requirements/traceability.md#r15), [R19](../requirements/traceability.md#r19)
@@ -78,7 +78,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T37
 
-**Test Kafka offset and replica failure paths**
+**Test Kafka offset and replica failure paths** · [Focused instructions](T37.md)
 
 - **Prerequisites** — [T22](data-plane.md#t22), [T34](verification.md#t34)
 - **Requirements** — [R11](../requirements/traceability.md#r11), [R19](../requirements/traceability.md#r19)
@@ -90,7 +90,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T38
 
-**Create a gated AWS qualification suite**
+**Create a gated AWS qualification suite** · [Focused instructions](T38.md)
 
 - **Prerequisites** — [T04](foundation.md#t04), [T25](operations.md#t25), [T26](operations.md#t26), [T30](operations.md#t30), [T47](durable.md#t47)
 - **Requirements** — [R05](../requirements/traceability.md#r05), [R20](../requirements/traceability.md#r20)
@@ -102,7 +102,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T39
 
-**Qualify outage and catch-up capacity**
+**Qualify outage and catch-up capacity** · [Focused instructions](T39.md)
 
 - **Prerequisites** — [T06](foundation.md#t06), [T35](verification.md#t35), [T36](verification.md#t36), [T37](verification.md#t37), [T38](verification.md#t38), [T46](durable.md#t46)
 - **Requirements** — [R03](../requirements/traceability.md#r03), [R20](../requirements/traceability.md#r20)
@@ -114,7 +114,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T40
 
-**Publish and drill operational runbooks**
+**Publish and drill operational runbooks** · [Focused instructions](T40.md)
 
 - **Prerequisites** — [T19](data-plane.md#t19), [T25](operations.md#t25), [T26](operations.md#t26), [T30](operations.md#t30), [T47](durable.md#t47)
 - **Requirements** — [R16](../requirements/traceability.md#r16), [R21](../requirements/traceability.md#r21)
@@ -126,7 +126,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T41
 
-**Assess Well-Architected readiness and release**
+**Assess Well-Architected readiness and release** · [Focused instructions](T41.md)
 
 - **Prerequisites** — [T35](verification.md#t35), [T36](verification.md#t36), [T37](verification.md#t37), [T38](verification.md#t38), [T39](verification.md#t39), [T40](verification.md#t40), [T48](durable.md#t48)
 - **Requirements** — [R01](../requirements/traceability.md#r01), [R20](../requirements/traceability.md#r20), [R21](../requirements/traceability.md#r21)

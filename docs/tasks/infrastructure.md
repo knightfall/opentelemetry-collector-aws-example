@@ -6,7 +6,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T07
 
-**Provision three-zone private networking**
+**Provision three-zone private networking** · [Focused instructions](T07.md)
 
 - **Prerequisites** — [T05](foundation.md#t05)
 - **Requirements** — [R04](../requirements/traceability.md#r04), [R05](../requirements/traceability.md#r05)
@@ -18,7 +18,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T08
 
-**Provide dedicated TLS ingestion through the NLB**
+**Provide dedicated TLS ingestion through the NLB** · [Focused instructions](T08.md)
 
 - **Prerequisites** — [T07](infrastructure.md#t07)
 - **Requirements** — [R04](../requirements/traceability.md#r04), [R07](../requirements/traceability.md#r07)
@@ -30,7 +30,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T09
 
-**Separate roles, keys and credential access**
+**Separate roles, keys and credential access** · [Focused instructions](T09.md)
 
 - **Prerequisites** — [T05](foundation.md#t05), [T07](infrastructure.md#t07)
 - **Requirements** — [R05](../requirements/traceability.md#r05)
@@ -42,7 +42,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T10
 
-**Publish immutable revisions and recovery inventory**
+**Publish immutable revisions and recovery inventory** · [Focused instructions](T10.md)
 
 - **Prerequisites** — [T05](foundation.md#t05), [T09](infrastructure.md#t09)
 - **Requirements** — [R02](../requirements/traceability.md#r02), [R05](../requirements/traceability.md#r05), [R18](../requirements/traceability.md#r18)
@@ -54,7 +54,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T11
 
-**Bootstrap Ubuntu and guard local storage**
+**Bootstrap Ubuntu and guard local storage** · [Focused instructions](T11.md)
 
 - **Prerequisites** — [T07](infrastructure.md#t07), [T09](infrastructure.md#t09), [T10](infrastructure.md#t10)
 - **Requirements** — [R06](../requirements/traceability.md#r06), [R10](../requirements/traceability.md#r10)
@@ -66,7 +66,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T12
 
-**Lock and validate Collector Contrib releases**
+**Lock and validate Collector Contrib releases** · [Focused instructions](T12.md)
 
 - **Prerequisites** — [T10](infrastructure.md#t10), [T11](infrastructure.md#t11)
 - **Requirements** — [R02](../requirements/traceability.md#r02), [R06](../requirements/traceability.md#r06)
@@ -78,7 +78,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 ## T13
 
-**Build protected EC2 fleets and launch templates**
+**Build protected EC2 fleets and launch templates** · [Focused instructions](T13.md)
 
 - **Prerequisites** — [T06](foundation.md#t06), [T08](infrastructure.md#t08), [T09](infrastructure.md#t09), [T11](infrastructure.md#t11), [T12](infrastructure.md#t12)
 - **Requirements** — [R04](../requirements/traceability.md#r04), [R06](../requirements/traceability.md#r06), [R13](../requirements/traceability.md#r13)

@@ -1,23 +1,30 @@
-# Contributor guide
+# One task per session
 
-## Establish context
+**Current stage** — specification review. Wait for approval of the specification commit before opening issues or implementing tasks. Live AWS work needs separate approval.
 
-1. Read [the blueprint](docs/blueprint.md) for the system boundary and current delivery stage.
-2. Find the task in the [backlog](docs/tasks/README.md). Read its requirement rows, dependencies, linked contracts, relevant [decisions](docs/decisions/README.md) and verification scenarios. Follow relative links at the checked-out revision.
-3. Check the owner's latest review and the issue associated with the task. A task definition or a passing local test alone does not mean a feature has shipped.
+## Start or resume
 
-## Preserve the invariants
+1. Open the assigned file, for example [T30](docs/tasks/T30.md). If you only have a title, use the [index](docs/tasks/README.md#issue-index). Check the assigned issue, approved revision, local diff and previous handoff.
+2. Check **Needs** against the actual files and completed issues. If a required interface is missing, name the prerequisite and stop that part. Never invent its behaviour.
+3. Read **Issue criteria** for this ID, the **Read first** section and the specific R and V sections for the current check. Follow further links only to resolve a dependency. Read one heading at a time.
+4. Pick one observable outcome. Write the failing test, make the smallest change in the proposed files, then rerun it. Check available scripts first. Report an absent command or zero selected tests. Keep the issue open until all required evidence exists.
 
-- Keep the six stack boundaries and one versioned configuration model for normal and fast releases. Place orchestration in TypeScript Lambda durable functions.
-- Keep WAL identity stable across restarts and isolate recovery from live ingress. Never infer a clean drain from missing observations. Never erase unverified storage.
-- Treat off-period data as ineligible for the disabled destination. Neither rollback nor recovery can broaden its eligibility.
-- Keep secret values on the host that needs them. Use synthetic examples and scrub test evidence. Never commit credentials, AWS account metadata, generated certificates, CDK output, queues or telemetry payloads.
-- Default to local, offline-safe tests with dummy identities. Live cloud changes require authorization for the specific environment.
+See the [worked session](docs/tasks/walkthrough.md) for an example prompt, bounded reading command and restart point.
 
-## Make a change reviewable
+## Rules that apply to every task
 
-For a behavior change, update the canonical contract, decision record, requirements matrix, affected task text, issue and tests together. Preserve historical IDs. Mark superseded decisions and link their replacements. Describe migration, rollback and pending-data effects. If a requested change contradicts a requirement, surface it explicitly for resolution and record the decision.
+- Preserve the six stacks and one release model for both paths. Use TypeScript Lambda durable functions for orchestration.
+- Keep unverified WAL volumes. Require positive drain evidence. Preserve disabled-period exclusions through rollback and replay.
+- Use synthetic inputs and local tests. Keep credentials, real identifiers and telemetry out of logs, commits and handoffs.
+- If contracts conflict, identify both sections and pause the affected change. Reconcile the decision, blueprint, requirement, task files, issue and tests together. Preserve IDs.
 
-Use the [test plan](docs/testing/strategy.md) and the task's V identifiers. Record the commit, commands actually run, environment, dependency versions and initial and final observations. Report skipped tests and outstanding evidence. Link the implementation PR to the tracked task and update its status only when its acceptance evidence exists.
+## Leave a handoff
 
-This revision contains specifications only. Future command names and paths in the documents express planned interfaces. Once implemented, verify commands against the checked-in package scripts before running them.
+```text
+Task and revision
+One outcome attempted
+Files changed
+Command, selected tests and observed result
+Missing evidence or blocker
+Next single action and section to open
+```

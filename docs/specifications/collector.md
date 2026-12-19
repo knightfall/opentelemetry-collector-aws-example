@@ -1,5 +1,7 @@
 # Collector configuration and delivery paths
 
+See [the three rendered configurations](rendered-configs.md) for complete, versioned examples.
+
 This specification defines the runtime graphs, signal handling and authentication for T10–T17, T21–T23 and T34. The [configuration contract](configuration.md) owns public inputs. The [durability contract](durability.md) owns acknowledgement, persistence, offsets and replay. Both rollout strategies must generate the same graph for a given role and release.
 
 ## Release and runtime

@@ -1,0 +1,177 @@
+# Worked release from r0041 to r0042
+
+This worked example connects the deployment file, [CDK interface](../architecture/cdk-contract.md#public-api), [rendered configurations](rendered-configs.md), [controller](../automation/protocol.md) and [Ubuntu host](../deployment/ubuntu.md). It describes one concrete input and its expected outputs. The publisher and infrastructure are still proposed. The AWS identifiers, artifact object versions and workload are synthetic.
+
+## Fixed vocabulary
+
+| Name | Meaning across documents |
+| --- | --- |
+| `example` | Deployment in `ap-southeast-2`, illustrative account `111122223333` |
+| `main`, `a`, `b` | ClickHouse, SSM URL destination and header destination respectively |
+| `r0041` | Initial fixture with main, A and B selected. Default configuration without overrides selects only main. |
+| `r0042` | Main and B selected. A is disabled. No new data is assigned to A. |
+| `r0043` | A re-enabled for the original logical destination. Earlier eligible records can replay within retention. |
+| `deploy-r0042-01` | One request to change r0041 to r0042 in place. A retry carries the identical request and ID. |
+| `otel-example-ingress`, `otel-example-egress` | Dedicated ingress ASG, and remote delivery ASG only when using MSK |
+| `/otel/example/active` | Committed release reference in Parameter Store. This is distinct from A's secret URL. |
+
+## Environment fixture
+
+This is the reviewed r0041 source file for an EBS deployment. Example ARNs provide the expected **shape**. No command should apply these values to an account. The renderer consumes logical names and references. The host fetches the values only when its role requires them.
+
+```yaml
+schemaVersion: 1
+deploymentId: example
+env: {account: "111122223333", region: ap-southeast-2}
+durability: ebs
+network: {kind: create, cidr: 10.70.0.0/16}
+listener:
+  fqdn: otlp.example.invalid
+  zoneId: Z000000000000EXAMPLE
+  allowedCidrs: [10.50.0.0/16]
+  tlsSecretArn: arn:aws:secretsmanager:ap-southeast-2:111122223333:secret:example/tls-AbCdEf
+compute:
+  operatingSystem: ubuntu-24.04
+  architecture: amd64
+  availabilityZones: 3
+  instanceType: m7i.large
+  desired: 3
+  max: 6
+deployment:
+  strategy: instance-refresh
+  drainTimeoutSeconds: 900
+  onDrainTimeout: pause-and-preserve
+sizing:
+  requireMeasuredThroughput: true
+  outageHours: 24
+  measuredInputBytesPerSecond: 1048576
+  signalWeights: {traces: 1, metrics: 1, logs: 1}
+  busiestSurvivingHostShare: 0.6
+  measuredDeliveryBytesPerSecondPerSink: 3145728
+  measurementRef: fixture-only
+wal:
+  physicalMultiplier: 1.30
+  reserveGiB: 8
+  initialUtilizationTarget: 0.60
+  queueHeadroomFactor: 2
+  maxGiB: 700
+exporters:
+  clickhouse:
+    enabled: true
+    destinationId: main-tenant-1
+    endpoint: tcp://clickhouse.example.invalid:9440
+    database: otel
+    schemaVersion: ch-v1
+    secretArn: arn:aws:secretsmanager:ap-southeast-2:111122223333:secret:example/ch-AbCdEf
+  otlpUrl:
+    enabled: true
+    destinationId: a-tenant-1
+    endpointParameter: /otel/example/otlp-url
+  otlpHeaders:
+    enabled: true
+    destinationId: b-tenant-1
+    endpoint: https://headers.example.invalid
+    headersSecretArn: arn:aws:secretsmanager:ap-southeast-2:111122223333:secret:example/b-AbCdEf
+operations:
+  alarmTopicArn: arn:aws:sns:ap-southeast-2:111122223333:example-ops
+  decryptKeyArns:
+    - arn:aws:kms:ap-southeast-2:111122223333:key/11111111-2222-3333-4444-555555555555
+  artifactRetentionDays: 90
+```
+
+The fixture assumes each destination queues the same number of serialized bytes. Normalize weights by their sum, retain full precision until rounding the final byte limit, and apply measured destination differences for real inputs. Project `compute` plus the verified AMI ID into `host`. Map `operations.alarmTopicArn` and `operations.artifactRetentionDays` to the same fields on the CDK environment. Project pre-authorized credential references into `grants` even if a route is parked. Retained work extends artifact protection beyond policy age.
+
+The [capacity calculation](../sizing/capacity.md#worked-example) must emit the following CDK buffer plan.
+
+```json
+{"durability":"ebs","walGiB":343,"maxWalGiB":700,"queueBytesPerSignal":36238786560}
+```
+
+For a separate MSK example replace `durability`, omit `wal` and specify broker measurements and limits. Use the same example ingestion rate measured at the brokers, 48-hour retention, 1.20 overhead, 1.15 broker skew, 0.60 target occupancy and three brokers. The example's 3 MiB/s delivery capacity per sink against 1 MiB/s continuing input needs at least 12 hours to clear a 24-hour backlog. The remaining 12 hours cover detection, repair and margin. The deployment must verify these assumptions, the selected Kafka release, broker class and partition budget in its target Region.
+
+```yaml
+durability: msk
+msk:
+  brokerClass: kafka.m7g.large
+  kafkaVersion: 3.9.x.kraft
+  brokers: 3
+  partitionsPerSignal: 12
+  retentionHours: 48
+  brokerInputBytesPerSecond: 1048576
+  storageMultiplier: 1.2
+  brokerSkew: 1.15
+  targetOccupancy: 0.60
+  maxBrokerGiB: 1000
+```
+
+```json
+{"durability":"msk","brokerGiB":389,"maxBrokerGiB":1000,"brokerClass":"kafka.m7g.large","brokers":3,"kafkaVersion":"3.9.x.kraft","partitions":12,"retentionMs":172800000}
+```
+
+The live path must reject `measurementRef: fixture-only`. Resolve the measurement reference to the approved load profile, review timestamp, busiest host, measured queue and broker rates, maximum request size, connection distribution, sink results, I/O capacity and cost ceiling. Resolve an actual approved AMI, credentials, domain and network routes independently. A referenced external client VPC requires working private routing and access to the alias.
+
+## Release and manifest
+
+1. Read the active manifest by exact object version. Confirm its release and digest. For an initialized deployment require `expectedRevision`. Validate candidate booleans strictly. Never merge a fast change onto stale defaults.
+2. For this change, set `deployment.strategy=ssm` and `exporters.otlpUrl.enabled=false`. Leave B, the binary and logical destination identities unchanged. Validate all affected role graphs. Treat a new OS, IAM scope, mount, queue identity or backend as an incompatible fast change.
+3. Render role templates and a manifest with only authorized references. Store every artifact at its deployment bucket key with S3 versioning and a SHA-256 of its exact bytes. Include template, renderer, forwarder, schema and package locks. Reject aliases that point to mutable artifacts. Create the release ledger item conditionally after verifying every object.
+4. Example manifest excerpt for EBS follows. The Linux distribution and binary hashes are from [Contrib v0.167.0](https://github.com/open-telemetry/opentelemetry-collector-releases/releases/tag/v0.167.0). The template version and digest below are illustrative. A literal fixture hash cannot substitute for recomputing an artifact digest.
+
+```json
+{
+  "schemaVersion": 1,
+  "deploymentId": "example",
+  "revision": "r0042",
+  "predecessor": "r0041",
+  "durability": "ebs",
+  "eligible": {"main": true, "a": false, "b": true},
+  "destinations": {"main": "main-tenant-1", "a": "a-tenant-1", "b": "b-tenant-1"},
+  "collector": {
+    "name": "otelcol-contrib_0.167.0_linux_amd64.tar.gz",
+    "archiveSha256": "d18d46290e760f6bdd3bed1a5d867e3431609532f429976d70082f37418872b8",
+    "binarySha256": "febca994f386b476fc8548931f7b0fc1947a6b4f112496af029de0db37d37cc5"
+  },
+  "templates": {
+    "ingress": {
+      "key": "releases/r0042/ingress.yaml",
+      "versionId": "ingress42example",
+      "sha256": "0303030303030303030303030303030303030303030303030303030303030303"
+    }
+  },
+  "storage": {"extension": "file_storage/wal", "layout": 1}
+}
+```
+
+Store the manifest reference in the release ledger and promote that identical value to `/otel/example/active` **only after convergence**. Use separate bucket prefixes or buckets for separate deployments. The manifest digest is external to the manifest to avoid a self-reference.
+
+```json
+{"revision":"r0042","manifestKey":"releases/r0042/manifest.json","versionId":"v42example","sha256":"4242424242424242424242424242424242424242424242424242424242424242"}
+```
+
+To perform the same switch by replacement, start instead from the same r0041 fixture and choose `instance-refresh` in a fresh operation. Prepare numbered launch template 12 from 11. Never run the two methods concurrently. See [wire requests and deduplication](../automation/protocol.md#requests-and-named-executions).
+
+## Expected record ledger
+
+Use four single-record OTLP requests. Keep A unreachable through the r0041 admission. Drain all active routes before elective retirement. Preserve only authorized parked work. When testing MSK, use a dedicated partition and known offsets. A committed offset indicates the next record to consume.
+
+| Record | Admitting revision | Flags A,B | Main and B | A after r0043 |
+| --- | --- | --- | --- | --- |
+| s101 | r0041 | 1,1 | Delivered | Eligible backlog, deliver after recovery |
+| s102 | r0041 during mixed fleet | 1,1 | Delivered | Eligible backlog, deliver after recovery |
+| s103 | r0042 during mixed fleet | 0,1 | Delivered | Must never arrive |
+| s104 | r0043 | 1,1 | Delivered | Eligible new data |
+
+**Expected sets** — Main and B each have `{s101,s102,s103,s104}`. A has `{s101,s102,s104}`. Record duplicates separately. A missing eligible ID after the recovery deadline fails delivery. Any s103 at A fails routing immediately.
+
+For EBS, removing A must not rename or delete its existing queue. On MSK, first stop A's consumers and fence replacement workers. Stamp each record with its admitting ingress revision’s flags. During the same rollout s102 carries 1,1 and s103 carries 0,1. When A resumes, treat s103 as an intentional exclusion and advance past it only after earlier offsets in that partition have completed. Replaying the current switch value against the entire history would leak s103.
+
+## Negative fixtures
+
+| Input or failure | Required observation |
+| --- | --- |
+| `otlpUrlEnabled="no"`, numeric 0 or conflicting sources | Reject before publication. No AWS mutation. |
+| A disabled while its endpoint is unreachable | Preserve the prior identity, omit A's secret fetch, park its work and proceed if every other gate passes. |
+| A re-enabled against a different tenant | Quarantine the old queue or group. Require an explicit data disposition. |
+| Stale r0041 request after r0042 is active | Return the existing receipt for a true duplicate. Reject a new stale operation. |
+| Unknown response to `ModifyVolume` | Inspect current and requested size before taking further action. Never stack a second increase on an ambiguous first call. |
+| Scale-out reads r0041 during a pending disable | Enforce the pending route fence, reconcile the host and recheck the fleet before declaring success. |
