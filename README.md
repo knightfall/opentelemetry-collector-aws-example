@@ -1,6 +1,6 @@
 # OpenTelemetry Collector on AWS
 
-**Specification review · Blueprint v3.2 · [Apache License 2.0](LICENSE)**
+**Implementation in progress · Blueprint v3.2 · [Apache License 2.0](LICENSE)**
 
 This example is for teams running OpenTelemetry Collector Contrib on Ubuntu 24.04 EC2 instances. It specifies two ways to keep accepting telemetry while a destination is unavailable. Both use an internal Network Load Balancer, a three-zone Auto Scaling fleet and AWS CDK in TypeScript.
 
@@ -12,6 +12,23 @@ This example is for teams running OpenTelemetry Collector Contrib on Ubuntu 24.0
 [ClickHouse Cloud](docs/specifications/collector.md#clickhouse) receives traces, metrics and logs by default over verified native TLS on port 9440. It uses the operating system trust store without a separate ClickHouse CA file. Two independently switchable OTLP exporters accept a secret endpoint URL or authorization headers. A normal release replaces instances. The fast path uses SSM to update them in place. Both drain active delivery work first and pause on uncertainty.
 
 **Release status** — These examples are for qualification only. The pinned release has an [EBS dispatch loss path](docs/specifications/durability.md#live-dispatch-gate). MSK also needs [raw record validation and persistent rejection handling](docs/specifications/durability.md#pre-dispatch-protection). Neither mode is approved for production.
+
+## Run the CDK example offline
+
+Use Node.js 24 from [.nvmrc](.nvmrc). Install the locked dependencies, then run the build and synthesis without AWS credentials.
+
+```sh
+npm ci
+npm run typecheck
+npm run build
+npm run test:unit
+AWS_EC2_METADATA_DISABLED=true npm run synth
+AWS_EC2_METADATA_DISABLED=true npm run synth -- -c durability=msk
+```
+
+The first command that synthesizes the app uses EBS. Each run writes six **empty** stack templates to `cdk.out/`. The example acknowledges only the empty-template warning (`CloudFormation-Validate::F0001`) on stacks with no resources. Do not deploy these templates. The returned names and ARNs describe planned resources. They do not point to running services.
+
+To compose the same boundaries in an existing CDK app, pass your app or stage and [resolved settings](lib/types.ts) to [`createCollectorStacks`](lib/index.ts). Importing the package leaves the caller in charge of app creation and synthesis. The [example entry point](bin/example.ts) uses [synthetic fixtures](bin/fixtures.ts). The [tests](tests/unit/composition.test.ts) cover both network ownership options.
 
 ## Technical examples
 
@@ -33,17 +50,17 @@ For one implementation task, open [the short contributor guide](AGENTS.md) and t
 1. Read the [blueprint](docs/blueprint.md) and [architecture decisions](docs/decisions/README.md).
 2. Review the [deployment inputs](docs/specifications/configuration.md), [capacity model](docs/sizing/capacity.md) and [security boundaries](docs/security/controls.md).
 3. Walk through a [configuration change](docs/deployment/rollouts.md) and an [incident](docs/runbooks/operations.md).
-4. Inspect the [requirements matrix](docs/requirements/traceability.md), [48 proposed issues](docs/tasks/README.md) and [acceptance scenarios](docs/testing/scenarios.md).
+4. Inspect the [requirements matrix](docs/requirements/traceability.md), [48 implementation issues](docs/tasks/README.md) and [acceptance scenarios](docs/testing/scenarios.md).
 
 The design targets 24 hours of downstream unavailability at **measured** load. Durable acceptance, retry, duplicate delivery, permanent rejection and recovery have different boundaries. See [delivery semantics](docs/specifications/durability.md) before choosing a mode. ClickHouse metrics support carries an upstream maturity risk. The pinned build also needs [a verified ClickHouse schema guard](docs/specifications/collector.md#startup-and-replay-gate) before automatic delivery from MSK or a WAL clone. The YAML examples alone cannot provide this protection.
 
-## Review status
+## Implementation status
 
 Read the [technical review and verification gates](docs/review.md). The critical cases include ClickHouse TLS and schema fidelity, recovery from a second crash, invalid Kafka routing metadata and simultaneous rollout or restart. A release must demonstrate the applicable fault tests before claiming the durability target.
 
-The architecture has been selected. The specification and examples are for owner review. The [validation record](docs/testing/example-checks.md) distinguishes checks performed on the examples from work still required. There is no deployable application yet. No cloud resources have been provisioned or tested.
+[PR #1](https://github.com/knightfall/opentelemetry-collector-aws-example/pull/1) established [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6) as the approved baseline. Follow the [issue index](docs/tasks/README.md#issue-index) in dependency order. [T01](https://github.com/knightfall/opentelemetry-collector-aws-example/issues/2) covers package setup and stack composition. Resource provisioning, configuration validation and delivery tests belong to later tasks.
 
-The next gate is approval of this specification at a specific Git commit. After approval, create the linked implementation issues, follow their dependencies and attach evidence as work is completed. Live AWS tests have their own authorization and cost controls.
+The [validation record](docs/testing/example-checks.md) covers the blueprint examples. Live AWS tests require separate authorization and cost controls.
 
 ## License
 

@@ -1,6 +1,6 @@
 # Architecture decision records
 
-The following records capture the architecture chosen for blueprint v3 and expanded through v3.2. The specification is pending owner review. Each decision has a stable ID. Read the linked contract for implementation detail and the [requirements matrix](../requirements/traceability.md) for affected tasks and tests.
+The following records capture the architecture chosen for blueprint v3 and expanded through v3.2. The approved specification is [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6). Each decision has a stable ID. Read the linked contract for implementation detail and the [requirements matrix](../requirements/traceability.md) for affected tasks and tests.
 
 ## ADR-01
 

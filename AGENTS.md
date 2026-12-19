@@ -1,10 +1,10 @@
 # One task per session
 
-**Current stage** — specification review. Wait for approval of the specification commit before opening issues or implementing tasks. Live AWS work needs separate approval.
+**Current stage** — implementation. [PR #1](https://github.com/knightfall/opentelemetry-collector-aws-example/pull/1) established [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6) as the approved specification. Use the [linked issues](docs/tasks/README.md#issue-index) and follow their prerequisites. Live AWS work needs separate approval.
 
 ## Pull requests
 
-Work on a topic branch. Submit every change through a pull request and merge the reviewed head through GitHub. Keep the approved base revision, evidence and any remaining qualification work visible in the PR. Never push changes directly to the default branch.
+Work on a topic branch. Submit every change through a pull request and squash-merge the approved head through GitHub. Keep the approved base revision, evidence and any remaining qualification work visible in the PR. Never push changes directly to the default branch.
 
 ## Start or resume
 

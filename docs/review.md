@@ -106,4 +106,4 @@ T24 owns the retention watchdog and T47 wires its triggers. T22 requires T44 and
 
 ## Approval boundary
 
-Read the [checks performed](testing/example-checks.md) separately from the [qualification scenarios](testing/scenarios.md). This pull request changes the blueprint. It grants no deployment authority and assigns no implementation issue. A workflow cannot convert a missing observation or an unavailable capability into a successful result. Record the approved specification commit before creating the issues.
+Read the [checks performed](testing/example-checks.md) separately from the [qualification scenarios](testing/scenarios.md). [PR #1](https://github.com/knightfall/opentelemetry-collector-aws-example/pull/1) was approved for implementation and squash-merged at [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6). The [48 implementation issues](tasks/README.md#issue-index) use this baseline. Live AWS work requires separate approval. A workflow cannot convert a missing observation or an unavailable capability into a successful result.

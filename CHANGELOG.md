@@ -1,5 +1,10 @@
 # Change history
 
+## Implementation · T01
+
+- Link [48 issues and their prerequisites](docs/tasks/README.md#issue-index) to the approved blueprint at [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6).
+- Add the private Node 24 package, typed CDK factory, six empty stacks and synthetic EBS and MSK examples. Test composition with owned and supplied networks and verify the Apache license in CI.
+
 ## Blueprint v3.2 · review corrections
 
 - Record [technical findings, decisions and test obligations](docs/review.md). Strengthen the release gate for both storage modes and protect replay with [ADR-11](docs/decisions/README.md#adr-11).
