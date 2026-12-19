@@ -1,0 +1,112 @@
+# Automation workflow contract
+
+T42–T48 define the orchestration layer. T19, T23–T27 and T30 supply the host, release and storage operations. This is a design and acceptance contract. Implementation status belongs in the task ledger.
+
+Use **AWS Lambda durable functions** for orchestration, authored in TypeScript on Node.js 24. The Automation stack owns the functions, versioned aliases, event routing, schedules and failure queues. No Step Functions state machines are required. See [stack ownership](../architecture/stacks.md), [rollout gates](../deployment/rollouts.md), [durability](../specifications/durability.md) and [operator recovery](../runbooks/operations.md).
+
+## Entry points and outcomes
+
+Only trusted inputs may select a deployment. Resolve the resource inventory from that deployment and verify account, Region, role, tags and current membership before acting. A CloudWatch alarm or EventBridge notification is a reason to inspect current state. It cannot authorise a target, executable command, release location or volume size.
+
+| Durable entry point | Trigger and required identity | Required work and evidence |
+| --- | --- | --- |
+| `deployConfiguration` | Authorised release request with deployment, base and candidate manifest references, request ID and strategy | Validate compatibility, acquire the rollout lease, capture predecessor, order changes by role, coordinate one strategy, verify coverage, publish and read back the SSM active pointer. Report fleet convergence or a blocked rollback. |
+| `refreshCollectors` | Parent rollout, role, ASG and candidate numbered launch template | Start or adopt exactly the matching native refresh. Observe launch health, canary, hook outcomes, alarms, bake and final membership. Record refresh ID, old and new template numbers and any retained hosts. |
+| `updateCollectors` | Parent rollout, role, ASG and immutable SSM document version | Stage one instance at a time, enter Standby, coordinate drainage, apply and probe or restore the prior revision, then verify re-entry. Persist command IDs and per-instance results. |
+| `drainCollector` | Lifecycle action or SSM maintenance with ASG, instance, reason, expected revision and permitted parked destinations | Check deregistration, sample local Collector state, fence the host, preserve queues, check clean shutdown and acknowledge the hook when appropriate. Persist evidence or retain and alert. |
+| `expandWalVolume` | CloudWatch alarm or scheduled check with deployment, instance and volume identity | Revalidate pressure, calculate one bounded size target, modify once, extend XFS, verify capacity and publish the outcome. EBS mode only. |
+| `recoverWalVolume` | Reconciler or authorised recovery request with volume, original owner, revision and destination identity | Prove exclusive ownership, attach in the original zone to an isolated replay host and verify eligible queue replay. Quarantine uncertain ownership, incompatible versions or damaged stores. EBS mode only. |
+
+Each workflow records a stable operation ID, current phase, start and deadline, generation, resource identities, attempts, last verified state and outcome. Distinguish completed work, a duplicate that joined existing work, no action needed, a blocked operation requiring intervention and a failed operation. A blocked operation is visible to monitoring and prevents a green parent result. Keep delivery receipts, transport acceptance, in-progress work and confirmed recovery separate.
+
+## Execution model
+
+- Declare `durableConfig` when creating each CDK function. Set per-invocation timeouts just above the bounded work of an individual poll or action. Set a finite overall timeout large enough for the workflow and its compensation path. Never rely on a Lambda execution timeout as a cleanup action.
+- Package pinned versions of `@aws/durable-execution-sdk-js` and the AWS SDK v3 clients used by the function. Wrap handlers in `withDurableExecution`. Invoke published versions through qualified aliases. Keep versions and permissions available while active executions can replay them. Check for active runs before deletion or replacement.
+- Grant each role checkpoint and state access for its function plus its own required AWS actions. Restrict invocation to the expected dispatcher, parent or release role. The instance profile cannot promote a release or resize volumes. Limit SSM actions to the designated document versions and managed deployment targets. Keep plaintext secrets and raw command output out of state, logs, alarms and dead-letter queues.
+- A short dispatcher validates event shape, resolves routing, normalises duplicate payloads and starts the qualified function asynchronously. Use an execution name scoped to account, Region, deployment, operation type and request identity. Persist the execution ARN with the operation. On ambiguous delivery, reissue the same name and payload. A new recovery attempt gets a new attempt ID and links to its predecessor.
+- Schedule reconciliation every minute. Bound discovery and use pagination. Inspect pending releases, lifecycle wait states, unexpected Standby or retained instances, lost SSM responses, missing metrics, tagged detached WALs, pending modifications, expired leases and recent failed executions. Resume inspection or start fenced recovery from observed state. Never start a second mutation merely because the first notification was lost.
+
+Follow the [Lambda durable function deployment guidance](https://docs.aws.amazon.com/lambda/latest/dg/durable-getting-started-iac.html), [qualified invocation model](https://docs.aws.amazon.com/lambda/latest/dg/durable-invoking.html) and [execution permissions](https://docs.aws.amazon.com/lambda/latest/dg/durable-security.html).
+
+## Replay, leases and conflicting work
+
+1. Put AWS reads, clock reads, random values and external actions inside named durable steps. Use stable operation names and deterministic ordering on replay. Save only compact, sanitised results such as service IDs, digests, timestamps, counts and states. A completed read replays its historical result. Obtain a **new** observation in a subsequent step before taking an irreversible action.
+2. Use durable waits between bounded polls. Cap retry count, step duration and total elapsed time. Retry throttling, transient transport failures and eventual consistency with bounded backoff and jitter. Reject wrong identities, unsupported changes, invalid signatures or digests, denied access and incompatible queues without blind retry. Persist the last good state and notify the owner.
+3. Store operation records and leases in DynamoDB. Acquire with a conditional write on a free key. A lease identifies its owner, monotonically increasing generation and expiry. Renew during progress and before waits that approach expiry. Condition every state transition and release on both owner and generation. TTL may collect historical records only after the recovery and audit window. It is unsafe as an ownership test.
+4. Serialise releases per deployment, host changes per instance and storage changes per volume. Acquire these in that order when several are needed. A child references the parent's operation and generation instead of competing for its rollout lease. Termination hooks must be serviced even when a rollout holds that lease. A competing host operation must yield to a real termination and stop trying to return that host to service.
+5. Protect growth and replay with the same volume lease. A blocked rollout must not prevent independent growth on an attached, verified WAL. Serialize actual host mount changes with detach, recovery and shutdown. Never wait on a release lock while holding a volume lock.
+6. On lease expiry, inspect the prior execution, outstanding commands, ASG state and volume state before transferring ownership. Confirm the old writer has stopped or is safely fenced, then advance the generation conditionally. The host rejects stale generations, checks the expected previous revision and records completed action IDs atomically. On uncertainty, block and page. A DynamoDB condition cannot undo an AWS API call already in flight.
+
+### Handle an interrupted step
+
+| Last action with unknown outcome | Reconciliation before retry |
+| --- | --- |
+| Start refresh or enter Standby | Inspect the active refresh, template, ASG activities, membership and desired capacity. Adopt only a matching operation. Never decrement twice. |
+| Dispatch SSM command | Inspect the recorded command, document version, instance journal and observed revision. A duplicate command with the same action ID must return the recorded result without another restart. |
+| Publish SSM pointer | Read back the active reference and compare with the expected base and candidate. Accept an already applied write, retry only under exclusive ownership, and block on an unrelated revision. |
+| Modify volume | Re-read actual size and modification target before issuing another request. A completed block-device resize may still need filesystem growth. |
+| Attach, unmount or replay | Verify EC2 attachment, zone, filesystem identity, process and queue ownership. An existing replay must be observed rather than started again. |
+| Complete lifecycle action | Re-read lifecycle state and match the exact action. A fresh termination attempt on a retained instance is a different action. Do not acknowledge an unrelated hook. |
+
+The [default step semantics](https://docs.aws.amazon.com/lambda/latest/dg/durable-execution-idempotency.html) permit repetition after an external effect but before its checkpoint. Test that interval explicitly. Bound loops and compact results to stay inside the [durable execution quotas](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html) of 30,000 operations, 100 MB cumulative storage and 1 MB per operation. Store large, redacted evidence separately by reference.
+
+## Lifecycle guarantees and limits
+
+Configure a 300-second heartbeat timeout. Send `RecordLifecycleActionHeartbeat` immediately on accepting a pending hook, then at most 60 seconds apart while working. Keep each SSM dispatch, status read and wait short enough for this cadence. An SSM command may run in the background while the workflow checks its status. A Lambda callback heartbeat does not extend an ASG lifecycle action.
+
+For a lost notification, discover the waiting host and resolve the ASG, instance and configured hook. Use the instance ID in the Auto Scaling API only after confirming that exact hook and current wait state. If the event token is present, prefer it. Verify that a delayed event still applies before performing any host action. If there is no longer a live hook, reconcile the resulting host and volume instead.
+
+During termination, verify target deregistration and enforce the [15-minute drain gate](../deployment/rollouts.md#shared-drain-gate). An unresolved gate must halt refresh progress, record a recovery incident and leave the host retained through explicit abandonment or the configured default. Keep any reachable old process exporting eligible work off the load balancer. Do not resume a paused release merely because a later sample passes. During SSM maintenance, abort and restore the prior service state if safe. There is no ASG heartbeat to send for Standby.
+
+Retaining an abandoned termination requires both the hook and the retention policy. Heartbeats cannot extend a hook beyond the smaller of 48 hours or 100 heartbeat periods. With this configuration the maximum is 30,000 seconds. Direct EC2 termination, hardware loss and zonal outages can defeat orderly shutdown. Preserve the volume independently. See [ASG limits](https://docs.aws.amazon.com/autoscaling/ec2/userguide/lifecycle-hooks.html) and [termination safeguards](https://docs.aws.amazon.com/autoscaling/ec2/userguide/gracefully-handle-instance-termination.html).
+
+## EBS expansion and recovery
+
+```mermaid
+sequenceDiagram
+    participant CW as CloudWatch or reconciler
+    participant W as expandWalVolume
+    participant L as DynamoDB ledger
+    participant E as EC2 and EBS
+    participant H as SSM on Ubuntu
+    CW->>W: Volume under pressure
+    W->>L: Claim volume and generation
+    W->>E: Inspect ownership, size and modifications
+    W->>L: Persist bounded target before mutation
+    W->>E: Modify only if still required
+    opt Lost response or interrupted execution
+        W->>E: Read target and current modification
+        W->>L: Adopt matching work or block on conflict
+    end
+    loop Until usable capacity or deadline
+        W->>E: Recheck state after durable wait
+    end
+    alt Capacity available and identity verified
+        W->>H: Grow mounted XFS if needed
+        H-->>W: Filesystem identity and measured capacity
+        W->>CW: Publish verified outcome and new runway
+    else Deadline or unsafe state
+        W->>CW: Alert with last verified phase
+    end
+    W->>L: Record outcome under current generation
+```
+
+Use the [capacity calculation](../sizing/capacity.md) for headroom, logical queue limits and target size. The Monitoring stack supplies per-volume CloudWatch Agent filesystem data, exporter backlog and failure metrics. The Automation stack verifies them before acting.
+
+1. Require fresh disk usage, total and free bytes for the configured WAL mount. Verify the current instance, data volume ID, tags, zone, attachment, expected filesystem UUID and mount against trusted inventory and the host. Reject the root disk. Ignore device names as stable identities. The [agent's VolumeId dimension](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Agent-Configuration-File-Details.html) requires `drop_device=false`. Reconcile dimension changes after reboot.
+2. Warn at 60% used. Trigger growth at 70% or higher in three consecutive 60-second samples, or when the positive 15-minute usage slope predicts less than 12 hours of free space. A missing trend cannot establish safety. Alert at 85% even if expansion is running. Missing or mismatched identity blocks mutation and raises an alarm.
+3. Acquire the volume lease. Re-read the evidence, inspect current and recent modifications and check quotas. Record one integer GiB target from the capacity model at least 50% above current size within the configured maximum. If the minimum safe step cannot fit, raise a critical alert without a partial increase. If the maximum permits the minimum increase but clips forecast demand, report the shortfall. Never shrink. Set a cap alert when the next safe expansion would be impossible.
+4. Submit `ModifyVolume` once. Wait durably for `optimizing` or `completed`. Reconfirm attachment and device size, then use a fixed SSM document to extend the mounted, unpartitioned XFS filesystem using `xfs_growfs /var/lib/otelcol/wal`. Recheck UUID, block size, filesystem total and free space, fresh CloudWatch samples and updated runway. Never format an existing filesystem. A failed extension must retry the filesystem phase only.
+5. Track the modification to `completed` before another resize. AWS allows at most four modifications per rolling 24 hours for a volume. If blocked, report earliest available retry when known, remaining runway and critical risk. Never assume a fixed six-hour cooldown. Recheck pressure even when an alarm remains in the same state. Disk expansion cannot change an exporter queue limit.
+6. For detached or stranded WALs, identify the original deployment, zone, revision, binary and exporter identities. Keep disabled queues parked. Recover eligible queues on a same-zone host with no ingestion target registrations. Require a single owner and the original compatible queue layout. Verify drainage, shutdown and unmount. Mark the volume as recovered only after evidence is recorded. Keep deletion outside automated recovery.
+
+Follow [Elastic Volumes limits](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-modify-volume.html), [filesystem extension](https://docs.aws.amazon.com/ebs/latest/userguide/recognize-expanded-volume-linux.html) and [same-zone attachment requirements](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-attaching-volume.html).
+
+## Observe and test
+
+Emit bounded dimensions for deployment, fleet role, operation type and outcome. Put individual action IDs and execution ARNs in restricted structured logs. Alarm on failure, timeout, stop, throttling, missed heartbeats, stale operations, blocked recovery, retained hosts, missed reconciliation and queue age or depth. Route durable execution status changes through EventBridge. Configure encrypted SQS dead-letter queues for failed delivery and asynchronous execution failure, with appropriate service permissions. Verify both independently.
+
+Terminal asynchronous failures do not automatically restart the durable execution. Follow the [AWS failure guidance](https://docs.aws.amazon.com/lambda/latest/dg/durable-best-practices.html). Inspect state before redriving. A stopped execution may have completed an external action without recording its success.
+
+Use the [local testing SDK](https://docs.aws.amazon.com/durable-execution/testing/authoring/) with mocked AWS clients and time skipping to inject failures before and after every side effect. Include dropped and delayed events, duplicate invocations, stale generations, partial rollout, expired hook, retained host, lost resize response and wrong-device cases. Confirm actual IAM, alias replay, heartbeat timing, alarms, notifications and recovery in a separately authorised sandbox using the [verification catalogue](../testing/scenarios.md).

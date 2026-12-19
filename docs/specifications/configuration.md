@@ -1,0 +1,80 @@
+# Deployment and release inputs
+
+Applies to T05, T06, T10, T12 and T14–T17. Validate the examples and invalid variants under V01, V04, V06 and V07.
+
+## One input model
+
+The CDK app and configuration publisher share a strict TypeScript input schema and a pure resolver. The reusable factory accepts typed inputs. The example app loads a reviewed environment file. Provide a schema export for editor validation. Fail on unknown or duplicate keys, invalid units, missing measurements and incompatible options before making changes.
+
+The following is an **illustrative fragment**. The host names are deliberately unusable and the references contain no values. Complete it with the network, certificates, measurements and pricing assumptions for the deployment.
+
+```yaml
+deploymentId: example
+durability: ebs
+compute:
+  operatingSystem: ubuntu-24.04
+  availabilityZones: 3
+deployment:
+  strategy: instance-refresh
+  drainTimeoutSeconds: 900
+  onDrainTimeout: pause-and-preserve
+sizing:
+  requireMeasuredThroughput: true
+  outageHours: 24
+exporters:
+  clickhouse:
+    enabled: true
+    endpoint: tcp://clickhouse.example.invalid:9440
+    secretArn: <clickhouse-credentials-secret-arn>
+  otlpUrl:
+    enabled: false
+    endpointParameter: /otel/example/otlp-url
+  otlpHeaders:
+    enabled: false
+    endpoint: https://headers.example.invalid
+    headersSecretArn: <authorization-headers-secret-arn>
+```
+
+The ClickHouse connection must verify TLS regardless of the driver DSN scheme. Do not allow insecure driver flags. Secrets are never interpolated into this file. The protected host obtains a complete credential-bearing URL for A, and a header map for B. See [Collector details](collector.md).
+
+| Input group | Required contract |
+| --- | --- |
+| Identity | Unique deployment ID per account and Region. Use separate namespaces for environments and migrations. Validate account, Region and ownership before live actions. |
+| Networking | Default to an owned VPC with an explicitly chosen non-overlapping CIDR. For import supply an existing VPC and private subnet selection in three distinct zones. Require allowed producer groups or CIDRs, trusted destination routes, private DNS name, hosted zone and TLS material reference. |
+| Compute | Ubuntu 24.04 LTS. Require instance type, architecture, steady and peak capacity per active fleet, compatible regional AMI IDs and space for bootstrap and replacement. Use a release lock for binaries and images. |
+| Durability | `ebs` by default or `msk`. Supply measured sizing inputs and explicit resource ceilings for the selected mode. Reject irrelevant mode-specific provisioning options. |
+| Destinations | Require ClickHouse endpoint, database, schema version and credential reference. A and B default off. Enabling requires complete references and a stable logical destination ID. Bind outstanding work to a destination identity even when the secret version rotates. |
+| Operations | Require operator notification destination, alarm policy, artifact retention, declared capacity limits and a tested rollback revision for updates. First deployment is an explicit bootstrap operation. |
+
+### Effective switches
+
+Only non-sensitive switches and deployment strategy may be overridden at release time. Expose the keys `otlpUrlEnabled` and `otlpHeadersEnabled` as CDK context and equivalent publisher flags. Context and flag values must be exact `true` or `false` strings. Reject conflicting sources. Absent overrides inherit the reviewed file. Record the effective booleans in immutable release metadata. A fast change starts from the committed active revision, applies the explicit changes and requires the expected predecessor. Never reapply stale defaults on the next scale-out.
+
+| A | B | Assigned destinations |
+| --- | --- | --- |
+| off | off | ClickHouse |
+| on | off | ClickHouse and URL destination |
+| off | on | ClickHouse and header destination |
+| on | on | ClickHouse and both OTLP destinations |
+
+For example, the future app context `-c otlpUrlEnabled=false -c otlpHeadersEnabled=true` requests ClickHouse and B. The equivalent SSM release requests the same effective booleans, with `deployment.strategy` set to `ssm`. Turning off a destination requires no successful connection to that destination. Pre-provision the necessary secret references and scoped grants before allowing fast enablement. If missing, return an infrastructure prerequisite error before draining.
+
+## Release operations
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| Validate | Environment, measurements, candidate settings, release lock | Effective non-secret diff, compatibility checks, calculated capacity and the allowed deployment paths |
+| Publish | Validated candidate, expected predecessor | Unique release ID, versioned S3 manifest, immutable artifact digests and rollback reference |
+| Deploy | Release ID, expected predecessor, strategy and operation ID | Durable execution identity, per-fleet progress, final outcome or recovery reason |
+| Inspect | Deployment and optionally operation or volume ID | Active and pending revisions, host differences, parked queues, blocked steps and next safe operator action |
+| Roll back | Operation, verified predecessor and expected current state | Protected restoration using the same gates and a fresh audit record |
+
+The planned public outputs are internal ingest DNS, ports, required TLS trust information, active revision parameter name, dashboard URL, workflow aliases and deployment identifier. Restrict operational resource references to operators. Never return secret values or signed URLs.
+
+## Compatibility and migration
+
+The renderer must produce role-specific configurations. Validate each combination with the pinned binary before publication. Treat changes to storage identity, endpoint identity, secret access scope, OS, binary, network or fleet topology as incompatible with an in-place configuration update. Validate replay compatibility using a copy of a known queue before a binary upgrade. Keep the last compatible runtime available to recovery hosts.
+
+For a durability migration, create a separate deployment and verify synthetic ingestion. Record source and destination cutover cohorts, move retry-capable clients in batches, then stop new admissions on the old fleet. Keep the old fleet and storage readable until eligible data is accounted for, including parked work. On reversal, route new traffic to the healthy prior deployment, then reconcile data already accepted by the new one. Do not repurpose an EBS queue as a Kafka offset or assume automatic cross-backend replay.
+
+See [deployment ordering](../deployment/rollouts.md), [capacity validation](../sizing/capacity.md) and [credential boundaries](../security/controls.md).

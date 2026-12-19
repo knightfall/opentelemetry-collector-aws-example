@@ -1,0 +1,89 @@
+# Network, access and hosts
+
+[Backlog and issue rules](README.md) · [Requirements](../requirements/traceability.md) · [Verification](../testing/scenarios.md)
+
+Proposed issues for owner review. Each task inherits the shared completion criteria in the backlog.
+
+## T07
+
+**Provision three-zone private networking**
+
+- **Prerequisites** — [T05](foundation.md#t05)
+- **Requirements** — [R04](../requirements/traceability.md#r04), [R05](../requirements/traceability.md#r05)
+- **Contracts** — [stacks](../architecture/stacks.md), [controls](../security/controls.md)
+- **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V19](../testing/scenarios.md#v19-live-network-and-access-controls)
+
+- [ ] Add owned VPC and explicit import paths, private application and broker subnets, endpoints, DNS, controlled egress and security groups. Validate distinct zones and available addresses.
+- [ ] Synthesize both paths. Imported subnets remain caller-owned. Routing and reachability checks show no public host or broker exposure.
+
+## T08
+
+**Provide dedicated TLS ingestion through the NLB**
+
+- **Prerequisites** — [T07](infrastructure.md#t07)
+- **Requirements** — [R04](../requirements/traceability.md#r04), [R07](../requirements/traceability.md#r07)
+- **Contracts** — [stacks](../architecture/stacks.md), [collector](../specifications/collector.md)
+- **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V05](../testing/scenarios.md#v05-ingress-and-delivery), [V19](../testing/scenarios.md#v19-live-network-and-access-controls)
+
+- [ ] Create an internal cross-zone NLB, two TCP target groups, private DNS and scoped readiness checks. Configure deregistration timing, connection closure and the certificate reference.
+- [ ] Both protocols reach verified TLS listeners. Denied sources, mismatched names and public management access fail. A sink outage with queue room does not trigger fleet replacement.
+
+## T09
+
+**Separate roles, keys and credential access**
+
+- **Prerequisites** — [T05](foundation.md#t05), [T07](infrastructure.md#t07)
+- **Requirements** — [R05](../requirements/traceability.md#r05)
+- **Contracts** — [controls](../security/controls.md)
+- **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V06](../testing/scenarios.md#v06-credentials-and-redaction), [V19](../testing/scenarios.md#v19-live-network-and-access-controls)
+
+- [ ] Implement role and key boundaries, including ASG service grants, host profiles, operation-specific runtime roles and the restricted live CI role. Bind resource-specific policies when their owning stacks are added.
+- [ ] Positive and negative policies cover producers, consumers, recovery, promotion and resizing. A host cannot resize its own disk or promote a revision. Document any resource wildcard.
+
+## T10
+
+**Publish immutable revisions and recovery inventory**
+
+- **Prerequisites** — [T05](foundation.md#t05), [T09](infrastructure.md#t09)
+- **Requirements** — [R02](../requirements/traceability.md#r02), [R05](../requirements/traceability.md#r05), [R18](../requirements/traceability.md#r18)
+- **Contracts** — [configuration](../specifications/configuration.md), [controls](../security/controls.md), [workflows](../automation/workflows.md)
+- **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V06](../testing/scenarios.md#v06-credentials-and-redaction), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work)
+
+- [ ] Define encrypted S3 artifact versions, manifests, active parameter and protected DynamoDB operation and inventory records. Validate object identity, renderer compatibility and predecessor.
+- [ ] Reject a modified artifact and stale release. Restore a prior manifest by version. No secret, raw telemetry or rendered credential appears in the artifact or history.
+
+## T11
+
+**Bootstrap Ubuntu and guard local storage**
+
+- **Prerequisites** — [T07](infrastructure.md#t07), [T09](infrastructure.md#t09), [T10](infrastructure.md#t10)
+- **Requirements** — [R06](../requirements/traceability.md#r06), [R10](../requirements/traceability.md#r10)
+- **Contracts** — [stacks](../architecture/stacks.md), [durability](../specifications/durability.md)
+- **Verification** — [V11](../testing/scenarios.md#v11-ubuntu-bootstrap-and-volume-identity), [V20](../testing/scenarios.md#v20-live-ebs-recovery)
+
+- [ ] Resolve and pin a Canonical 24.04 AMI. Verify SSM, install CloudWatch Agent and XFS tools, restrict service accounts, order systemd units and enforce the role-specific mount gate.
+- [ ] The VM boots repeatedly without duplicate agents. Wrong, missing and already populated devices remain intact. A failed mount prevents WAL traffic and writes to root.
+
+## T12
+
+**Lock and validate Collector Contrib releases**
+
+- **Prerequisites** — [T10](infrastructure.md#t10), [T11](infrastructure.md#t11)
+- **Requirements** — [R02](../requirements/traceability.md#r02), [R06](../requirements/traceability.md#r06)
+- **Contracts** — [configuration](../specifications/configuration.md), [stacks](../architecture/stacks.md)
+- **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V11](../testing/scenarios.md#v11-ubuntu-bootstrap-and-volume-identity)
+
+- [ ] Resolve the latest stable upstream build per supported architecture during release preparation. Check provenance, checksums and component inventory. Cache exact assets with a compatible renderer and rollback record.
+- [ ] A moving upstream tag cannot change an existing launch. Reject digest mismatches. Record binary version, actual metric inventory, startup result and queue compatibility test.
+
+## T13
+
+**Build protected EC2 fleets and launch templates**
+
+- **Prerequisites** — [T06](foundation.md#t06), [T08](infrastructure.md#t08), [T09](infrastructure.md#t09), [T11](infrastructure.md#t11), [T12](infrastructure.md#t12)
+- **Requirements** — [R04](../requirements/traceability.md#r04), [R06](../requirements/traceability.md#r06), [R13](../requirements/traceability.md#r13)
+- **Contracts** — [stacks](../architecture/stacks.md), [rollouts](../deployment/rollouts.md)
+- **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V11](../testing/scenarios.md#v11-ubuntu-bootstrap-and-volume-identity), [V13](../testing/scenarios.md#v13-native-refresh-and-rollback)
+
+- [ ] Create private On-Demand hosts, numbered templates, readiness reporting, health and scaling policies with replacement headroom. Split ingress and egress by mode. Bootstrap empty until safety controls are active.
+- [ ] Templates require IMDSv2, dedicated roles and encrypted disks. Validate private target registration, explicit AMI selection and rejection of inadequate maintenance capacity.

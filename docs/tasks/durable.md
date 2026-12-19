@@ -1,0 +1,89 @@
+# Durable execution and recovery
+
+[Backlog and issue rules](README.md) · [Requirements](../requirements/traceability.md) · [Verification](../testing/scenarios.md)
+
+Proposed issues for owner review. Each task inherits the shared completion criteria in the backlog.
+
+## T42
+
+**Provide durable TypeScript workflow constructs**
+
+- **Prerequisites** — [T01](foundation.md#t01), [T09](infrastructure.md#t09), [T10](infrastructure.md#t10)
+- **Requirements** — [R17](../requirements/traceability.md#r17)
+- **Contracts** — [workflows](../automation/workflows.md)
+- **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V15](../testing/scenarios.md#v15-durable-replay-and-retries)
+
+- [ ] Create scoped Node.js 24 durable Lambda constructs, named entry points, bounded deadlines, immutable versions and aliases. Separate short dispatch and scheduled discovery from durable execution.
+- [ ] Synthesis shows durable configuration, pinned dependencies and constrained IAM. Old versions survive active executions. No Step Functions state machine is present.
+
+## T43
+
+**Fence overlapping operations and replay**
+
+- **Prerequisites** — [T42](durable.md#t42)
+- **Requirements** — [R17](../requirements/traceability.md#r17), [R18](../requirements/traceability.md#r18)
+- **Contracts** — [workflows](../automation/workflows.md)
+- **Verification** — [V15](../testing/scenarios.md#v15-durable-replay-and-retries), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work)
+
+- [ ] Implement conditional deployment, host and volume leases with generation, expiry, operation identity and recorded external action results. Handle stale ownership and duplicate named invocations.
+- [ ] Concurrent claim tests select one writer. A stale worker cannot promote a revision, repeat a resize or initiate a second replay. Independent resources continue progressing.
+
+## T44
+
+**Handle retries and reconcile interrupted work**
+
+- **Prerequisites** — [T43](durable.md#t43)
+- **Requirements** — [R17](../requirements/traceability.md#r17), [R18](../requirements/traceability.md#r18)
+- **Contracts** — [workflows](../automation/workflows.md)
+- **Verification** — [V15](../testing/scenarios.md#v15-durable-replay-and-retries), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work), [V17](../testing/scenarios.md#v17-monitoring-and-notification)
+
+- [ ] Set explicit retry and deadline policies. Implement one-minute discovery for pending actions, hook loss, stuck hosts, missing responses, stale records and detached storage.
+- [ ] Classify permanent errors without retry loops. Re-observe ambiguous effects. Lost events are recovered or escalated without granting success to unverified work.
+
+## T45
+
+**Build the local durable execution harness**
+
+- **Prerequisites** — [T04](foundation.md#t04), [T42](durable.md#t42)
+- **Requirements** — [R17](../requirements/traceability.md#r17), [R19](../requirements/traceability.md#r19)
+- **Contracts** — [workflows](../automation/workflows.md), [strategy](../testing/strategy.md)
+- **Verification** — [V15](../testing/scenarios.md#v15-durable-replay-and-retries)
+
+- [ ] Use the official JavaScript testing SDK and LocalDurableTestRunner with controlled AWS adapters, skipped waits and a separate real-time heartbeat check. Capture bounded histories and effects.
+- [ ] Reproduce success, suspension, retry and timeout deterministically without an AWS account. Fixtures contain no live secrets or production endpoint fallback.
+
+## T46
+
+**Inject replay and interruption faults**
+
+- **Prerequisites** — [T25](operations.md#t25), [T26](operations.md#t26), [T30](operations.md#t30), [T44](durable.md#t44), [T45](durable.md#t45)
+- **Requirements** — [R17](../requirements/traceability.md#r17), [R18](../requirements/traceability.md#r18), [R19](../requirements/traceability.md#r19)
+- **Contracts** — [workflows](../automation/workflows.md), [strategy](../testing/strategy.md)
+- **Verification** — [V15](../testing/scenarios.md#v15-durable-replay-and-retries), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work)
+
+- [ ] Interrupt before and after each external effect. Deliver delayed and duplicated events, expire leases, race owners and restart with an already applied mutation.
+- [ ] Correlate recorded effects with replay history. Verify one promotion, one resize and one current writer per resource and generation. Unresolved states fail closed.
+
+## T47
+
+**Observe durable execution and dead letters**
+
+- **Prerequisites** — [T28](operations.md#t28), [T29](operations.md#t29), [T44](durable.md#t44)
+- **Requirements** — [R16](../requirements/traceability.md#r16), [R17](../requirements/traceability.md#r17)
+- **Contracts** — [monitoring](../specifications/monitoring.md), [workflows](../automation/workflows.md)
+- **Verification** — [V15](../testing/scenarios.md#v15-durable-replay-and-retries), [V17](../testing/scenarios.md#v17-monitoring-and-notification)
+
+- [ ] Add execution status events, encrypted failure queues, throttling and timeout alarms, progress age, heartbeat health, retained resource indicators and safe inspection guidance.
+- [ ] Force failed dispatch and failed execution separately. Demonstrate notification, redacted evidence, safe inspection before redrive and recovery after a missing sweep.
+
+## T48
+
+**Reconcile workflow documentation with delivery**
+
+- **Prerequisites** — [T40](verification.md#t40), [T46](durable.md#t46), [T47](durable.md#t47)
+- **Requirements** — [R17](../requirements/traceability.md#r17), [R21](../requirements/traceability.md#r21)
+- **Contracts** — [workflows](../automation/workflows.md), [operations](../runbooks/operations.md)
+- **Verification** — [V15](../testing/scenarios.md#v15-durable-replay-and-retries), [V16](../testing/scenarios.md#v16-concurrency-and-stale-work), [V23](../testing/scenarios.md#v23-operator-drills-and-release-evidence)
+
+- [ ] Update entry points, flow diagrams, retry behavior, SDK version, permission boundaries, lock lifecycle, dead letters, troubleshooting and account limitations against the actual implementation.
+- [ ] Trace a successful update and an interrupted resize from event to durable history, physical effect and incident closure. Link findings to decisions and tests.
