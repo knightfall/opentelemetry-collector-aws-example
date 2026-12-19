@@ -1,6 +1,6 @@
 # Requirements and traceability
 
-Each R identifier describes a checkable requirement. Follow the task links for deliverables, prerequisites and acceptance criteria. Follow the V links for the full procedure. All implementation and runtime evidence is **pending** in this review revision.
+Each R identifier describes a checkable requirement. Follow the task links for deliverables, prerequisites and acceptance criteria. Follow the V links for the full procedure. Check the [linked implementation issues](../tasks/README.md#issue-index) for evidence. The scenarios remain qualification requirements.
 
 [Blueprint](../blueprint.md) · [Issue index](../tasks/README.md) · [Verification strategy](../testing/strategy.md) · [Decisions](../decisions/README.md)
 

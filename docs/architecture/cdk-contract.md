@@ -1,6 +1,6 @@
 # CDK interface and synthesis fixtures
 
-For T01, T03, T07–T10, T13, T20 and T42. The declarations below specify the **future** TypeScript surface. The fixtures describe selected properties. They are not an application or complete CloudFormation templates. Read only the heading linked from your task.
+For T01, T03, T07–T10, T13, T20 and T42. The [public types](../../lib/types.ts) and [factory](../../lib/stacks/index.ts) implement the initial composition contract. The fixtures below describe the intended resources for later tasks. Read only the heading linked from your task.
 
 ## Public API
 
@@ -87,7 +87,7 @@ Validations.of(app).addPlugins(new AwsSolutionsChecks(app))
 const example = createCollectorStacks(app, 'Example', resolved)
 ```
 
-`Environment` is the normalized CDK projection. The [source measurements and exporter settings](../specifications/release-example.md) also feed the calculator and release renderer. Keep `Environment.release` and all manifest references out of `LaunchTemplateData`. The host resolves the active pointer or an authorized pending override. T13 renders the positive integer `Fleet.templateGeneration` as a nonsecret instance tag in `LaunchTemplateData.TagSpecifications`. Initialize it from approved fleet inventory. Change it only to mint a new candidate for a native refresh, including a configuration-only refresh. Keep it stable on SSM updates and unrelated deployments. Require the recorded generation, actual template ID and AWS-assigned version to match. The tag is never deployment authority. Keep client endpoint values and credentials out of CDK outputs. The example app registers [CDK Nag](https://github.com/cdklabs/cdk-nag) once at app scope. For an existing app, make the app owner responsible for registering it once.
+`Environment` is the normalized CDK projection. The [source measurements and exporter settings](../specifications/release-example.md) also feed the calculator and release renderer. Keep `Environment.release` and all manifest references out of `LaunchTemplateData`. The host resolves the active pointer or an authorized pending override. T13 renders the positive integer `Fleet.templateGeneration` as a nonsecret instance tag in `LaunchTemplateData.TagSpecifications`. Initialize it from approved fleet inventory. Change it only to mint a new candidate for a native refresh, including a configuration-only refresh. Keep it stable on SSM updates and unrelated deployments. Require the recorded generation, actual template ID and AWS-assigned version to match. The tag is never deployment authority. Keep client endpoint values and credentials out of CDK outputs. T03 requires the example app to register [CDK Nag](https://github.com/cdklabs/cdk-nag) once at app scope. For an existing app, make the app owner responsible for registering it once.
 
 | Condition | Resolver response before synthesis |
 | --- | --- |

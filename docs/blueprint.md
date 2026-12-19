@@ -1,6 +1,6 @@
 # Blueprint v3.2 · EC2 Collector service
 
-**Status** — architecture selected, specification awaiting owner review. All behavior described below is a design target. No deployment or passing test is implied.
+**Status** — approved for implementation at [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6). The [task index](tasks/README.md#issue-index) tracks implementation and test evidence. Operational behavior remains a design target until qualified.
 
 The example serves platform engineers who need to accept OpenTelemetry signals inside a VPC and continue buffering while destinations are unavailable. It covers one AWS account and Region per deployment. A consumer supplies the source networks, certificates, destination services, credential references and measurements. The example provisions the AWS collecting and buffering infrastructure, including MSK when selected.
 
@@ -74,8 +74,8 @@ For exact input and output, start with the [worked r0041 → r0042 change](speci
 
 ## Review and release gates
 
-1. **Specification** — owner reviews this commit, including failure boundaries, cost controls and proposed work. Reconcile requested changes before publishing issues.
-2. **Implementation** — file the 48 proposals as individual issues, record their URLs and implement prerequisites first. Reviews check the same requirement, task and scenario IDs.
+1. **Specification** — the owner approved [PR #1](https://github.com/knightfall/opentelemetry-collector-aws-example/pull/1) for implementation.
+2. **Implementation** — follow the 48 linked issues in dependency order. Reviews check the same requirement, task and scenario IDs.
 3. **Local evidence** — require offline synthesis, security checks, real component tests and interruption tests. Label simulated results explicitly.
 4. **Cloud evidence** — obtain separate authorization for the sandbox account, Region, budget and expiry. Run the live scenarios and document any untested behavior.
 5. **Release** — publish exact component versions, limits, measurements, residual risk and recovery drill results. Mark the example unverified for production wherever evidence remains missing.

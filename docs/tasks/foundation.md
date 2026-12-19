@@ -2,7 +2,7 @@
 
 [Backlog and issue rules](README.md) · [Requirements](../requirements/traceability.md) · [Verification](../testing/scenarios.md)
 
-Proposed issues for owner review. Each task inherits the shared completion criteria in the backlog.
+The [issue index](README.md#issue-index) links each task to GitHub. Each task inherits the shared completion criteria in the backlog.
 
 ## T01
 
