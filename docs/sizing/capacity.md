@@ -122,7 +122,7 @@ Budget both actions under [DynamoDB transactional write capacity](https://docs.a
 
 At 75 records/s per Kafka partition in one group, its DynamoDB key needs `75 × 8 = 600` write units/s before overhead. Two such keys on one physical partition need 1,200, exceeding the [1,000 write units/s partition limit](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html). Reject that distribution even with spare table capacity. Check skew, larger items and the 3,000 read units/s limit independently. Never assume a dedicated physical partition per key.
 
-Add measured readbacks, marking checks, exclusions, retries, duplicate calls, conflicts and reconciliation. Size for peak bursts as well as sustained rates. A full reassignment of nine groups across 12 partitions needs 108 seals and 108 new [controller epoch grants](../automation/protocol.md#guarded-partition-ownership), even for the same members. Count callback requests, broker and start checks, conditional ownership changes and receipts. Measure the peak transition rate, contention on the ownership keys and time blocked waiting for grants.
+Require **zero control-table reads or checks per claim or settlement**. Verify the authenticated caller and epoch against the projected ownership row at sort key `-1` in the relevant disposition partition. Block on a missing, stale or mismatched grant. Even one strongly consistent read of up to 4 KiB under `DEPLOY#example` per call would concentrate 5,400–16,200 read units/s on a shared key, above the 3,000 limit. Add measured disposition readbacks, marking checks, exclusions, retries, duplicate calls and conflicts to the record budget.
 
 Check available regional and account quotas after other workloads, including API rate and burst limits, Lambda invocation rate, concurrency and scaling, and DynamoDB throughput per table and hot partition. Measure actual read and write units for the item sizes and transaction mix. Check peak simultaneous calls against available concurrency. Reject missing measurements or quotas, unbounded retry rates or demand above any approved operating limit. For example, a synthetic remaining allowance of 10,000 REST requests/s already rules out the three-destination case.
 
@@ -131,6 +131,14 @@ At 12 equally loaded partitions per signal, each group needs `900 / 12 = 75` rec
 Time catch-up through independently verified commits under continuing input. Keep the recovery clock running through rebalances and epoch changes. Reject missing timing evidence or a retention window too short for the measured outage, detection, repair, catch-up and safety margin.
 
 For balanced load require at least `ceil(records per second per signal × measured seconds per record / operating fraction)` partitions per signal for the slowest group. Check the busiest actual partition separately. At a synthetic 20 ms per cycle, `ceil(900 × 0.020 / 0.8) = 23`. Reject the 12-partition plan. Increasing to 23 would require `23 × 9 = 207` assignments and `207 × 80 + 2,048 = 18,608 MiB` against a 12,288 MiB soft threshold. Recompute worker memory, broker limits, assignment costs and throughput together before approving a new profile.
+
+#### Control capacity during reassignment
+
+Budget [assignment, revocation and reconciliation](../automation/workflows.md#assignment-reconciliation) separately. Only these operations verify the live start, slot, route and group control records for ownership. The reconciler transactionally checks them before projecting the [controller epoch and owner](../automation/protocol.md#guarded-partition-ownership) into row `-1`. Count four strongly consistent reads per change, one read unit each up to 4 KiB. Add the four transactional checks at two write units per started KiB **per item**. Budget ownership updates and event receipts separately in the disposition table.
+
+For 108 seals and 108 new grants, even to the same members, allow 864 control read units. With all four rows at most 1 KiB, allow `216 × 4 × 2 = 1,728` control write units. Reject that burst in one second. For example, at 80% of physical partition limits, reserve 400 read and 200 write units/s for locks, hooks and other control traffic. The remaining 2,000 read and 600 write units/s permit at most `min(2,000 / 4, 600 / 8) = 75` changes/s before overhead.
+
+Recompute the limit from measured item sizes, available quotas and peak concurrent control work. Include broker probes, polling, retries, conflicts and sweeps during repeated rebalances. Bound the rate outside the Kafka callback, keep pending partitions paused and verify handoff time, lease renewals, hook heartbeats and catch-up under that limit. Reject missing headroom or missed deadlines.
 
 ## Estimate and control spend
 

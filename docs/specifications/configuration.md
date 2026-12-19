@@ -80,7 +80,7 @@ For example, the future app context `-c otlpUrlEnabled=false -c otlpHeadersEnabl
 
 Only a separately authorized initial deployment uses the [bootstrap operation](../automation/protocol.md#bootstrap-only). It is never a release-time override for an existing deployment. Return the registration alias ARN to authorized publishers.
 
-The planned public outputs are internal ingest DNS, ports, required TLS trust information, active revision parameter name, dashboard URL, workflow aliases and deployment identifier. Restrict operational resource references to operators. Never return secret values or signed URLs.
+The planned public outputs are internal ingest DNS, ports, required TLS trust information, active revision parameter name, dashboard URL, dispatcher alias and deployment identifier. Restrict worker aliases to internal automation identities and authorized operational inspection. Restrict operational resource references to operators. Never return secret values or signed URLs.
 
 ## Compatibility and migration
 

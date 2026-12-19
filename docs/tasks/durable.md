@@ -73,7 +73,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [monitoring](../specifications/monitoring.md), [workflows](../automation/workflows.md)
 - **Verification** — [V15](../testing/scenarios.md#v15-durable-replay-and-retries), [V17](../testing/scenarios.md#v17-monitoring-and-notification)
 
-- [ ] Bind production events only for complete handlers and alarms. Add execution status events, encrypted failure queues, throttling and timeout alarms, progress age, heartbeat health, retained resource indicators and safe inspection guidance.
+- [ ] Wire the T24 retention watchdog to production events without duplicating its implementation. Bind production events only for complete handlers and alarms. Add execution status events, encrypted failure queues, throttling and timeout alarms, progress age, heartbeat health, retained resource indicators and safe inspection guidance.
 - [ ] Force failed dispatch and failed execution separately. Demonstrate notification, redacted evidence, safe inspection before redrive and recovery after a missing sweep.
 
 ## T48

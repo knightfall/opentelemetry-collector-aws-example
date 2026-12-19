@@ -13,7 +13,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [stacks](../architecture/stacks.md), [controls](../security/controls.md)
 - **Verification** — [V02](../testing/scenarios.md#v02-stack-boundaries-and-least-privilege), [V19](../testing/scenarios.md#v19-live-network-and-access-controls)
 
-- [ ] Add owned VPC and explicit import paths, private application and broker subnets, endpoints, DNS, controlled egress and security groups. Restrict the EBS marker verifier route. Check private access for [EBS journal clients](../architecture/cdk-contract.md#external-ebs-evidence), MSK brokers and dispositions. Validate distinct zones and available addresses.
+- [ ] Add owned VPC and explicit import paths, private application and broker subnets, endpoints, DNS, controlled egress and security groups. Restrict the EBS marker verifier to the approved HTTPS route. Derive the journal endpoint for an owned VPC and verify supplied import IDs. Check private access for [EBS journal clients](../architecture/cdk-contract.md#external-ebs-evidence), MSK brokers and dispositions. Validate distinct zones and available addresses.
 - [ ] Synthesize both paths. Imported subnets remain caller-owned. Routing and reachability checks show no public host or broker exposure.
 
 ## T08

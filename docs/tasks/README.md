@@ -70,7 +70,7 @@ Each wave depends only on earlier waves. Start an individual task as soon as its
 | [T19](T19.md) | Recover retained and orphaned WAL volumes | T18, T28, T43, T44 | Pending |
 | [T20](T20.md) | Provision private replicated MSK and signal topics | T06, T07, T10 | Pending |
 | [T21](T21.md) | Implement synchronous MSK ingestion | T13, T17, T20, T32 | Pending |
-| [T22](T22.md) | Implement independent MSK delivery and replay | T21, T32, T42 | Pending |
+| [T22](T22.md) | Implement independent MSK delivery and replay | T21, T32, T42, T44 | Pending |
 | [T23](T23.md) | Verify shared drain and shutdown behavior | T18, T22, T28, T43, T44 | Pending |
 | [T24](T24.md) | Protect launch and termination lifecycle actions | T13, T19, T23 | Pending |
 | [T25](T25.md) | Coordinate native instance refresh | T24, T27, T29 | Pending |
@@ -85,7 +85,7 @@ Each wave depends only on earlier waves. Start an individual task as soon as its
 | [T34](T34.md) | Verify the complete delivery matrix | T17, T18, T19, T22, T28, T32 | Pending |
 | [T35](T35.md) | Exercise drain-first changes and rollback | T25, T26, T33, T34, T45 | Pending |
 | [T36](T36.md) | Test persistent queue loss and recovery paths | T19, T30, T33, T34 | Pending |
-| [T37](T37.md) | Test Kafka offset and replica failure paths | T22, T34 | Pending |
+| [T37](T37.md) | Test Kafka offset and replica failure paths | T22, T23, T34 | Pending |
 | [T38](T38.md) | Create a gated AWS qualification suite | T04, T25, T26, T30, T35, T36, T37, T46, T47 | Pending |
 | [T39](T39.md) | Qualify outage and catch-up capacity | T06, T35, T36, T37, T38, T46 | Pending |
 | [T40](T40.md) | Publish and drill operational runbooks | T19, T25, T26, T30, T47 | Pending |

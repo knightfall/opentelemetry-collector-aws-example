@@ -14,7 +14,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V05](../testing/scenarios.md#v05-ingress-and-delivery), [V06](../testing/scenarios.md#v06-credentials-and-redaction)
 
 - [ ] Render the three ordinary signal pipelines, isolated main-only EBS probe pipelines, memory limits and receiver protocols. Verify all six EBS pipelines share three ClickHouse queues. Provide matching ClickHouse DDL and a distinct least-privilege writer using confirmed inserts. Document maturity and upgrade considerations.
-- [ ] Test ClickHouse Cloud native TLS with system trust, schema checks and restricted writer grants locally. Own startup preflight, the replay schema guard contract and [empty EBS verification](../specifications/collector.md#empty-ebs-marker-verification). Supply the probe fixture, marker views and read-only handler for T42. Reject stale proof, missing fields and shared credentials. T32 checks real TLS and cold starts. T34 compares stored traces, logs and metric families.
+- [ ] Test ClickHouse Cloud native TLS with system trust, schema checks and restricted writer grants locally. Own startup preflight, the replay schema guard contract and [empty EBS verification](../specifications/collector.md#empty-ebs-marker-verification). Supply the probe fixture, marker views and read-only verifier using HTTPS on port 8443 for T42. Reject stale proof, missing fields and shared credentials. T32 checks real TLS and cold starts. T34 compares stored traces, logs and metric families.
 
 ## T15
 
@@ -98,13 +98,13 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Verification** — [V04](../testing/scenarios.md#v04-collector-configuration-matrix), [V07](../testing/scenarios.md#v07-destination-switches-and-backlog), [V10](../testing/scenarios.md#v10-kafka-durability-and-isolation)
 
 - [ ] Produce OTLP Protobuf with all-replica acknowledgement and trusted eligibility headers. Align request limits, disable automatic topic creation and keep volatile queues out of the acknowledgement path.
-- [ ] Use T32 fixtures to read actual broker headers and test bounded admission during ambiguous timeouts. Confirm a spoofed input cannot change eligibility. An insufficient replica set or oversized request never produces a false acceptance.
+- [ ] Use T32 fixtures to read actual broker headers and test bounded admission during ambiguous timeouts. Specify producer start and settlement evidence for T28 even when a caller disconnects. Confirm a spoofed input cannot change eligibility. An insufficient replica set or oversized request never produces a false acceptance.
 
 ## T22
 
 **Implement independent MSK delivery and replay** · [Focused instructions](T22.md)
 
-- **Prerequisites** — [T21](data-plane.md#t21), [T32](verification.md#t32), [T42](durable.md#t42)
+- **Prerequisites** — [T21](data-plane.md#t21), [T32](verification.md#t32), [T42](durable.md#t42), [T44](durable.md#t44)
 - **Requirements** — [R09](../requirements/traceability.md#r09), [R11](../requirements/traceability.md#r11)
 - **Contracts** — [durability](../specifications/durability.md)
 - **Verification** — [V07](../testing/scenarios.md#v07-destination-switches-and-backlog), [V10](../testing/scenarios.md#v10-kafka-durability-and-isolation), [V21](../testing/scenarios.md#v21-live-msk-recovery)

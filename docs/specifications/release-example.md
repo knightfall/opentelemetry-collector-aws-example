@@ -65,12 +65,13 @@ wal:
 evidence:
   apiId: abcde12345
   stage: live
-  endpointId: vpce-0123456789abcdef0
+  endpointId: null
   host: abcde12345.execute-api.ap-southeast-2.amazonaws.com
   contractVersion: journal-v1
   limitsRef: journal-measurements-v1
 markerVerifier:
   viewsRef: ch-v1-marker-views
+  httpsPort: 8443
   secretArn: arn:aws:secretsmanager:ap-southeast-2:111122223333:secret:example/marker-Ver1Fy
   versionId: 44444444-4444-4444-8444-444444444444
 exporters:
@@ -103,12 +104,10 @@ operations:
   alarmsRef: alarm-policy-v1
   costCeilingRef: cost-policy-v1
   alarmTopicArn: arn:aws:sns:ap-southeast-2:111122223333:example-ops
-  decryptKeyArns:
-    - arn:aws:kms:ap-southeast-2:111122223333:key/11111111-2222-3333-4444-555555555555
   artifactRetentionDays: 90
 ```
 
-The `allowedHost` for A is independently supplied nonsecret policy data. The forwarder checks the protected URL against it locally. Never expose or derive a hostname carrying credentials. The fixture assumes each destination queues the same number of serialized bytes. Normalize weights by their sum, retain full precision until rounding the final byte limit, and apply measured destination differences for real inputs. Project `compute` plus the verified AMI ID into `host`. Resolve the [phase and accepted fleet templates](../architecture/cdk-contract.md#resolve-each-fleet-independently) from the trusted deployment inventory. For the serving fixture use accepted ingress template 11, `r0041`, and rollback revision `r0040`. Derive `policy` from the immutable operations references, measurement reference, drain timeout and last compatible rollback revision. Preserve `routes` and project only the public trust reference and certificate ARN into listener inputs. Secret selectors belong in the immutable release binding. Map `operations.alarmTopicArn` and `operations.artifactRetentionDays` to the same fields on the CDK environment. Project pre-authorized credential references into `grants` even if a route is parked. Retained work extends artifact protection beyond policy age.
+The `allowedHost` for A is independently supplied nonsecret policy data. The forwarder checks the protected URL against it locally. Never expose or derive a hostname carrying credentials. The fixture assumes each destination queues the same number of serialized bytes. Normalize weights by their sum, retain full precision until rounding the final byte limit, and apply measured destination differences for real inputs. Project `compute` plus the verified AMI ID into `host`. Resolve the [phase and accepted fleet templates](../architecture/cdk-contract.md#resolve-each-fleet-independently) from the trusted deployment inventory. Derive `templateGeneration` separately per fleet from its approved inventory. A candidate refresh increments this tag value independently of the AWS version. SSM leaves it unchanged. For the serving fixture use accepted ingress template 11, `r0041`, and rollback revision `r0040`. Derive `policy` from the immutable operations references, measurement reference, drain timeout and last compatible rollback revision. Preserve `routes` and project only the public trust reference and certificate ARN into listener inputs. Secret selectors belong in the immutable release binding. Map `operations.alarmTopicArn` and `operations.artifactRetentionDays` to the same fields on the CDK environment. Project pre-authorized credential references into `grants` even if a route is parked. Retained work extends artifact protection beyond policy age.
 
 Use the [ClickHouse Cloud](collector.md#clickhouse) native hostname in place of `clickhouse.example.invalid` in both endpoint and route. This fixture assumes preconfigured private connectivity, working DNS and a publicly trusted certificate for that hostname. Select `trust: system` for main. No custom CA file is staged. Project `markerVerifier` separately into the EBS deployment. Only the [Automation marker verifier](collector.md#empty-ebs-marker-verification) may retrieve this pinned Secrets Manager version. Its distinct `username` and `password` allow only `SELECT` on views restricted to synthetic markers. Keep this reference out of host grants and Collector inputs.
 
@@ -118,7 +117,7 @@ The [capacity calculation](../sizing/capacity.md#worked-example) must emit the f
 {"durability":"ebs","walGiB":343,"maxWalGiB":700,"queueBytesPerSignal":36238786560,"iops":3000,"throughputMiBps":125}
 ```
 
-The EBS-only `evidence` binding is synthetic and grants no access. Supply a real [journal contract](../architecture/cdk-contract.md#external-ebs-evidence) before production use. Map the main database and schema to `clickhouse` and resolve its route by role. Project A's name and customer key into `grants.url`, B's secret into `grants.headers` and the main secret into `grants.clickhouseSecretArn`. These Secrets Manager fixtures assume service-managed keys. For customer keys supply each corresponding key ARN, including the listener and verifier. Do not pool decrypt grants.
+The EBS-only `evidence` binding is synthetic and grants no access. For this owned VPC, Networking creates the interface endpoint. The null input means derive its actual ID from Networking, verify the external journal policy against it and block activation until access checks pass. An imported VPC instead supplies its existing endpoint ID. Supply a real [journal contract](../architecture/cdk-contract.md#external-ebs-evidence) before production use. Map the main database and schema to `clickhouse` and resolve its route by role. Project A's name and customer key into `grants.url`, B's secret into `grants.headers` and the main secret into `grants.clickhouseSecretArn`. These Secrets Manager fixtures assume service-managed keys. For customer keys supply each corresponding key ARN, including the listener and verifier. Do not pool decrypt grants.
 
 For a separate MSK example supply `brokerSeeds` from [Storage readiness](../architecture/cdk-contract.md#first-deployment-without-a-circular-dependency) after foundations, replace `durability`, omit `wal`, `evidence` and `markerVerifier` and specify broker measurements and limits. Use the same example ingestion rate measured at the brokers, 48-hour retention, 1.20 overhead, 1.15 broker skew, 0.60 target occupancy and three brokers. This calculates **broker storage only**. At an assumed 3 MiB/s delivery rate per sink against 1 MiB/s continuing input, clearing a 24-hour backlog takes at least 12 hours. That leaves at most 12 hours for detection, repair and margin. The deployment must verify these assumptions, the selected Kafka release, broker class and partition budget in its target Region.
 

@@ -25,7 +25,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [durability](../specifications/durability.md), [rollouts](../deployment/rollouts.md)
 - **Verification** — [V12](../testing/scenarios.md#v12-graceful-drain-and-timeout), [V13](../testing/scenarios.md#v13-native-refresh-and-rollback), [V20](../testing/scenarios.md#v20-live-ebs-recovery)
 
-- [ ] Implement the sealed hook handler for every heartbeat and completion. Verify WAL enrollment at launch. Send immediate heartbeats and repeat within 60 seconds. Retain on abandonment and independently discover waiting or stranded hosts. Fence real termination against ongoing Standby maintenance.
+- [ ] Implement the sealed hook handler for every heartbeat and completion. Own `automation/retention-watchdog.ts` and expose its handler for T47. Verify WAL enrollment at launch. Send immediate heartbeats and repeat within 60 seconds. Retain on abandonment and independently discover waiting or stranded hosts. Fence real termination against ongoing Standby maintenance.
 - [ ] Dropped events, callback delay and timeout cause no premature success. On timeout retain the host outside traffic, block new controller grants and promotion, request and verify suspension if active and reconcile all AWS replacements that raced suspension.
 
 ## T25
@@ -73,7 +73,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 - **Contracts** — [monitoring](../specifications/monitoring.md)
 - **Verification** — [V09](../testing/scenarios.md#v09-wal-resize-and-limits), [V17](../testing/scenarios.md#v17-monitoring-and-notification)
 
-- [ ] Implement the [pre-exec observer](../specifications/monitoring.md#sender-accounting) for MSK egress and replay. Verify the actual sender's handshake and account for local failures and retries before the first scrape. Block sends and clean handoff on gaps. Provide evidence to T23 and T19.
+- [ ] Implement the [pre-exec observer](../specifications/monitoring.md#sender-accounting) for MSK ingress, egress and WAL replay. Surface outstanding producer records and final callbacks through inspection, including after cancellation. Verify the actual sender's handshake and account for local failures and retries before the first scrape. Block sends and clean handoff on gaps. Provide evidence to T23 and T19.
 - [ ] Configure CloudWatch Agent, sanitized logs and bounded retention and dimensions. Preserve WAL device and volume identity. Map release-specific metrics, including parked queues. Show disk, logical queue and consumer lag separately. Missing series stay unknown.
 
 ## T29

@@ -11,6 +11,7 @@
 - Bind MSK settlements to authenticated workers and assignment changes. Reserve local listener ports through failures. Require independent EBS evidence and align test prerequisites.
 - Separate main-only probes, per-unit activation and historical recovery staging. Budget MSK disposition requests, zonal surge, multi-host rollouts and recovery. Specify private broker discovery and credential renewal.
 - Bind launch grants to the watchdog decision, separate mount and start operations, and define the EBS evidence interface. Reconcile worker failures outside Kafka callbacks and budget transactional checks.
+- Clarify isolated replay with rotated credentials, MSK producer settlement and partition ownership, endpoint activation, ClickHouse verifier transport, refresh generations and task dependencies.
 - Record [loopback observations](docs/testing/example-checks.md#runtime-metric-probe). Keep cloud qualification and implementation approval outstanding. Use pull requests for all repository changes.
 
 ## Blueprint v3.1 · technical review

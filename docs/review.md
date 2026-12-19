@@ -92,6 +92,18 @@ Additional findings from the full review cover the operational steps and ownersh
 | Missing deployment bindings | Supply route roles, scoped keys, verified broker seeds and the [external journal contract](architecture/cdk-contract.md#external-ebs-evidence). Include [evidence costs](sizing/capacity.md#ebs-evidence-journal). | V02, V04, V19 |
 | MSK callback or recovery blocks all progress | [Reconcile assignment events outside callbacks](automation/workflows.md#assignment-reconciliation) and budget transactional writes including ownership checks. | V10, V21, V22 |
 
+## Final review corrections
+
+| Failure | Resolution | Verification |
+| --- | --- | --- |
+| A blocked rollout prevents WAL recovery or forces reuse of revoked credentials | Use [isolated replay permits](automation/protocol.md#isolated-replay-permits) and an approved credential version for the same destination. Keep rollout authority suspended. | V20 |
+| An MSK producer stops awaiting a record after cancellation | Track the final producer callback during drain. Keep unresolved sends visible. | V10, V12 |
+| Per-record reads overload the fleet control record | Authenticate the local session and bind claims and settlements to partition ownership. Exercise the [disposition budget](sizing/capacity.md#synchronous-disposition-budget). | V10, V21 |
+| Deployment inputs leave endpoint ownership or identity ambiguous | Separate dispatcher and worker inputs, resolve and verify [external evidence endpoints](architecture/cdk-contract.md#external-ebs-evidence) before activation and separate native TLS writers from the HTTPS verifier. | V02, V19 |
+| Configuration-only refresh and long SSM identifiers lack deterministic bindings | Record the template generation separately from the pending release. Persist the bounded command comment alongside full identifiers. | V13, V16 |
+
+T24 owns the retention watchdog and T47 wires its triggers. T22 requires T44 and T37 requires T23. The [scenarios](testing/scenarios.md) describe acceptance criteria for future implementation.
+
 ## Approval boundary
 
 Read the [checks performed](testing/example-checks.md) separately from the [qualification scenarios](testing/scenarios.md). This pull request changes the blueprint. It grants no deployment authority and assigns no implementation issue. A workflow cannot convert a missing observation or an unavailable capability into a successful result. Record the approved specification commit before creating the issues.

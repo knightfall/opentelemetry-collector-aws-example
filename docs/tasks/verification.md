@@ -80,7 +80,7 @@ Proposed issues for owner review. Each task inherits the shared completion crite
 
 **Test Kafka offset and replica failure paths** · [Focused instructions](T37.md)
 
-- **Prerequisites** — [T22](data-plane.md#t22), [T34](verification.md#t34)
+- **Prerequisites** — [T22](data-plane.md#t22), [T23](operations.md#t23), [T34](verification.md#t34)
 - **Requirements** — [R11](../requirements/traceability.md#r11), [R19](../requirements/traceability.md#r19)
 - **Contracts** — [durability](../specifications/durability.md), [strategy](../testing/strategy.md)
 - **Verification** — [V07](../testing/scenarios.md#v07-destination-switches-and-backlog), [V10](../testing/scenarios.md#v10-kafka-durability-and-isolation), [V21](../testing/scenarios.md#v21-live-msk-recovery)
