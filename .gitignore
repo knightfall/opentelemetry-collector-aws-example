@@ -7,3 +7,6 @@ cdk.context.json
 *.log
 .env
 .env.*
+
+.local/
+reports/

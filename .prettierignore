@@ -1,0 +1,16 @@
+node_modules/
+dist/
+coverage/
+.local/
+reports/
+cdk.out/
+**/vendor/
+**/generated/
+package-lock.json
+# Preserve byte-locked documentation fixtures, runtime templates and signatures.
+*.md
+*.yaml
+*.yml
+*.jsonl
+**/fixtures/**
+**/locks/**

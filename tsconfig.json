@@ -15,5 +15,14 @@
     "skipLibCheck": true,
     "noEmitOnError": true
   },
-  "include": ["lib/**/*.ts", "bin/**/*.ts", "tests/**/*.ts"]
+  "include": [
+    "lib/**/*.ts",
+    "bin/**/*.ts",
+    "tools/**/*.ts",
+    "automation/**/*.ts",
+    "collector/**/*.ts",
+    "examples/**/*.ts",
+    "scripts/**/*.ts",
+    "tests/**/*.ts"
+  ]
 }

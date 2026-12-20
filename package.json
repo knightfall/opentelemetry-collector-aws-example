@@ -18,17 +18,26 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test:unit": "vitest run tests/unit",
-    "synth": "cdk synth --strict --no-lookups --quiet"
+    "synth": "cdk synth --strict --no-lookups --quiet",
+    "lint": "node tools/lint.mjs && npm run lint:shell",
+    "lint:shell": "node --import tsx tools/shellcheck.ts",
+    "format:check": "prettier --check .",
+    "test:quality": "vitest run --dir tests/quality --maxWorkers=1"
   },
   "dependencies": {
     "aws-cdk-lib": "2.279.0",
     "constructs": "10.8.1"
   },
   "devDependencies": {
+    "@eslint/js": "10.0.1",
     "@types/node": "24.19.5",
     "aws-cdk": "2.1151.0",
+    "eslint": "10.17.0",
+    "eslint-plugin-awscdk": "4.4.7",
+    "prettier": "3.10.3",
     "tsx": "4.23.16",
     "typescript": "6.0.3",
+    "typescript-eslint": "8.76.0",
     "vitest": "5.1.2"
   }
 }
