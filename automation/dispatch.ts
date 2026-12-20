@@ -25,6 +25,20 @@ import { active, guardLeases } from './leases.js';
 import { put, required, check, type Store } from './store.js';
 
 export type Target = Pick<WorkRow, 'functionArn' | 'executionName' | 'payload'>;
+export const dispatchGraceSeconds = 15;
+function immutableWork({
+  phase: _phase,
+  updatedAt: _at,
+  progress: _progress,
+  executionArn: _arn,
+  outcome: _outcome,
+  ...dispatch
+}: WorkRow) {
+  return dispatch;
+}
+export function sameDispatch(first: WorkRow, second: WorkRow) {
+  return isDeepStrictEqual(immutableWork(first), immutableWork(second));
+}
 export type Dispatch = Account & {
   partition: string;
   db: Store;
@@ -128,12 +142,7 @@ export async function startPrepared(d: Dispatch, ref: WorkRef, now: number): Pro
   const executionArn = await d.start(exact);
   for (let i = 0; i < 3; i++) {
     const row = await required<WorkRow>(d.db, key);
-    requireEvidence(
-      row.value.payload === exact.payload &&
-        row.value.executionName === exact.executionName &&
-        row.value.functionArn === exact.functionArn,
-      'WORK_CHANGED',
-    );
+    requireEvidence(sameDispatch(work, row.value), 'WORK_CHANGED');
     if (row.value.executionArn) {
       requireEvidence(row.value.executionArn === executionArn, 'EXECUTION_CONFLICT');
       return executionArn;

@@ -7,7 +7,14 @@ import {
 } from '@aws-sdk/client-auto-scaling';
 import { DescribeInstancesCommand } from '@aws-sdk/client-ec2';
 import { fleet, group, groupName } from './admission.js';
-import { bounded, env, invokeControl, serviceStatus, type Scope } from './aws.js';
+import {
+  bounded,
+  env,
+  findNamedExecution,
+  invokeControl,
+  serviceStatus,
+  type Scope,
+} from './aws.js';
 import { compute, describeVolume, tag } from './compute.js';
 import { instanceId, requireEvidence, type Role } from './contracts.js';
 import { hookNames, type HookSelector } from './hooks.js';
@@ -30,6 +37,7 @@ export type WatchServices = {
       | { kind: 'heartbeat'; deploymentId: string; attemptId: string },
   ) => Promise<unknown>;
   status: (arn: string, target: WorkRow) => Promise<string>;
+  lookup: (target: WorkRow) => Promise<string | undefined>;
   detached: (volume: string) => Promise<boolean>;
   suspend: (role: Role) => Promise<void>;
 };
@@ -144,6 +152,7 @@ export function watchServices(s: Scope): WatchServices {
   return {
     inventory: (role, known) => inventory(s, role, known),
     status: (arn, target) => serviceStatus(s, arn, target),
+    lookup: (target) => findNamedExecution(s, target),
     action: (request) => invokeControl(s, 'hook', request),
     async detached(volume) {
       const v = await describeVolume(s, volume);

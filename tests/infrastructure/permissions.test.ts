@@ -415,3 +415,36 @@ it.each(['ebs', 'msk'] as const)(
     }
   },
 );
+
+it.each(['ebs', 'msk'] as const)(
+  'limits %s named execution discovery to each observer and its exact functions',
+  (mode) => {
+    const { grants, roles: all } = roles(syntheticEnvironment(mode));
+    const lifecycle = ['drainCollector', 'refreshCollectors'];
+    for (const { Properties: role } of all) {
+      const name = role.RoleName.replace(/^otel-example-/, '');
+      const targets =
+        name === 'retention-watchdog'
+          ? lifecycle
+          : name === 'reconciler'
+            ? [
+                ...lifecycle,
+                'deployConfiguration',
+                'updateCollectors',
+                ...(mode === 'ebs' ? ['recoverWalVolume', 'expandWalVolume'] : []),
+              ]
+            : [];
+      const resources = grants(name, 'lambda:ListDurableExecutionsByFunction').flatMap(
+        (row) => row.Resource,
+      );
+      expect(resources.sort()).toEqual(
+        targets
+          .map(
+            (workflow) =>
+              'arn:aws:lambda:ap-southeast-2:111122223333:function:otel-example-' + workflow,
+          )
+          .sort(),
+      );
+    }
+  },
+);

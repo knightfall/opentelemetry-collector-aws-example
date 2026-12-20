@@ -18,7 +18,14 @@ import {
   type OperationRow,
   type WorkRow,
 } from './contracts.js';
-import { functionArn, reference, resumeHandoff, startPrepared, type Dispatch } from './dispatch.js';
+import {
+  dispatchGraceSeconds,
+  functionArn,
+  reference,
+  resumeHandoff,
+  startPrepared,
+  type Dispatch,
+} from './dispatch.js';
 import { hookKey, hookTiming, type Hook } from './hooks.js';
 import type { Lock } from './leases.js';
 import { check, put, required, type Change, type Present, type Store } from './store.js';
@@ -254,7 +261,7 @@ async function observe(
       'UNRESOLVED_INVOCATION',
     );
     // Give a new in-flight dispatcher a chance to save its receipt.
-    if (api.now() - initial.updatedAt >= 15) {
+    if (api.now() - initial.updatedAt >= dispatchGraceSeconds) {
       await verifyRetry(s, db, initial, api);
       if (initial.input.kind === 'deploy')
         await rejoinDeployment(s, api, initial, initial.input.request);

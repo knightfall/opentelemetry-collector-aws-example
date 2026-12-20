@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
-import { canonical, hash, type Role } from '../../automation/contracts.js';
-import { accept } from '../../automation/dispatch.js';
+import { canonical, hash, workKey, type Role, type WorkRow } from '../../automation/contracts.js';
+import { accept, reference, type Target } from '../../automation/dispatch.js';
 import { decisionKey, hookKey, initialHook, type Hook } from '../../automation/hooks.js';
 import type { FleetView, WatchServices } from '../../automation/monitor-fleet.js';
 import { watch } from '../../automation/retention-watchdog.js';
@@ -33,6 +33,9 @@ function fixture() {
     },
     async status() {
       return 'RUNNING';
+    },
+    async lookup() {
+      return undefined;
     },
     async detached() {
       return true;
@@ -274,3 +277,75 @@ it('does not let a successful heartbeat mask a failed drain execution', async ()
     reasonCode: 'UNVERIFIED_HOOK_RESULT',
   });
 });
+
+for (const transition of ['launch', 'terminate'] as const) {
+  it.each([
+    'in-flight',
+    'lost',
+    'conflict',
+    'stale-target',
+    'raced',
+    'missing',
+    'different-arn',
+    'raced-write',
+  ] as const)(
+    'keeps the original ' + transition + ' wait while reconciling a named dispatch (%s)',
+    async (fault) => {
+      const { db, dispatch, aws, ingress, actions } = fixture();
+      const record = initialHook({ ...selector, transition }, 'attempt', 870);
+      await db.seed(hookKey(record), record);
+      ingress.states.set(id, transition === 'launch' ? 'Pending:Wait' : 'Terminating:Wait');
+      const ref = reference(op('attempt'));
+      const request = { instanceId: id, role: 'ingress' as const, hookAttempt: 'attempt' };
+      let reads = 0;
+      const send = async (target: Target) => {
+        const arn = await dispatch.start(target);
+        const row = await db.get<WorkRow>(workKey(ref));
+        if (fault === 'stale-target')
+          await db.seed(row.key, { ...row.value, executionName: 'wrong' });
+        aws.lookup = async (dispatched) => {
+          expect(dispatched.executionName).toBe(target.executionName);
+          const acknowledged = { ...row.value, executionArn: arn, phase: 'DISPATCHED' };
+          if (fault === 'raced' || fault === 'different-arn') await db.seed(row.key, acknowledged);
+          if (fault === 'different-arn') return arn + '-other';
+          if (fault === 'raced-write') {
+            const write = db.write.bind(db);
+            db.write = async (changes) => {
+              if (changes.some((c) => c.before.key.sk === 'BLOCK')) {
+                db.write = write;
+                await db.seed(row.key, acknowledged);
+              }
+              await write(changes);
+            };
+          }
+          if (fault === 'conflict') return arn.replace('otel-example-', 'otel-other-');
+          return fault === 'lost' ? arn : undefined;
+        };
+        aws.status = async (observed) => {
+          expect(observed).toBe(arn);
+          reads++;
+          return 'RUNNING';
+        };
+        const early = fault === 'in-flight' || fault === 'stale-target';
+        const report = await watch(s, db, aws, early ? 901 : 916);
+        const blocked = ['conflict', 'missing', 'stale-target', 'different-arn'].includes(fault);
+        expect(report.HookIncidents).toBe(blocked ? 1 : 0);
+        expect((await db.get(key('BLOCK'))).value !== undefined).toBe(blocked);
+        expect(actions).toEqual([{ kind: 'heartbeat', deploymentId: s.id, attemptId: 'attempt' }]);
+        expect(reads).toBe(fault === 'lost' || fault === 'raced' ? 1 : 0);
+        expect((await db.get<Hook>(hookKey(record))).value?.verified).toBeUndefined();
+        if (fault === 'stale-target') await db.seed(row.key, row.value!);
+        return arn;
+      };
+      await accept(
+        { ...dispatch, start: send },
+        ref,
+        transition === 'launch' ? 'refreshCollectors' : 'drainCollector',
+        transition === 'launch'
+          ? { ...request, kind: 'launch' }
+          : { ...request, kind: 'drain', parked: [] },
+        900,
+      );
+    },
+  );
+}

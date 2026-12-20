@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { StartPermit, Slot } from '../scripts/ubuntu/contract.js';
 import { roles } from './admission.js';
 import {
@@ -17,6 +18,7 @@ import {
   hash,
   identifier,
   instanceId,
+  nameFor,
   operationKey,
   requireEvidence,
   workKey,
@@ -24,7 +26,7 @@ import {
   type OperationRow,
   type WorkRow,
 } from './contracts.js';
-import { functionArn, reference } from './dispatch.js';
+import { dispatchGraceSeconds, functionArn, reference, sameDispatch } from './dispatch.js';
 import type { DrainReceipt } from './drainCollector.js';
 import type { WalRecord } from './growth.js';
 import {
@@ -200,6 +202,11 @@ async function reconcileHook(
   requireEvidence(
     w.workflow === workflow &&
       w.functionArn === functionArn(s, s.id, workflow) &&
+      w.executionName === nameFor(s, workflow, ref) &&
+      w.payload === JSON.stringify(ref) &&
+      !w.parent &&
+      w.deploymentId === s.id &&
+      w.attempt === ref.attempt &&
       w.operationId === h.attemptId &&
       w.workId === 'root' &&
       (input.kind === 'launch' || input.kind === 'drain') &&
@@ -207,12 +214,58 @@ async function reconcileHook(
       input.instanceId === id &&
       input.hookAttempt === h.attemptId &&
       input.role === h.role &&
+      op.value.deploymentId === s.id &&
+      op.value.attempt === ref.attempt &&
       op.value.operationId === h.attemptId &&
-      w.executionArn &&
-      matchesExecution(w, w.executionArn),
+      isDeepStrictEqual(input, op.value.request) &&
+      w.deadline === op.value.deadline,
     'HOOK_WORKER_IDENTITY',
   );
-  const status = await aws.status(w.executionArn, w);
+  let executionArn = w.executionArn;
+  if (!executionArn) {
+    requireEvidence(
+      h.phase === 'WAITING' &&
+        op.value.phase === 'RUNNING' &&
+        w.phase === 'PREPARED' &&
+        w.updatedAt === op.value.startedAt &&
+        w.updatedAt >= h.startedAt &&
+        w.updatedAt <= now + 5 &&
+        w.deadline > now,
+      'HOOK_WORKER_IDENTITY',
+    );
+    if (now - w.updatedAt < dispatchGraceSeconds) return;
+    // Invoke can return while discovery is in flight. Re-read the receipt and
+    // never turn an old PREPARED snapshot into a permanent deployment incident.
+    const candidate = await aws.lookup(w);
+    const current = await required<WorkRow>(db, worker.key);
+    const acknowledged = current.value.executionArn;
+    requireEvidence(
+      sameDispatch(w, current.value) && (!candidate || !acknowledged || acknowledged === candidate),
+      'HOOK_WORKER_IDENTITY',
+    );
+    executionArn = acknowledged ?? candidate;
+    if (!executionArn) {
+      try {
+        await fence(
+          db,
+          s.id,
+          {
+            at: now,
+            instanceId: id,
+            operationId: h.attemptId,
+            reasonCode: 'HOOK_DISPATCH_UNKNOWN',
+          },
+          [check(op), check(worker)],
+        );
+        report.HookIncidents++;
+      } catch (error) {
+        if (!(error instanceof Blocked && error.code === 'CONFLICT')) throw error;
+      }
+      return;
+    }
+  }
+  requireEvidence(matchesExecution(w, executionArn), 'HOOK_WORKER_IDENTITY');
+  const status = await aws.status(executionArn, w);
   if (status === 'RUNNING') {
     requireEvidence(
       (op.value.phase === 'RUNNING' || op.value.phase === 'SUCCEEDED') &&
