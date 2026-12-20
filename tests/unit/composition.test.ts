@@ -1,6 +1,6 @@
-import { App, Stack, Stage, aws_ec2 as ec2 } from 'aws-cdk-lib';
+import { App, Stage } from 'aws-cdk-lib';
 import { describe, expect, it } from 'vitest';
-import { exampleEnvironment } from '../../bin/fixtures.js';
+import { syntheticEnvironment } from '../infrastructure/synthetic.js';
 import { createCollectorStacks, type Environment } from '../../lib/index.js';
 
 const dependencies = {
@@ -11,27 +11,6 @@ const dependencies = {
   Monitoring: ['Collector'],
   Automation: ['Collector', 'Monitoring', 'Networking', 'Permissions', 'Storage'],
 };
-
-function suppliedVpc(env: Environment['env']): Extract<Environment['network'], { kind: 'import' }> {
-  // Model a caller-owned VPC without adding its stack to the assembly under test.
-  const owner = new Stack(new App({ autoSynth: false }), 'Owner', { env });
-  const vpc = ec2.Vpc.fromVpcAttributes(owner, 'Vpc', {
-    vpcId: 'vpc-0123456789abcdef0',
-    availabilityZones: ['ap-southeast-2a', 'ap-southeast-2b', 'ap-southeast-2c'],
-  });
-  const subnet = (zone: string, id: number) =>
-    ec2.Subnet.fromSubnetAttributes(owner, 'Subnet' + id, {
-      availabilityZone: env.region + zone,
-      subnetId: 'subnet-' + String(id).padStart(17, '0'),
-      routeTableId: 'rtb-' + String(id).padStart(17, '0'),
-    });
-  return {
-    kind: 'import',
-    vpc,
-    app: [subnet('a', 1), subnet('b', 2), subnet('c', 3)],
-    broker: [subnet('a', 4), subnet('b', 5), subnet('c', 6)],
-  };
-}
 
 function synthesize(props: Environment) {
   const app = new App({ autoSynth: false, analyticsReporting: false });
@@ -44,7 +23,9 @@ function synthesize(props: Environment) {
     const stack = app.node.findChild('Example' + name);
     expect(Object.values(stacks)).toContain(stack);
     const artifact = assembly.getStackByName('Example' + name);
-    expect(artifact.template.Resources ?? {}).toEqual({});
+    expect(Object.keys(artifact.template.Resources ?? {}).length > 0).toBe(
+      ['Networking', 'Storage'].includes(name),
+    );
     expect(
       artifact.dependencies
         .filter((dep) => dep.id.startsWith('Example') && !dep.id.endsWith('.assets'))
@@ -56,15 +37,17 @@ function synthesize(props: Environment) {
     expect(stack.account).toBe(props.env.account);
     expect(stack.region).toBe(props.env.region);
   }
-  return { outputs, templates: assembly.stacks.map((stack) => [stack.stackName, stack.template]) };
+  return {
+    outputs,
+    templates: assembly.stacks.map((stack) => [stack.stackName, stack.template]),
+  };
 }
 
 describe.each(['ebs', 'msk'] as const)('%s foundations', (durability) => {
-  it.each(['create', 'import'])(
+  it.each(['create', 'import'] as const)(
     'synthesizes the same six boundaries twice with %s networking',
     (kind) => {
-      const props = exampleEnvironment(durability);
-      if (kind === 'import') props.network = suppliedVpc(props.env);
+      const props = syntheticEnvironment(durability, kind);
       const first = synthesize(props);
       expect(synthesize(props).templates).toEqual(first.templates);
       expect(first.outputs).toMatchObject({
@@ -103,9 +86,9 @@ describe.each(['ebs', 'msk'] as const)('%s foundations', (durability) => {
 
 it('composes multiple deployments in a caller-owned Stage without synthesizing it early', () => {
   const stage = new Stage(new App({ autoSynth: false }), 'Existing');
-  const first = createCollectorStacks(stage, 'First', exampleEnvironment());
+  const first = createCollectorStacks(stage, 'First', syntheticEnvironment());
   const second = createCollectorStacks(stage, 'Second', {
-    ...exampleEnvironment(),
+    ...syntheticEnvironment(),
     deploymentId: 'other',
   });
   expect(first.networking).not.toBe(second.networking);

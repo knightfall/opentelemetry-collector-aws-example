@@ -1,6 +1,8 @@
-import { Stack } from 'aws-cdk-lib';
+import { storageResources } from './storage.js';
+import { Stack, Tags } from 'aws-cdk-lib';
 import type { Construct } from 'constructs';
 import type { CollectorStacks, Environment } from '../types.js';
+import { networkingResources, NetworkingStack } from './networking.js';
 import { operationalOutputs } from './outputs.js';
 
 /** Add the six deployment boundaries to the caller's App or Stage. The caller owns synthesis. */
@@ -11,7 +13,7 @@ export function createCollectorStacks(
 ): CollectorStacks {
   const { env } = props;
   const outputs = operationalOutputs(props);
-  const networking = new Stack(scope, id + 'Networking', {
+  const networking = new NetworkingStack(scope, id + 'Networking', {
     description: 'OpenTelemetry Collector - Networking',
     env,
   });
@@ -37,7 +39,11 @@ export function createCollectorStacks(
     env,
   });
 
-  // Keep deployment order explicit even while the stacks have no cross-stack references.
+  // Tag every owned, taggable resource for scoped inventory. The external VPC remains untouched.
+  for (const stack of [networking, storage, permissions, collector, monitoring, automation])
+    Tags.of(stack).add('DeploymentId', props.deploymentId);
+
+  // Preserve deployment order even when a caller supplies resolved network identifiers.
   storage.addStackDependency(networking);
   permissions.addStackDependency(storage);
   collector.addStackDependency(networking);
@@ -50,5 +56,7 @@ export function createCollectorStacks(
   automation.addStackDependency(collector);
   automation.addStackDependency(monitoring);
 
+  const network = networkingResources(networking, props);
+  storageResources(storage, props, network);
   return { networking, storage, permissions, collector, monitoring, automation, outputs };
 }

@@ -28,3 +28,4 @@ export {
   releasePreview,
   type ReleaseOverrides,
 } from './configuration/context.js';
+export { validateTopicReadback, type TopicReadback } from './constructs/msk.js';

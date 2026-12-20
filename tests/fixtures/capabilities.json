@@ -1,0 +1,24 @@
+{
+  "aws": {
+    "version": "1.0.1332",
+    "operations": {
+      "cloudwatch.publish-and-read": "verified",
+      "dynamodb.conditional-lock": "verified",
+      "ec2.modify-and-observe-volume": "verified",
+      "s3.versioned-read-and-missing-key": "verified",
+      "secretsmanager.read-previous-version": "verified",
+      "ssm.read-previous-version": "verified"
+    }
+  },
+  "ministack": {
+    "version": "1.6.3",
+    "operations": {
+      "cloudwatch.publish-and-read": "verified",
+      "dynamodb.conditional-lock": "verified",
+      "ec2.modify-and-observe-volume": "verified",
+      "s3.versioned-read-and-missing-key": "verified",
+      "secretsmanager.read-previous-version": "verified",
+      "ssm.read-previous-version": "verified"
+    }
+  }
+}

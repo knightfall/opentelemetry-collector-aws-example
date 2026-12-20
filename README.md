@@ -21,12 +21,15 @@ Use Node.js 24 from [.nvmrc](.nvmrc). Install the locked dependencies, then run 
 npm ci --ignore-scripts --no-audit --no-fund
 npm run typecheck
 npm run build
-npm run test:unit
+npm run docs:validate
+npm run test:offline
 npm run cdk:nag
 AWS_EC2_METADATA_DISABLED=true npm run synth:matrix
 ```
 
-The first command that synthesizes the app uses EBS. Each run writes six **empty** stack templates to `cdk.out/`. The example acknowledges only the empty-template warning (`CloudFormation-Validate::F0001`) on stacks with no resources. Do not deploy these templates. The returned names and ARNs describe planned resources. They do not point to running services.
+The first command that synthesizes the app uses EBS. Networking and Storage now contain resources. Permissions, Collector, Monitoring and Automation remain empty boundaries. Each run writes six templates to `cdk.out/`. The example acknowledges only the empty-template warning (`CloudFormation-Validate::F0001`) on stacks with no resources. Do not deploy these templates. The returned names and ARNs describe planned resources. They do not point to running services.
+
+Run `bash docker/offline.sh` to exercise the offline suites, CDK Nag and the four synthesis profiles in a container with networking disabled. See the [AWS Emulator and MiniStack setup](docs/implementation/emulators.md) for separate loopback-only API checks.
 
 To compose the same boundaries in an existing CDK app, pass your app or stage and [resolved settings](lib/types.ts) to [`createCollectorStacks`](lib/index.ts). Importing the package leaves the caller in charge of app creation and synthesis. The [example entry point](bin/example.ts) uses [synthetic fixtures](bin/fixtures.ts). The [tests](tests/unit/composition.test.ts) cover both network ownership options.
 
@@ -67,7 +70,7 @@ The design targets 24 hours of downstream unavailability at **measured** load. D
 
 Read the [technical review and verification gates](docs/review.md). The critical cases include ClickHouse TLS and schema fidelity, recovery from a second crash, invalid Kafka routing metadata and simultaneous rollout or restart. A release must demonstrate the applicable fault tests before claiming the durability target.
 
-[PR #1](https://github.com/knightfall/opentelemetry-collector-aws-example/pull/1) established [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6) as the approved baseline. Follow the [issue index](docs/tasks/README.md#issue-index) in dependency order. [T01](https://github.com/knightfall/opentelemetry-collector-aws-example/issues/2) covers package setup and stack composition. The [input resolver](lib/configuration/resolve.ts), [capacity model](lib/configuration/capacity.ts) and [CDK Nag checks](lib/compliance/index.ts) run offline. Resource provisioning and delivery tests remain separate tasks.
+[PR #1](https://github.com/knightfall/opentelemetry-collector-aws-example/pull/1) established [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6) as the approved baseline. Follow the [issue index](docs/tasks/README.md#issue-index) in dependency order. [T01](https://github.com/knightfall/opentelemetry-collector-aws-example/issues/2) covers package setup and stack composition. The [input resolver](lib/configuration/resolve.ts), [capacity model](lib/configuration/capacity.ts) and [CDK Nag checks](lib/compliance/index.ts) run offline. The [emulator profiles](docs/implementation/emulators.md) use temporary local state. Runtime delivery, host and live qualification work remains separately tracked.
 
 The [validation record](docs/testing/example-checks.md) covers the blueprint examples. Live AWS tests require separate authorization and cost controls.
 
