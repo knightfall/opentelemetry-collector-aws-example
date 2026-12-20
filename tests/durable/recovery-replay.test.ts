@@ -55,6 +55,7 @@ import { parseManifest } from '../../lib/releases/manifest.js';
 import { stageRelease, type ObjectStore } from '../../lib/releases/publish.js';
 import type {
   HostInspection,
+  HostPolicy,
   MountReceipt,
   ReaderEvidence,
   Recovery,
@@ -1160,6 +1161,138 @@ function onClaim(t: Awaited<ReturnType<typeof fixture>>, after: () => Promise<vo
   };
 }
 
+function onLaunchPhase(
+  t: Awaited<ReturnType<typeof fixture>>,
+  phase: 'PREPARED' | 'ISSUING',
+  after: () => Promise<void>,
+) {
+  const { db } = t;
+  const write = db.write.bind(db);
+  db.write = async (changes) => {
+    await write(changes);
+    if (
+      changes.some((c) => {
+        const action = c.after as { verb?: string; phase?: string } | undefined;
+        return action?.verb === 'run-recovery' && action.phase === phase;
+      })
+    ) {
+      db.write = write;
+      await after();
+    }
+  };
+}
+
+async function changeReplayPolicy(
+  t: Awaited<ReturnType<typeof fixture>>,
+  fault: 'short expiry' | 'different AMI' | 'missing policy',
+) {
+  const key = deployment(example.id, 'HOST_POLICY#wal-replay');
+  const row = await t.db.get<HostPolicy>(key);
+  if (fault === 'missing policy') return t.db.write([{ before: row, after: null }]);
+  const policy = row.value!;
+  if (fault === 'different AMI')
+    return t.db.seed(key, { ...policy, amiId: 'ami-22222222222222222' });
+  // Match the wall-clock guard to the harness clock. This proof is still
+  // current but cannot cover the 60-second worker authorization margin.
+  const wall = Date.now;
+  const offset = wall() - t.now() * 1000;
+  vi.spyOn(Date, 'now').mockImplementation(() => wall() - offset);
+  const inventory = deployment(example.id, 'INVENTORY');
+  const installed = (await t.db.get<{ policies: HostPolicy[] }>(inventory)).value!;
+  const shortened = {
+    ...policy,
+    runtimeProof: { ...policy.runtimeProof!, expiresAt: t.now() + 30 },
+  };
+  await t.db.seed(inventory, {
+    ...installed,
+    policies: installed.policies.map((p) => (p.role === 'wal-replay' ? shortened : p)),
+  });
+  await t.db.seed(key, shortened);
+}
+
+it.each([
+  'short expiry',
+  'different AMI',
+  'missing policy',
+  'historical binary',
+  'historical release',
+] as const)(
+  'rejects a replay runtime mismatch before acquiring the source lease for %s',
+  async (fault) => {
+    const t = await fixture();
+    const source = deployment(example.id, 'WAL#' + volumeId);
+    if (fault === 'historical binary' || fault === 'historical release')
+      await t.db.seed(source, {
+        ...(await t.db.get<object>(source)).value,
+        [fault === 'historical binary' ? 'binaryDigest' : 'releaseDigest']: hash('old'),
+      });
+    else await changeReplayPolicy(t, fault);
+    const baseline = await t.db.get(source);
+    expect(await t.invoke()).toMatchObject({
+      status: 'BLOCKED',
+      reasonCode: 'RUNTIME_NOT_APPROVED',
+    });
+    expect(t.effects).toEqual([]);
+    expect(await t.db.get(source)).toEqual(baseline);
+    expect((await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value).toBeUndefined();
+    expect((await t.db.get(operation(t.ref, 'QUARANTINE'))).value).toBeUndefined();
+    expect((await t.db.get(operation(t.ref, 'PREFLIGHT_REJECTED'))).value).toMatchObject({
+      volumeId,
+      sourceStamp: baseline.stamp,
+      reasonCode: 'RUNTIME_NOT_APPROVED',
+    });
+  },
+  30000,
+);
+
+it.each(['claimed', 'PREPARED', 'ISSUING'] as const)(
+  'withdraws a replay runtime rejection only for a provably unissued worker at %s',
+  async (phase) => {
+    const t = await fixture();
+    const source = deployment(example.id, 'WAL#' + volumeId);
+    const lock = deployment(example.id, 'LOCK#WAL#' + volumeId);
+    const baseline = await t.db.get(source);
+    const drift = () =>
+      changeReplayPolicy(t, phase === 'claimed' ? 'different AMI' : 'short expiry');
+    if (phase === 'claimed') onClaim(t, drift);
+    else onLaunchPhase(t, phase, drift);
+    expect(await t.invoke()).toMatchObject({
+      status: 'BLOCKED',
+      reasonCode: 'RUNTIME_NOT_APPROVED',
+    });
+    const rejection = (await t.db.get(operation(t.ref, 'PREFLIGHT_REJECTED'))).value;
+    const current = (await t.db.get(source)).value;
+    if (phase === 'ISSUING') {
+      expect(t.effects).toEqual(['launch']);
+      expect(rejection).toBeUndefined();
+      expect(current).toMatchObject({
+        protectedBy: t.ref.operationId,
+        disposition: 'RETAINED',
+        recoveryStatus: 'QUARANTINED',
+      });
+      expect((await t.db.get(lock)).value).toMatchObject({ owner: t.ref.operationId });
+      return;
+    }
+    expect(t.effects).toEqual([]);
+    expect(current).toEqual(baseline.value);
+    expect((await t.db.get<{ owner?: string }>(lock)).value?.owner).toBeUndefined();
+    expect((await t.db.get(operation(t.ref, 'QUARANTINE'))).value).toBeUndefined();
+    expect(rejection).toMatchObject({
+      volumeId,
+      sourceStamp: baseline.stamp,
+      reasonCode: 'RUNTIME_NOT_APPROVED',
+    });
+    if (phase === 'PREPARED')
+      expect((await t.db.list(operation(t.ref, '').pk, 'ACTION#')).map((r) => r.value)).toEqual([
+        expect.objectContaining({
+          phase: 'FAILED',
+          result: { unissued: true, code: 'RUNTIME_NOT_APPROVED' },
+        }),
+      ]);
+  },
+  30000,
+);
+
 it.each(['before-claim', 'at-launch', 'reserved'] as const)(
   'allows a separately approved retry after template rejection %s',
   async (fault) => {
@@ -1173,21 +1306,7 @@ it.each(['before-claim', 'at-launch', 'reserved'] as const)(
       db.seed(key, { ...inventory, replay: { templateId: template, version: 4, generation: 9 } });
     if (fault === 'before-claim') await drift();
     else if (fault === 'at-launch') onClaim(t, drift);
-    else {
-      const write = db.write.bind(db);
-      db.write = async (changes) => {
-        await write(changes);
-        if (
-          changes.some((c) => {
-            const action = c.after as { verb?: string; phase?: string } | undefined;
-            return action?.verb === 'run-recovery' && action.phase === 'PREPARED';
-          })
-        ) {
-          db.write = write;
-          await drift();
-        }
-      };
-    }
+    else onLaunchPhase(t, 'PREPARED', drift);
     expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
     expect(t.effects).toEqual([]);
     expect((await db.get(source)).value).toEqual(baseline);

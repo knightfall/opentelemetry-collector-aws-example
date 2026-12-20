@@ -19,7 +19,7 @@ import { actionKey, cancelPrepared, type Action } from './intents.js';
 import { active, guardLeases, held } from './leases.js';
 import { targets } from './drain.js';
 import type { RecoveryApproval } from './recovery-approval.js';
-import { replayAuthority, replayRegistration } from './recovery-artifacts.js';
+import { preflightRegistration, replayAuthority } from './recovery-artifacts.js';
 import { sealedHost } from './recovery-evidence.js';
 import { workerTags, type RecoveryLaunch } from './recovery-launch.js';
 import { closedSlots } from './recovery-source.js';
@@ -159,15 +159,9 @@ export async function preflightWorker(w: Run, a: RecoveryApproval): Promise<Pref
     return row;
   });
   try {
-    const plan = await w.read('preflight-template', async () => {
-      const { inventory, generation, replay } = await replayRegistration(w);
-      const ami = inventory.policies.find((p) => p.role === 'wal-replay')?.amiId;
-      requireEvidence(ami, 'RECOVERY_CONFIGURATION');
-      return template(
-        w,
-        { az: source.value.az, keyArn: env('WAL_KEY_ARN') },
-        { ami, generation, templateId: replay.templateId, templateVersion: replay.version },
-      );
+    const plan = await w.read('preflight-template', async (now) => {
+      const approved = await preflightRegistration(w, source.value, a, now);
+      return template(w, { az: source.value.az, keyArn: env('WAL_KEY_ARN') }, approved);
     });
     return { source, plan };
   } catch (error) {
@@ -192,6 +186,7 @@ export async function rejectTemplate(
       'UNSAFE_RECOVERY_GROUP',
       'RECOVERY_INVENTORY_CHANGED',
       'COLLECTOR_NOT_QUALIFIED',
+      'RUNTIME_NOT_APPROVED',
     ].includes(reasonCode)
   )
     return;
