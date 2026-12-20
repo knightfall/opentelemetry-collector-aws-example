@@ -163,6 +163,8 @@ export async function sourceRecord(w: Run, source: Source) {
       s.mappingGeneration === source.mappingGeneration &&
       s.queueGeneration === source.queueGeneration &&
       s.preservationId === source.preservationId &&
+      s.preservationDigest === source.preservationDigest &&
+      s.writerFence === source.writerFence &&
       s.protectedBy === source.protectedBy &&
       s.disposition === source.disposition &&
       s.recoveryStatus === source.recoveryStatus &&

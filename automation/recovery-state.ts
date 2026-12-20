@@ -8,6 +8,7 @@ export type Source = WalRecord & {
   startId: string;
   protectedBy: string;
   preservationId: string;
+  preservationDigest?: string;
   releaseDigest: string;
   binaryDigest: string;
   sourceSize: number;

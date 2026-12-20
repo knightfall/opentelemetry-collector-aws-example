@@ -153,11 +153,50 @@ async function departed(w: Run, s: WalRecord) {
   );
   return [check(hook), ...(await closedSlots(w, s.owner))];
 }
-async function computeStopped(w: Run, s: WalRecord, attached: boolean) {
-  const [out, g, isolated] = await Promise.all([
+async function isolatedOwner(w: Run, s: WalRecord) {
+  const [g, isolated] = await Promise.all([group(w.s, 'ingress'), targets(w.s, s.owner, false)]);
+  requireEvidence(
+    g.Instances && isolated && !g.Instances.some((m) => m.InstanceId === s.owner),
+    'WRITER_NOT_FENCED',
+  );
+}
+async function computeStopped(
+  w: Run,
+  s: WalRecord,
+  attached: boolean,
+  now: number,
+): Promise<Change[]> {
+  if (!attached) {
+    const receipt = await w.db.get<{
+      deploymentId: string;
+      account: string;
+      region: string;
+      instanceId: string;
+      role: string;
+      state: string;
+      observedAt: number;
+    }>(deployment(w.s.id, 'TERMINATED#' + s.owner));
+    const r = receipt.value;
+    if (r) {
+      requireEvidence(
+        r.deploymentId === w.s.id &&
+          r.account === w.s.account &&
+          r.region === w.s.region &&
+          r.instanceId === s.owner &&
+          r.role === 'ingress' &&
+          r.state === 'terminated' &&
+          Number.isSafeInteger(r.observedAt) &&
+          r.observedAt >= s.attachedAt &&
+          r.observedAt <= now,
+        'WRITER_NOT_FENCED',
+      );
+      await isolatedOwner(w, s);
+      return [check(receipt)];
+    }
+  }
+  const [out] = await Promise.all([
     compute(w.s).send(new DescribeInstancesCommand({ InstanceIds: [s.owner] }), bounded()),
-    group(w.s, 'ingress'),
-    targets(w.s, s.owner, false),
+    isolatedOwner(w, s),
   ]);
   const reservation = out.Reservations?.[0],
     node = reservation?.Instances?.[0];
@@ -172,9 +211,6 @@ async function computeStopped(w: Run, s: WalRecord, attached: boolean) {
       tag(node.Tags, 'DeploymentId') === w.s.id &&
       tag(node.Tags, 'Fleet') === 'ingress' &&
       (node.State?.Name === 'stopped' || node.State?.Name === 'terminated') &&
-      g.Instances &&
-      isolated &&
-      !g.Instances.some((m) => m.InstanceId === s.owner) &&
       mappings &&
       (attached
         ? mappings.length === 1 &&
@@ -184,6 +220,64 @@ async function computeStopped(w: Run, s: WalRecord, attached: boolean) {
         : mappings.length === 0),
     'WRITER_NOT_FENCED',
   );
+  return [];
+}
+// EXIT and STOP are written on opposite sides of the actual process exit.
+// Check both when the slot has already been retired but settlement was interrupted.
+async function verifiedExit(w: Run, s: WalRecord, p: StartPermit, now: number) {
+  const [stop, exit] = await Promise.all([
+    required<{
+      phase: string;
+      unit: string;
+      startId: string;
+      bootId: string;
+      operationId: string;
+      invocationId: string;
+      revision: string;
+      queueGeneration: number;
+      volumeId: string;
+      at: number;
+      gateDigest: string;
+    }>(w.db, deployment(w.s.id, 'STOP#' + s.owner + '#' + p.startId)),
+    required<{
+      operationId: string;
+      startId: string;
+      gateDigest: string;
+      digest: string;
+      at: number;
+    }>(w.db, deployment(w.s.id, 'EXIT#' + s.owner + '#' + p.startId)),
+  ]);
+  const a = stop.value,
+    b = exit.value;
+  requireEvidence(
+    p.state === 'STOPPED' &&
+      p.invocationId &&
+      p.processStart &&
+      a.phase === 'STOP_ALLOWED' &&
+      a.unit === 'collector' &&
+      a.bootId === p.bootId &&
+      a.invocationId === p.invocationId &&
+      a.revision === p.revision &&
+      a.volumeId === s.volumeId &&
+      a.queueGeneration === s.queueGeneration &&
+      a.startId === p.startId &&
+      b.startId === p.startId &&
+      a.operationId &&
+      b.operationId === a.operationId &&
+      hex(b.digest) &&
+      hex(a.gateDigest) &&
+      a.gateDigest === b.gateDigest &&
+      s.attachedAt <= a.at &&
+      a.at <= b.at &&
+      b.at <= now &&
+      (s.disposition === 'OPEN' ||
+        (s.protectedBy === b.operationId &&
+          s.gateDigest === b.gateDigest &&
+          s.lastDispositionAt &&
+          b.at <= s.lastDispositionAt)),
+    'EXIT_UNKNOWN',
+  );
+  return [check(stop), check(exit), ...(await closedSlots(w, s.owner))];
 }
 async function closeCrashSlots(w: Run, s: WalRecord, writer: StartPermit) {
   const changes: Change[] = [];
@@ -278,7 +372,8 @@ export async function prepareSource(
 ): Promise<Protected> {
   requireEvidence(volumeId.safeParse(i.volumeId).success, 'INVALID_VOLUME');
   const crash = review?.writerFence === 'COMPUTE_STOPPED';
-  if (crash) {
+  const preservation = review?.preserveOnly === true;
+  if (crash || preservation) {
     const owner = await w.read(
       'source-owner',
       async () => (await required<WalRecord>(w.db, walKey(w.s.id, i.volumeId))).value.owner,
@@ -317,9 +412,21 @@ export async function prepareSource(
           : s.owner === i.instanceId),
       'UNKNOWN_SOURCE',
     );
+    if (preservation)
+      requireEvidence(
+        i.kind === 'recover' &&
+          !s.snapshotId &&
+          !s.lockExpiresAt &&
+          !s.lastRecovery &&
+          !s.preservationId &&
+          !s.preservationDigest &&
+          !s.recoveryStatus,
+        'PRESERVATION_CONFLICT',
+      );
     requireEvidence(
-      (crash && !s.lastRecovery
-        ? s.disposition === 'OPEN' && !s.protectedBy
+      (crash && !s.lastRecovery && !s.preservationDigest
+        ? (s.disposition === 'OPEN' && !s.protectedBy) ||
+          (preservation && s.disposition === 'PARKED' && s.protectedBy)
         : s.disposition === 'PARKED') &&
         (s.lastRecovery
           ? review &&
@@ -362,13 +469,19 @@ export async function prepareSource(
       releaseDigest: release.candidate.sha256,
       binaryDigest: COLLECTOR_LOCK.binarySha256,
       writerFence: crash ? 'COMPUTE_STOPPED' : 'ORDERLY',
-      ...(review
+      ...(review?.preserveOnly
         ? {
             protectedBy: w.ref.operationId,
-            disposition: 'RETAINED',
-            recoveryStatus: 'RECOVERING' as const,
+            disposition: 'PARKED',
+            preservationDigest: review.evidenceDigest,
           }
-        : {}),
+        : review
+          ? {
+              protectedBy: w.ref.operationId,
+              disposition: 'RETAINED',
+              recoveryStatus: 'RECOVERING' as const,
+            }
+          : {}),
     };
     if (crash) delete source.mount;
     return { before: s, source, attached };
@@ -397,7 +510,8 @@ export async function prepareSource(
     );
     const changes: Change[] = [];
     if (review) changes.push(check(await authorization(w, now, review), now + 60));
-    if (crash && s.lastRecovery) {
+    if (crash || preservation) w.lease('HOST#' + s.owner);
+    if (crash && (s.lastRecovery || before.preservationDigest)) {
       requireEvidence(
         before.writerFence === 'COMPUTE_STOPPED' &&
           p.state === 'STOPPED' &&
@@ -405,15 +519,25 @@ export async function prepareSource(
           s.lockExpiresAt &&
           !attached &&
           !before.mount &&
-          s.journalDigest === review?.evidenceDigest,
+          (s.lastRecovery ? s.journalDigest : before.preservationDigest) ===
+            review?.evidenceDigest &&
+          (s.lastRecovery ||
+            (before.protectedBy === before.preservationId &&
+              before.preservationId !== w.ref.operationId)),
         'UNRESOLVED_RECOVERY',
       );
       changes.push(check(writer));
     } else if (crash) {
-      w.lease('HOST#' + s.owner);
       requireEvidence(
-        before.disposition === 'OPEN' &&
-          !before.protectedBy &&
+        ((before.disposition === 'OPEN' && !before.protectedBy) ||
+          (preservation &&
+            before.disposition === 'PARKED' &&
+            before.protectedBy &&
+            p.state === 'STOPPED' &&
+            before.parked.length &&
+            !before.unmountedAt &&
+            hex(before.gateDigest) &&
+            before.journalDigest === review?.evidenceDigest)) &&
           !before.snapshotId &&
           !before.preservationId &&
           before.mount?.volumeId === s.volumeId &&
@@ -421,8 +545,16 @@ export async function prepareSource(
           before.mount.bootId === p.bootId,
         'CRASH_IDENTITY',
       );
-      await computeStopped(w, s, attached);
-      changes.push(...(await closeCrashSlots(w, s, p)));
+      if (preservation && p.state === 'STOPPED') {
+        if (attached) await computeStopped(w, s, true, now);
+        else await isolatedOwner(w, s);
+        changes.push(check(writer), ...(await verifiedExit(w, before, p, now)));
+      } else {
+        changes.push(
+          ...(await computeStopped(w, s, attached, now)),
+          ...(await closeCrashSlots(w, s, p)),
+        );
+      }
     } else {
       requireEvidence(
         before.disposition === 'PARKED' &&
@@ -441,7 +573,14 @@ export async function prepareSource(
         'ORDERLY_FENCE',
       );
       changes.push(check(writer));
-      if (i.kind === 'recover') {
+      if (preservation) {
+        requireEvidence(
+          !attached && review?.evidenceDigest === before.journalDigest,
+          'PRESERVATION_CONFLICT',
+        );
+        await isolatedOwner(w, s);
+        changes.push(...(await verifiedExit(w, before, p, now)));
+      } else if (i.kind === 'recover') {
         requireEvidence(
           s.snapshotId &&
             s.lockExpiresAt &&
@@ -468,7 +607,7 @@ export async function prepareSource(
   if (attached)
     await detachOriginal(w, s, async (now) => {
       if (i.kind === 'replace-standby') return (await inStandby(w, i, s.az, s.volumeId)).guards;
-      await computeStopped(w, s, true);
+      await computeStopped(w, s, true, now);
       return [
         check(await authorization(w, now, review), now + 60),
         ...(await closedSlots(w, s.owner)),

@@ -756,6 +756,117 @@ async function crash() {
   return { ...t, open };
 }
 
+async function interrupted(state: 'open' | 'parked' | 'lost-host' | 'pending-unmount') {
+  const t = await crash();
+  const { kind: _kind, ...approved } = proof;
+  await t.db.seed(recoveryApprovalKey(example.id, 'approval'), {
+    ...approved,
+    preserveOnly: true,
+    writerFence: state === 'parked' ? 'ORDERLY' : 'COMPUTE_STOPPED',
+  });
+  t.v.State = 'available';
+  t.v.Attachments = [];
+  await t.seed('HOOK#' + instanceId + '#terminate', { verified: false });
+  if (state === 'lost-host') {
+    await t.seed('TERMINATED#' + instanceId, {
+      deploymentId: example.id,
+      account: example.account,
+      region: example.region,
+      instanceId,
+      role: 'ingress',
+      state: 'terminated',
+      observedAt: 540,
+    });
+    return t;
+  }
+  if (state === 'parked') await t.seed('WAL#' + volumeId, wal);
+  if (state === 'pending-unmount') {
+    const { unmountedAt: _at, ...pending } = wal;
+    await t.seed('WAL#' + volumeId, { ...pending, mount: t.open.mount });
+  }
+  const slot = await t.db.get(deployment(example.id, 'SLOT#' + instanceId + '#collector'));
+  const start = await t.db.get(deployment(example.id, 'START#' + instanceId + '#' + writer));
+  await t.db.write([
+    { before: slot, after: null },
+    { before: start, after: { ...(start.value as object), state: 'STOPPED' } },
+  ]);
+  await t.seed('STOP#' + instanceId + '#' + writer, {
+    phase: 'STOP_ALLOWED',
+    unit: 'collector',
+    operationId: protection,
+    startId: writer,
+    bootId,
+    invocationId: 'a'.repeat(32),
+    revision,
+    volumeId,
+    queueGeneration: 1,
+    gateDigest: wal.gateDigest,
+    at: 200,
+  });
+  await t.seed('EXIT#' + instanceId + '#' + writer, {
+    startId: writer,
+    operationId: protection,
+    gateDigest: wal.gateDigest,
+    at: 280,
+    digest: hash('exit'),
+  });
+  return t;
+}
+
+it.each(['open', 'parked', 'lost-host', 'pending-unmount'] as const)(
+  'can separately approve preservation after a confirmed interruption (%s) without replay',
+  async (state) => {
+    const t = await interrupted(state);
+    expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'PRESERVED' });
+    expect(t.effects).toEqual(['snapshot', 'lock']);
+    expect((await t.db.get(deployment(example.id, 'WAL#' + volumeId))).value).toMatchObject({
+      disposition: 'PARKED',
+      snapshotId,
+      preservationId: t.ref.operationId,
+      preservationDigest: proof.evidenceDigest,
+    });
+    expect(
+      (await t.db.get(deployment(example.id, 'SLOT#' + instanceId + '#collector'))).value,
+    ).toBeUndefined();
+  },
+  30000,
+);
+it.each([
+  'missing-exit',
+  'foreign-stop',
+  'new-slot',
+  'missing-termination',
+  'stale-termination',
+  'active-target',
+  'reassigned',
+  'unapproved',
+] as const)(
+  'denies preservation of an interrupted source on %s',
+  async (fault) => {
+    const t = await interrupted(fault.endsWith('termination') ? 'lost-host' : 'parked');
+    if (fault === 'missing-exit') await t.seed('EXIT#' + instanceId + '#' + writer, {});
+    if (fault === 'foreign-stop')
+      await t.seed('STOP#' + instanceId + '#' + writer, { startId: 'other' });
+    if (fault === 'new-slot') await t.seed('SLOT#' + instanceId + '#collector', { startId: 'new' });
+    if (fault === 'stale-termination' || fault === 'missing-termination') {
+      const prior = await t.db.get(deployment(example.id, 'TERMINATED#' + instanceId));
+      await t.db.write([
+        {
+          before: prior,
+          after:
+            fault === 'missing-termination' ? null : { ...(prior.value as object), observedAt: 50 },
+        },
+      ]);
+    }
+    if (fault === 'active-target') vi.mocked(drain.targets).mockResolvedValue(false);
+    if (fault === 'reassigned') await t.seed('WAL#' + volumeId, { ...wal, protectedBy: 'other' });
+    if (fault === 'unapproved') await t.proof();
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+    expect(t.effects).toEqual([]);
+  },
+  30000,
+);
+
 it('fences a stopped writer before ordinary detachment and retains its crash image even when the binary is unqualified', async () => {
   const t = await crash();
   const result = await t.invoke();

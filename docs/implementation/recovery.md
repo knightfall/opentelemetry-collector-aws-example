@@ -9,8 +9,17 @@ This [T19](../tasks/T19.md) implementation follows the [approved baseline](https
 | Trigger | Authority and result |
 | --- | --- |
 | Verified termination with a detached parked disk | The reconciler dispatches `preserve` using the exact acknowledged termination and drain receipts. It records the original and a completed, encrypted snapshot under compliance lock without cooling off. It never launches a worker. |
+| Interrupted stop, unmount or preservation | Use a new reviewed recovery document with `"preserveOnly": true`. This narrower operation ends at a verified locked snapshot. It cannot start a worker, authorize delivery or take over an existing preservation attempt. |
 | Isolated managed host in Standby | The rollout delegates `replace-standby` under its host and rollout leases. The child verifies both stopped units, closed slots, the absent mount and removal from both targets before ordinary detach. It protects the predecessor, creates an empty encrypted gp3 volume, checks the size, IOPS and throughput against the grown disk and approved plan, then enrolls and reboots the host once. A new boot, new UUID, mount receipt, staged revision and post-mount metrics are required for `NEW_EMPTY`. Only the parent can request activation. |
 | Explicit review of a retained or orphaned source | A reviewer and recovery operator follow the procedure below. The controller uses the source AZ and a restricted replay host outside the serving fleet. A blocked rollout stays blocked. Parking a route or re-enabling it alone cannot authorize delivery. |
+
+## Preserve an interrupted source
+
+Use the review and dispatch procedure below with a fresh operation and approval ID. Resolve competing claims and isolate the former owner from its group and both targets. For a parked and unmounted disk with no snapshot, use `ORDERLY` and match the original gate and journal. For an interrupted stop or unmount, use `COMPUTE_STOPPED` and treat the image as crash-consistent. An attached disk requires positive EC2 evidence of a stopped or terminated instance and the exact non-root mapping before ordinary detach.
+
+For a detached disk whose slot was retired, match the separate `STOP` authorization and `EXIT` receipt to the stopped writer, invocation, boot, revision, gate, volume and queue generation. Require both service slots closed. For a lost owner whose slot is still present, the watchdog can retain a positive `TERMINATED#<instance>` observation after EC2 forgets the instance. Match deployment, account, Region, role, instance and observation time. An absent instance alone proves nothing. A conflicting slot, failed isolation or missing evidence blocks the claim.
+
+After `PRESERVED`, keep the original and locked image. Replay requires a separate review, a new operation ID and a fresh approval without `preserveOnly`. Match the original evidence digest again. An ambiguous prior snapshot request requires incident reconciliation before any further mutation.
 
 ## Prepare a recovery review
 
