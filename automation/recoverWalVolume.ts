@@ -20,6 +20,11 @@ export async function recover(w: Run) {
   }
   try {
     const a = await w.read('approval', async (now) => (await authorization(w, now)).value);
+    if (a.preserveOnly) {
+      requireEvidence(!w.row.previousAttempt && w.ref.attempt === 1, 'UNLINKED_PRESERVATION');
+      const source = await prepareSource(w, i, a);
+      return w.success('PRESERVED', source.revision);
+    }
     if (w.row.previousAttempt) {
       const { session, observation } = await resume(w, a, started);
       return await replay(session, observation);
