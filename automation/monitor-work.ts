@@ -39,6 +39,7 @@ import {
   type Snapshot,
   type Store,
 } from './store.js';
+import { approvedDisposal } from './disposal-approval.js';
 import { approval } from './monitor-recovery.js';
 import { blockKey, fence, observationSeconds, visit } from './monitor-guard.js';
 
@@ -140,6 +141,8 @@ export function conclusion(w: WorkRow, status: string): Conclusion {
 async function verifyRetry(s: Scope, db: Store, w: WorkRow, api: WorkServices) {
   const { input } = w;
   const now = api.now();
+  if (input.kind === 'drain' && input.disposal)
+    return approvedDisposal(s, db, w.operationId, input, now);
   if (input.kind === 'recover')
     return approval(
       s,

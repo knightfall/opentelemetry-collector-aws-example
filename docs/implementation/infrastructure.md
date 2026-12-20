@@ -58,7 +58,7 @@ Supply distinct, approved same-account IAM role ARNs through the Permissions par
 | `deployerPrincipalArn` | Invoke the deployment dispatcher using an approved request |
 | `inventoryAdminPrincipalArn` | Commission trusted inventory and host policy through its dedicated function |
 | `inspectorPrincipalArn` | Read bounded state and non-token failure evidence without redrive |
-| `recoveryOperatorPrincipalArn` | EBS only. Request reconciliation of independently authorized recovery |
+| `recoveryOperatorPrincipalArn` | Request independently approved retained-instance disposal in either mode and WAL recovery in EBS mode |
 | `storageReadinessPrincipalArn` | MSK only. Inspect the deployed cluster and topic configuration and obtain private bootstrap addresses |
 
 Artifact uploads inherit the deployment key. The policy rejects a different key and [customer-provided encryption keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/specifying-s3-c-encryption.html). Publishers cannot write the ledger or upload approvals. Only the validation handlers can create registration and approval rows. Controllers use [transaction-only permissions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html) for coordination writes, with explicit partition limits, no scans and no blanket update rights. Every row in the host-readable partitions must remain nonsecret. Sort keys provide no additional permission boundary.

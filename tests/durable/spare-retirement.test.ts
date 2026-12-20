@@ -295,6 +295,11 @@ it('retires untouched SSM spares through the termination hook after reverting an
         parked: [],
         disposition: 'OPEN',
       });
+      await t.seed('WATCH#ingress', {
+        ids: [instanceId],
+        states: { [instanceId]: 'InService' },
+        observedAt: t.now() - 1,
+      });
       const receipt = await hook({ kind: 'discover', ...selector }, context);
       return receipt.attemptId;
     });

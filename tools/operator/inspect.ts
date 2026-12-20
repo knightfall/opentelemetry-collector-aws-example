@@ -446,6 +446,7 @@ const job = z.object({
   executionArn: z.string().max(2048).optional(),
   input: z.object({
     kind: identifier,
+    disposal: z.strictObject({ approvalId: identifier, priorAttemptId: identifier }).optional(),
     instanceId: instanceId.optional(),
     volumeId: volumeId.optional(),
     role: role.optional(),
@@ -461,6 +462,27 @@ const effect = z.object({
   createdAt: stamp,
   expiresAt: stamp,
   phase: z.enum(['PREPARED', 'ISSUING', 'OBSERVING', 'VERIFIED', 'FAILED', 'BLOCKED']),
+});
+const disposalReceipt = z.object({
+  approvalId: identifier,
+  priorAttemptId: identifier,
+  instanceId,
+  role,
+  operationId,
+  phase: z.literal('DISPOSED'),
+  activityId: identifier,
+  desiredCapacity: z.int().min(3),
+  disposedAt: stamp,
+});
+const disposalHook = z.object({
+  attemptId: identifier,
+  instanceId,
+  transition: z.literal('terminate'),
+  role,
+  disposalOf: identifier,
+  phase: z.literal('ACKNOWLEDGED'),
+  decision: z.literal('CONTINUE'),
+  verified: z.literal(true),
 });
 const drain = z.object({
   instanceId,
@@ -533,8 +555,42 @@ export async function workflow(scope: Target, id: string, api: Evidence) {
       gaps.add('EXECUTION_DIVERGED');
     const { input, ...fields } = w;
     const host = input.instanceId;
-    const evidence =
-      input.kind === 'drain' && host
+    const evidence = input.disposal
+      ? await observe('DISPOSAL_UNVERIFIED', async () => {
+          const request = input.disposal;
+          requireEvidence(
+            request &&
+              input.kind === 'drain' &&
+              w.workflow === 'drainCollector' &&
+              w.workId === 'root' &&
+              host &&
+              service === 'SUCCEEDED' &&
+              w.phase === 'SUCCEEDED' &&
+              z.object({ input: z.object({ hookAttempt: identifier }) }).parse(row.value).input
+                .hookAttempt === id,
+            'DISPOSAL_BINDING',
+          );
+          const d = disposalReceipt.parse(
+            (await api.db.get(deployment(w.deploymentId, 'DISPOSAL#' + host))).value,
+          );
+          const h = disposalHook.parse(
+            (await api.db.get(deployment(w.deploymentId, 'HOOK#' + host + '#terminate'))).value,
+          );
+          requireEvidence(
+            d.instanceId === host &&
+              d.operationId === id &&
+              d.role === input.role &&
+              d.approvalId === request.approvalId &&
+              d.priorAttemptId === request.priorAttemptId &&
+              h.attemptId === id &&
+              h.instanceId === host &&
+              h.disposalOf === request.priorAttemptId &&
+              h.role === input.role,
+            'DISPOSAL_SCOPE',
+          );
+          return { disposal: d };
+        })
+      : input.kind === 'drain' && host
         ? await observe('DRAIN_UNVERIFIED', async () => {
             const hook = z
               .object({ input: z.object({ hookAttempt: identifier.optional() }) })

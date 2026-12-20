@@ -193,7 +193,7 @@ export class Run {
     this.deadline = row.deadline;
     this.input = row.input;
     this.started = h.at;
-    if (this.input.kind === 'launch' || this.input.kind === 'drain')
+    if (this.input.kind === 'launch' || (this.input.kind === 'drain' && !this.input.disposal))
       this.hookAttempt = this.input.hookAttempt;
     h.before = (now) => this.service(now);
   }
@@ -222,6 +222,16 @@ export class Run {
       ]);
       this.lastMaintenance = now;
     }
+  }
+  armDisposalHook() {
+    requireEvidence(
+      this.input.kind === 'drain' &&
+        this.input.disposal &&
+        this.input.hookAttempt === this.ref.operationId &&
+        !this.hookAttempt,
+      'INVALID_DISPOSAL_HOOK',
+    );
+    this.hookAttempt = this.ref.operationId;
   }
   hookSettled() {
     this.hookFinished = true;

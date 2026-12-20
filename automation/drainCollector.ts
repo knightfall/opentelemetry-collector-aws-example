@@ -12,8 +12,9 @@ import {
   requireEvidence,
   type Role,
 } from './contracts.js';
+import { disposeRetained } from './dispose-retained.js';
 import { ingressWindow, sameProcess, targets } from './drain.js';
-import { completeHook, hookKey, type Hook } from './hooks.js';
+import { preserveHook, completeHook, hookKey, type Hook } from './hooks.js';
 import { currentUnit, pendingKey, type Rollout } from './registry.js';
 import { durable, type Run } from './runtime.js';
 import {
@@ -306,21 +307,27 @@ async function runDrain(w: Run) {
       }),
     ];
   });
-  if (hook) await completeHook(w, 'DRAINED', hash(canonical(result)));
-  return w.success('DRAINED', p.revision);
+  return {
+    digest: hook ? hash(canonical(result)) : undefined,
+    outcome: w.success('DRAINED', p.revision),
+  };
 }
 export async function drain(w: Run) {
+  if (w.input.kind === 'drain' && w.input.disposal) return disposeRetained(w);
+  let result;
   try {
-    return await runDrain(w);
+    result = await runDrain(w);
   } catch (e) {
     if (
       e instanceof Blocked &&
       w.input.kind === 'drain' &&
       w.input.hookAttempt === w.ref.operationId
     ) {
-      await completeHook(w, 'PRESERVE', hash(canonical([w.ref, e.code])));
+      await preserveHook(w, hash(canonical([w.ref, e.code])));
     }
     throw e;
   }
+  if (result.digest) await completeHook(w, 'DRAINED', result.digest);
+  return result.outcome;
 }
 export const handler = durable('drainCollector', drain);

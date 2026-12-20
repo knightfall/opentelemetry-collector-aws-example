@@ -72,6 +72,7 @@ export type WorkflowInput =
       instanceId: string;
       role: Role;
       hookAttempt?: string;
+      disposal?: { approvalId: string; priorAttemptId: string };
       parked: Route[];
       targetRevision?: string;
     }

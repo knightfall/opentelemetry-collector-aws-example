@@ -383,6 +383,7 @@ async function departed(mode: 'ebs' | 'msk' = 'ebs') {
   });
   await db.seed(key('WAL#' + disk), {
     ...result,
+    az: 'zone-a',
     owner: id,
     startId: 'writer',
     revision: 'r0001',
@@ -401,6 +402,65 @@ async function departed(mode: 'ebs' | 'msk' = 'ebs') {
   aws.status = async () => 'SUCCEEDED';
   return { ...state, hook };
 }
+it.each([30, 31, 45, 60, 61])(
+  'separates a fresh completion from an earlier %i second heartbeat gap',
+  async (maxGap) => {
+    const { db, aws, ingress } = fixture();
+    ingress.states.set(id, 'Terminating:Wait');
+    await db.seed(hookKey(h), {
+      ...h,
+      lastHeartbeat: 999,
+      phase: 'COMPLETING',
+      decision: 'CONTINUE',
+      maxGap,
+      completingAt: 999,
+    });
+    const report = await watch(s, db, aws, 1000);
+    expect(report.HookIncidents).toBe(maxGap > 60 ? 1 : 0);
+    expect(report.HeartbeatAgeSeconds).toBe(maxGap);
+  },
+);
+it.each([undefined, 969, 1001])(
+  'fences an expired or uncertain completion at %s',
+  async (completingAt) => {
+    const { db, aws, ingress } = fixture();
+    ingress.states.set(id, 'Terminating:Wait');
+    await db.seed(hookKey(h), {
+      ...h,
+      lastHeartbeat: 999,
+      phase: 'COMPLETING',
+      decision: 'CONTINUE',
+      completingAt,
+    });
+    expect((await watch(s, db, aws, 1000)).HookIncidents).toBe(1);
+    expect((await db.get(key('BLOCK'))).value).toMatchObject({
+      reasonCode: 'HOOK_COMPLETION_UNKNOWN',
+    });
+  },
+);
+it('withholds credit while the right WAL detaches, then verifies without a persistent incident', async () => {
+  const { db, aws, hook } = await departed();
+  aws.detached = async (volume, owner, az) => {
+    expect([volume, owner, az]).toEqual([disk, id, 'zone-a']);
+    return 'detaching';
+  };
+  expect((await watch(s, db, aws, 1000)).HookIncidents).toBe(0);
+  expect((await db.get<Hook>(hookKey(hook))).value?.verified).not.toBe(true);
+  aws.detached = async () => true;
+  expect((await watch(s, db, aws, 1015)).HookIncidents).toBe(0);
+  expect((await db.get<Hook>(hookKey(hook))).value?.verified).toBe(true);
+  expect((await db.get(key('BLOCK'))).value).toBeUndefined();
+});
+it.each(['expired', 'wrong', 'deadline'] as const)('blocks a %s WAL detachment', async (fault) => {
+  const { db, aws, hook } = await departed();
+  aws.detached = async () => (fault === 'wrong' ? false : 'detaching');
+  if (fault === 'deadline') await db.seed(hookKey(hook), { ...hook, deadline: 1000 });
+  const report = await watch(s, db, aws, fault === 'expired' ? 1173 : 1000);
+  expect(report.HookIncidents).toBe(1);
+  expect((await db.get(key('BLOCK'))).value).toMatchObject({ reasonCode: 'UNRESOLVED_WAL' });
+  expect((await db.get<Hook>(hookKey(hook))).value?.verified).not.toBe(true);
+});
+
 it.each(['ebs', 'msk'] as const)(
   'marks a %s departure verified only after complete receipts and service readback',
   async (mode) => {
@@ -480,6 +540,31 @@ it('does not let a successful heartbeat mask a failed drain execution', async ()
   expect((await db.get(key('BLOCK'))).value).toMatchObject({
     reasonCode: 'UNVERIFIED_HOOK_RESULT',
   });
+});
+
+it.each([
+  'Terminating:Wait',
+  'Terminating:Proceed',
+  'Warmed:Terminating:Retained',
+  'missing',
+  'bad-policy',
+])('does not retire a waiting hook without positive retention (%s)', async (state) => {
+  const { db, ingress, aws, actions, dispatch } = fixture();
+  await db.seed(hookKey(h), h);
+  await accept(
+    dispatch,
+    op(h.attemptId),
+    'drainCollector',
+    { kind: 'drain', instanceId: id, role: 'ingress', parked: [], hookAttempt: h.attemptId },
+    h.startedAt,
+  );
+  await complete(db, h.attemptId, 'BLOCKED');
+  ingress.retention = state !== 'bad-policy';
+  if (state !== 'missing')
+    ingress.states.set(id, state === 'bad-policy' ? 'Terminating:Retained' : state);
+  await watch(s, db, aws, h.deadline + 1);
+  expect((await db.get(hookKey(h))).value).toEqual(h);
+  expect(actions).toHaveLength(0);
 });
 
 for (const transition of ['launch', 'terminate'] as const) {

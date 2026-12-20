@@ -425,13 +425,7 @@ it.each(['ebs', 'msk'] as const)(
     const distinct = rules.SeparateChangeAuthorities!.Assertions.map((row) =>
       JSON.stringify(row.Assert),
     );
-    const writers = [
-      'publisher',
-      'reviewer',
-      'deployer',
-      'inventoryAdmin',
-      ...(mode === 'ebs' ? ['recoveryOperator'] : []),
-    ];
+    const writers = ['publisher', 'reviewer', 'deployer', 'inventoryAdmin', 'recoveryOperator'];
     for (let i = 0; i < writers.length; i++) {
       for (const other of writers.slice(i + 1)) {
         expect(
@@ -445,6 +439,36 @@ it.each(['ebs', 'msk'] as const)(
         ).toBe(true);
       }
     }
+  },
+);
+
+it.each(['ebs', 'msk'] as const)(
+  'restricts approved disposal to the deployment fleets in %s',
+  (mode) => {
+    const { grants, actions } = roles(syntheticEnvironment(mode));
+    expect(grants('recoveryOperator', 'lambda:InvokeFunction').flatMap((r) => r.Resource)).toEqual([
+      expect.stringMatching('reconciler:live$'),
+    ]);
+    expect(
+      actions('recoveryOperator').some(
+        (a) => a.startsWith('autoscaling:') || a.startsWith('dynamodb:'),
+      ),
+    ).toBe(false);
+    expect(
+      grants('drainCollector', 'autoscaling:TerminateInstanceInAutoScalingGroup').flatMap(
+        (r) => r.Resource,
+      ),
+    ).toEqual(
+      (mode === 'ebs' ? ['ingress'] : ['ingress', 'egress']).map((role) =>
+        expect.stringMatching('autoScalingGroupName/otel-example-' + role + '$'),
+      ),
+    );
+    for (const actor of ['drainCollector', 'reconciler']) {
+      expect(JSON.stringify(grants(actor, 'dynamodb:GetItem'))).toContain('APPROVAL#example');
+      expect(JSON.stringify(grants(actor, 'dynamodb:PutItem'))).not.toContain('APPROVAL#');
+    }
+    expect(actions('drainCollector')).not.toContain('autoscaling:SetDesiredCapacity');
+    expect(actions('drainCollector')).not.toContain('autoscaling:CompleteLifecycleAction');
   },
 );
 

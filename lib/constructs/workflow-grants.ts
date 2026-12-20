@@ -101,7 +101,11 @@ function automationLedger(grants: Grants, store: Storage, handler: Handler) {
       control,
       [
         release,
-        ...(!store.msk && (handler === 'recoverWalVolume' || reconciler) ? [approval] : []),
+        ...(handler === 'drainCollector' ||
+        reconciler ||
+        (!store.msk && handler === 'recoverWalVolume')
+          ? [approval]
+          : []),
       ],
       ['GetItem', 'ConditionCheckItem'],
     );
@@ -336,6 +340,7 @@ export function handlerRole(scope: Stack, props: Environment, store: Storage, ha
       inspectExecutions(grants, ['drainCollector', ...(!props.egress ? ['recoverWalVolume'] : [])]);
       break;
     case 'drainCollector':
+      maintenance(grants, ['TerminateInstanceInAutoScalingGroup']);
       documentsFor(
         grants,
         ['inspect', 'stop', ...(!props.egress ? ['unmount-wal' as const] : [])],
