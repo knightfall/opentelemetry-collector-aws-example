@@ -783,7 +783,10 @@ describe('sender accounting', () => {
   });
   it('refuses arbitrary, future and repeated attempt identities after a return', () => {
     for (const attemptId of ['old-id', 'attempt-3', 'attempt-05', 'attempt-8']) {
-      const observer = new SenderJournal({ ...generation, role: 'wal-replay' }, () => {});
+      const observer = new SenderJournal(
+        { ...generation, role: 'wal-replay', replayQueues: ['exporter_clickhouse_main_logs'] },
+        () => {},
+      );
       let sequence = 0;
       const emit = (event: object) =>
         observer.accept({ ...event, startId: generation.startId, sequence: ++sequence }, now);
@@ -798,7 +801,14 @@ describe('sender accounting', () => {
   it('blocks a successful settlement without a confirmed sink return', () => {
     for (const role of ['msk-egress', 'wal-replay'] as const)
       for (const outcome of ['retryable', 'cancelled', 'rejected', 'unknown']) {
-        const observer = new SenderJournal({ ...generation, role }, () => {});
+        const observer = new SenderJournal(
+          {
+            ...generation,
+            role,
+            ...(role === 'wal-replay' && { replayQueues: ['exporter_clickhouse_main_logs'] }),
+          },
+          () => {},
+        );
         let sequence = 0;
         const emit = (event: object) =>
           observer.accept({ ...event, startId: generation.startId, sequence: ++sequence }, now);
@@ -1244,7 +1254,12 @@ describe('synchronous journal and partition clients', () => {
       valid,
     ]) {
       const client = new JournalClient(
-        { ...writer, volumeId: copy, routes: ['main'] },
+        {
+          ...writer,
+          volumeId: copy,
+          routes: ['main'],
+          replayQueues: ['exporter_clickhouse_main_logs'],
+        },
         async (event) => ({
           eventId: item.eventId,
           sequence: 8,

@@ -440,7 +440,14 @@ it('holds a staged, approved start on post-stage revocation, network drift or a 
     'collector.yaml': hash(schema),
   });
   // Transfer the successfully staged files to the unit's installed slot.
-  current.collector = { installed: { ...current.collector.staged!, startId } };
+  current.collector = {
+    installed: {
+      ...current.collector.staged!,
+      startId,
+      routeGeneration: 2,
+      baselineRef: 'baseline',
+    },
+  };
   fixtureHost.save.mockClear();
   promoted = true;
   const consume = () => consumeStart(f.cloud, 'collector');

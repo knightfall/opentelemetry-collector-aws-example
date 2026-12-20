@@ -16,6 +16,7 @@ import {
   type PrivateApi,
 } from './contract.js';
 import { hash } from './system.js';
+import { streamPermission } from './replay-scope.js';
 import { expectedClaim } from './partition-attempt.js';
 
 export type Post = (event: unknown) => Promise<unknown>;
@@ -102,7 +103,12 @@ type Session = {
   routes: readonly Destination[];
 };
 type Writer = Session &
-  Pick<JournalEvent, 'instanceId' | 'volumeId' | 'sourceVolumeId' | 'revision' | 'queueGeneration'>;
+  Pick<
+    JournalEvent,
+    'instanceId' | 'volumeId' | 'sourceVolumeId' | 'revision' | 'queueGeneration'
+  > & {
+    replayQueues?: readonly string[];
+  };
 type Outbox = { event: JournalEvent; digest: string; receipt?: JournalReceipt };
 export const journalLimits = { active: 4096, recent: 1024 } as const;
 export function streamKey(channel: 'journal' | 'disposition', input: unknown) {
@@ -143,6 +149,7 @@ class JournalStream {
   }
 }
 export class JournalClient {
+  private readonly permitted: ReturnType<typeof streamPermission>;
   private readonly streams = new Map<string, JournalStream>();
   private started = 0;
   private attempts = 0;
@@ -152,7 +159,13 @@ export class JournalClient {
     private readonly writer: Writer,
     private readonly post: Post,
     private readonly persist: (record: Outbox) => void,
-  ) {}
+  ) {
+    this.permitted = streamPermission(
+      writer.volumeId !== writer.sourceVolumeId,
+      writer.routes,
+      writer.replayQueues,
+    );
+  }
   get unresolved() {
     return [...this.streams.values()].some((stream) => !!stream.pending && !stream.busy);
   }
@@ -187,7 +200,7 @@ export class JournalClient {
     ] as const;
     requireProof(
       fields.every((field) => event[field] === this.writer[field]) &&
-        this.writer.routes.includes(event.route),
+        this.permitted(event.route, event.signal),
       'UNAUTHORIZED_WRITER',
     );
     const stream = event.route + '/' + event.signal;

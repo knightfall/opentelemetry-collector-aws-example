@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readdirSync, renameSync, unlinkSync, rmdirSync } from 'node:fs';
 import { requireProof, type Prepared } from './authority.js';
 import type { MountReceipt, ReaderEvidence, Recovery, Unit } from './contract.js';
+import type { replayOrigin } from './replay-scope.js';
 import {
   atomic,
   bootId,
@@ -15,6 +16,10 @@ import {
 import { checkMount, geometry, observeMount } from './storage.js';
 
 export type Candidate = Prepared & {
+  replayOrigin?: ReturnType<typeof replayOrigin>;
+  queueGeneration?: number;
+  routeGeneration?: number;
+  baselineRef?: string;
   replayQueues?: readonly string[];
   manifestDigest: string;
   schemaDigest: string;

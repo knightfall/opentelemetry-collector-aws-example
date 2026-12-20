@@ -9,7 +9,7 @@ import {
   readerArguments,
   verifiedInventory,
 } from '../../scripts/ubuntu/reader.js';
-import { recordMount, unresolvedReader, update } from '../../scripts/ubuntu/records.js';
+import { record, recordMount, unresolvedReader, update } from '../../scripts/ubuntu/records.js';
 import { verifyReconciliation } from '../../scripts/ubuntu/clone-reconciliation.js';
 import { installUnit } from '../../scripts/ubuntu/starts.js';
 import {
@@ -562,6 +562,17 @@ it('checks both the old mount action and the live job even after the controller 
       mount: copy,
     },
   });
+  const staged = record('forwarder');
+  const confirm = vi.fn(async () => {});
+  for (const invalid of [0, -1, 1.5]) {
+    recovery.recoveryGeneration = invalid;
+    await expect(
+      installUnit(startCloud, 'forwarder', startId, plan.revision, 9000, confirm),
+    ).rejects.toThrow('REPLAY_SESSION');
+    expect(record('forwarder')).toEqual(staged);
+  }
+  expect(confirm).not.toHaveBeenCalled();
+  recovery.recoveryGeneration = plan.recoveryGeneration;
   await expect(
     installUnit(startCloud, 'forwarder', startId, plan.revision, 9000, async () => {}),
   ).rejects.toThrow('RECONCILIATION_NOT_STOPPED');

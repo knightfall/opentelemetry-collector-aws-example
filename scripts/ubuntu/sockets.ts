@@ -13,7 +13,12 @@ import { z } from 'zod';
 import { requireProof } from './authority.js';
 import type { Activity } from './activity.js';
 import type { HostCloud } from './cloud.js';
-import type { Recovery, SenderEvidence, StartPermit } from './contract.js';
+import {
+  recoveryCredentialDigest,
+  type Recovery,
+  type SenderEvidence,
+  type StartPermit,
+} from './contract.js';
 import { DispositionGuard, JournalClient, signedPost, streamKey } from './delivery.js';
 import {
   checkServicePeer,
@@ -24,6 +29,7 @@ import {
   type Session,
 } from './ipc.js';
 import { record } from './records.js';
+import { replayOrigin, requireQueueGeneration } from './replay-scope.js';
 import { armSchema, SenderJournal, senderWrite, type Generation } from './sender.js';
 import {
   atomic,
@@ -145,7 +151,15 @@ async function registration(
   );
   const binding = { revision: item.revision, invocationId: id };
   const actual = checkServicePeer(peer, binding, kind);
-  const [slot, permit] = await Promise.all([cloud.slot('collector'), cloud.permit(startId)]);
+  // Bind both HELLOs and the pre-exec ARM to the installed graph and current
+  // recovery. A socket peer cannot supply its own queue selection.
+  const [slot, permit, r] = await Promise.all([
+    cloud.slot('collector'),
+    cloud.permit(startId),
+    cloud.cfg.role === 'wal-replay'
+      ? cloud.required<Recovery>('RECOVERY#' + cloud.host.instanceId)
+      : undefined,
+  ]);
   requireProof(
     slot?.startId === startId &&
       slot.instanceId === cloud.host.instanceId &&
@@ -159,11 +173,63 @@ async function registration(
       permit.revision === item.revision &&
       permit.graphDigest === item.graphDigest &&
       permit.challenge === item.challenge &&
+      isDeepStrictEqual(item.routes, permit.routes) &&
+      Number.isSafeInteger(permit.routeGeneration) &&
+      permit.routeGeneration > 0 &&
+      permit.routeGeneration === item.routeGeneration &&
+      permit.baselineRef === item.baselineRef &&
       (slot.state !== 'STARTING' || permit.expiresAt > now()) &&
       (slot.state !== 'RUNNING' || permit.invocationId === id),
     'STALE_SESSION',
   );
-  return { binding, actual, permit };
+  if (cloud.cfg.role === 'ebs-ingress' || cloud.cfg.role === 'wal-replay') {
+    requireQueueGeneration(item.queueGeneration, permit.queueGeneration);
+    requireProof(
+      item.mount?.writable &&
+        item.mount.bootId === permit.bootId &&
+        item.mount.volumeId === permit.volumeId &&
+        item.mount.filesystemUuid === permit.filesystemUuid,
+      'JOURNAL_MOUNT',
+    );
+  }
+  if (cloud.cfg.role !== 'wal-replay') return { binding, actual, permit };
+  requireProof(
+    r &&
+      r.authorized === true &&
+      Number.isSafeInteger(r.expiresAt) &&
+      r.expiresAt > now() &&
+      r.phase === 'OPEN' &&
+      r.instanceId === permit.instanceId &&
+      r.operationId === permit.operationId &&
+      r.bootId === permit.bootId &&
+      r.startId === startId &&
+      r.revision === permit.revision &&
+      r.manifestDigest === item.manifestDigest &&
+      isDeepStrictEqual(item.replayOrigin, replayOrigin(r)) &&
+      r.replayConfig?.sha256 === permit.graphDigest &&
+      r.inspectionDigest &&
+      r.inspectionDigest === permit.baselineRef &&
+      r.recoveryGeneration === permit.recoveryGeneration &&
+      r.routeGeneration === permit.routeGeneration &&
+      r.credentialDigest === recoveryCredentialDigest(r) &&
+      r.credentialDigest === permit.credentialDigest &&
+      r.credentialDigest === item.credentialDigest &&
+      r.replayVolumeId === permit.volumeId &&
+      r.filesystemUuid === permit.filesystemUuid &&
+      [r.sourceVolumeId, r.inspectionVolumeId, r.replayVolumeId].every(
+        (id) => typeof id === 'string' && /^vol-[a-f0-9]{17}$/.test(id),
+      ) &&
+      new Set([r.sourceVolumeId, r.inspectionVolumeId, r.replayVolumeId]).size === 3 &&
+      Array.isArray(item.replayQueues) &&
+      isDeepStrictEqual(item.replayQueues, r.queues),
+    'REPLAY_SESSION',
+  );
+  return {
+    binding,
+    actual,
+    permit,
+    replay: { sourceVolumeId: r.sourceVolumeId, replayQueues: [...item.replayQueues] },
+  };
 }
 
 export function brokerService(cloud: HostCloud) {
@@ -305,7 +371,11 @@ export function senderService(cloud: HostCloud) {
           );
           // Deployment identity comes from the verified host policy, never
           // from the producer supplying the callback topic.
-          const bound = { ...body, deploymentId: cloud.cfg.deploymentId };
+          const bound = {
+            ...body,
+            deploymentId: cloud.cfg.deploymentId,
+            ...(current.replay && { replayQueues: current.replay.replayQueues }),
+          };
           observer = durableObserver(bound);
           generation = bound;
           return body.startId;
@@ -325,7 +395,9 @@ export function senderService(cloud: HostCloud) {
           requireProof(frame.verb === 'HELLO' && !active, 'SENDER_REGISTRATION');
           const current = await registration(cloud, peer, generation.startId, 'collector');
           requireProof(
-            !active && current.binding.invocationId === generation.invocationId,
+            !active &&
+              current.binding.invocationId === generation.invocationId &&
+              isDeepStrictEqual(current.replay?.replayQueues, generation.replayQueues),
             'WRONG_SENDER',
           );
           active = true;
@@ -390,10 +462,6 @@ export function dispatchService(cloud: HostCloud, channel: 'journal' | 'disposit
               post,
             );
           else {
-            const r =
-              role === 'wal-replay'
-                ? await cloud.required<Recovery>('RECOVERY#' + cloud.host.instanceId)
-                : undefined;
             const volumeId = permit.volumeId;
             requireProof(volumeId && permit.queueGeneration, 'MISSING_QUEUE_GENERATION');
             for (const path of outboxes) {
@@ -413,7 +481,7 @@ export function dispatchService(cloud: HostCloud, channel: 'journal' | 'disposit
               {
                 ...session,
                 volumeId,
-                sourceVolumeId: r?.sourceVolumeId ?? volumeId,
+                ...(current.replay ?? { sourceVolumeId: volumeId }),
                 instanceId: cloud.host.instanceId,
                 revision: permit.revision,
                 queueGeneration: permit.queueGeneration,
