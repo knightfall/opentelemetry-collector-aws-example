@@ -265,7 +265,9 @@ export class Run {
         const conditions = await guardLeases(this.db, this.leases, now);
         const changes = await make(now);
         if (changes.length) await this.db.write([...guards, ...conditions, ...changes]);
-        return true;
+        // Keep the distinction between a new transition and a check-only
+        // replay in durable history for callers that need fresh observations.
+        return changes.some((change) => change.after !== undefined);
       },
       limit,
     );
