@@ -205,6 +205,41 @@ async function advance(
   await db.write(changes);
   return true;
 }
+// A preflight may fail after begin reserved the leases. A conditional
+// PREPARED -> FAILED write excludes any concurrent transition to ISSUING.
+// Neither a timeout nor a negative service lookup can substitute for this.
+export async function cancelPrepared(
+  db: Store,
+  work: WorkRef,
+  effect: Effect,
+  now: number,
+  code: string,
+  extra: ConditionalChanges = [],
+) {
+  const row = await db.get<Action>(actionKey(work, effect.actionId));
+  if (!row.value) return false;
+  const current = row.value;
+  assertMatch(current, work, effect);
+  requireEvidence(
+    !effect.host &&
+      current.operationId === work.operationId &&
+      current.actionId === effect.actionId &&
+      current.verb === effect.verb,
+    'ACTION_CONFLICT',
+  );
+  const result = { unissued: true, code };
+  if (current.phase === 'FAILED') return canonical(current.result) === canonical(result);
+  if (current.phase !== 'PREPARED' || current.serviceId || current.result) return false;
+  const { guards } = await active(db, work, now);
+  await db.write([
+    ...guards,
+    ...(await reserveLocks(db, effect, now, 'clear')),
+    ...(await conditions(extra)),
+    put(row, { ...current, phase: 'FAILED', result }),
+  ]);
+  return true;
+}
+
 export const issue = (
   db: Store,
   work: WorkRef,

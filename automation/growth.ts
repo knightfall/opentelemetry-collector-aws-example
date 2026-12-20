@@ -18,6 +18,10 @@ export type WalRecord = Wal & {
   lockExpiresAt?: number;
   gateDigest?: string;
   journalDigest?: string;
+  // Last clean interval for each optional exporter's files on this disk.
+  drainedRoutes?: Partial<
+    Record<'a' | 'b', { startId: string; operationId: string; digest: string }>
+  >;
   releaseDigest?: string;
   binaryDigest?: string;
   lastDispositionAt?: number;

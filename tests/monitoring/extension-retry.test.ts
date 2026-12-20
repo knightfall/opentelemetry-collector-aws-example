@@ -191,6 +191,7 @@ async function delegated(standby = false, ordinary = false) {
       throw new Error('no pressure measurement needed');
     },
     departed: async () => false,
+    detached: async () => false,
     verifyLock: async () => 0,
     now: () => work.now(),
     ceiling: 700,
