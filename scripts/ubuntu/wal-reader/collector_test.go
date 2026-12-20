@@ -17,9 +17,8 @@ import (
 	"time"
 )
 
-// Create the stores using the reviewed binary itself. Hold local exports open
-// and interrupt only this disposable child after all, one or no signals arrive.
-func TestRealCollectorCrashCopy(t *testing.T) {
+func verifiedCollector(t *testing.T) string {
+	t.Helper()
 	collector := os.Getenv("OTELCOL_BINARY")
 	source, err := os.Open(collector)
 	if err != nil {
@@ -33,6 +32,13 @@ func TestRealCollectorCrashCopy(t *testing.T) {
 	if fmt.Sprintf("%x", digest.Sum(nil)) != "febca994f386b476fc8548931f7b0fc1947a6b4f112496af029de0db37d37cc5" {
 		t.Fatal("unexpected binary")
 	}
+	return collector
+}
+
+// Create the stores using the reviewed binary itself. Hold local exports open
+// and interrupt only this disposable child after all, one or no signals arrive.
+func TestRealCollectorCrashCopy(t *testing.T) {
+	collector := verifiedCollector(t)
 	for _, inputs := range []int{3, 1, 0} {
 		t.Run(fmt.Sprintf("%d-signals", inputs), func(t *testing.T) {
 			inspectCrashCopy(t, collector, inputs)

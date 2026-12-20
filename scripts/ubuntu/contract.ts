@@ -150,7 +150,32 @@ export type Enroll = {
   starts?: Partial<Record<Unit, string>>;
   variant?: '00' | '01' | '10' | '11';
 };
+export const deliveryExclusion = z.strictObject({
+  ordinals: z
+    .array(z.int().nonnegative())
+    .min(1)
+    .max(64)
+    .refine((ids) => ids.every((id, i) => i === 0 || id > ids[i - 1]!)),
+  items: z.int().positive(),
+  batchDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  remainingDigest: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export type DeliveryExclusion = z.infer<typeof deliveryExclusion>;
+export type ReconcileQueue = {
+  id: string;
+  first: number;
+  next: number;
+  pending: number;
+  dispatched: number;
+  items: number;
+  digest: string;
+  excluded: DeliveryExclusion;
+};
 export type Recovery = {
+  terminalOrdinals?: Record<string, number[]>;
+  deliveryProofDigest?: string;
+  reconcile?: ReconcileQueue[];
+  reconciledDigest?: string;
   templateId?: string;
   templateVersion?: number;
   instanceId: string;
@@ -193,6 +218,7 @@ export type Recovery = {
   inspectionDigest?: string;
   startId?: string;
   copyGeneration?: number;
+  replayMountGeneration?: number;
   forwarderDigest?: string;
   replayConfig?: { key: string; versionId: string; sha256: string };
   destinations?: Partial<Record<Destination, string>>;
@@ -349,6 +375,7 @@ export type DrainFacts = {
   sender?: SenderEvidence;
 };
 export type ReaderEvidence = {
+  reconciliationDigest?: string;
   status: 'STARTED' | 'EXITED' | 'FAILED';
   snapshotId: string;
   sourceVolumeId: string;
@@ -366,6 +393,7 @@ export type ReaderEvidence = {
     digest: string;
     itemDigest: string;
     uninitialized?: true | undefined;
+    excluded?: DeliveryExclusion | undefined;
   }[];
 };
 export type HostInspection = {

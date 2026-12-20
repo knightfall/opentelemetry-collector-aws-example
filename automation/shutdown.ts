@@ -44,6 +44,9 @@ export function journalDisposition(
   );
   const parked = new Set<Destination>();
   for (const q of queues) {
+    // A terminal sink receipt can precede deletion of the dispatched WAL
+    // wrapper. Only isolated offline recovery can disambiguate that state.
+    requireEvidence(!q.deliveredBatches, 'DELIVERY_REQUIRES_INSPECTION');
     requireEvidence(
       keys.delete(q.route + '/' + q.signal) &&
         BigInt(q.admitted) === BigInt(q.delivered) + BigInt(q.pending),

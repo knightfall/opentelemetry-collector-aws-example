@@ -124,6 +124,22 @@ if (values.assets) {
     ],
     { env, stdio: 'inherit' },
   );
+  execFileSync(
+    'go',
+    [
+      '-C',
+      'scripts/ubuntu/wal-reader',
+      'build',
+      '-tags',
+      'reconcile',
+      '-trimpath',
+      '-mod=readonly',
+      '-o',
+      resolve(staging, 'otel-reconcile-wal'),
+      '.',
+    ],
+    { env, stdio: 'inherit' },
+  );
   writeFileSync(resolve(staging, 'firewall.nft'), firewall);
   for (const role of Object.keys(roleServices) as HostRole[]) {
     writeFileSync(resolve(staging, role + '.json'), JSON.stringify(bootUnits(role)));

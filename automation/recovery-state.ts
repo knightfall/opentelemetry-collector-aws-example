@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { ReleaseRow } from '../lib/releases/register.js';
 import { canonical, hash } from './contracts.js';
+import type { RecoveryApproval } from './recovery-approval.js';
 import type { Recovery, StartPermit } from '../scripts/ubuntu/contract.js';
 import type { WalRecord } from './growth.js';
 
@@ -84,9 +85,17 @@ export type WorkerIdentity = {
   profile: string;
   launchToken: string;
 };
+// Include the complete records. A copied queue or journal digest alone cannot
+// authenticate the reviewed interval, disabled streams or historical versions.
+export function recoveryEvidenceDigest(approval: RecoveryApproval, baseline: unknown) {
+  return hash(canonical({ approval, baseline }));
+}
+
 export type Worker = Recovery &
   WorkerIdentity & {
     approvalId: string;
+    evidenceBinding: string;
+    inspectionBinding?: string;
     authorizationRevision?: string;
     authorizationDigest?: string;
     mountPhase?: 'MOUNTING' | 'MOUNTED' | 'DETACHED';

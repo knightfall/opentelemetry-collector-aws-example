@@ -63,7 +63,9 @@ export async function authorization(w: Run, now: number, review?: RecoveryApprov
     now,
   );
   requireEvidence(
-    row.value.expiresAt > now + 60 && (!review || isDeepStrictEqual(row.value, review)),
+    row.value.expiresAt > now + 60 &&
+      (!row.value.preserveOnly || row.value.deliveryProofDigest === undefined) &&
+      (!review || isDeepStrictEqual(row.value, review)),
     'APPROVAL_CHANGED',
   );
   return row;

@@ -61,7 +61,7 @@ const generation = {
 const mount = { volumeId, bootId, filesystemUuid: 'uuid', volumeGeneration: 7, writable: true };
 const route = { phase: 'OPEN', allowed: ['a', 'main'], routeGeneration: 4 };
 const queues = [queueId('a', 'logs')];
-const selection = { queues, roles: ['a'], inspectionDigest };
+const selection = { queues, roles: ['a'], inspectionDigest, entries: [] };
 const inventory = {
   id: deploymentId,
   mode: 'ebs',
@@ -82,7 +82,7 @@ const sourceWriter = {
   startId: 'writer',
   binaryDigest: EXAMPLE_LOCK.binarySha256,
 };
-const projection = {
+const baseProjection = {
   sourceWriter,
   templateId: inventory.replay.templateId,
   templateVersion: 8,
@@ -170,6 +170,17 @@ const key = (n: string) => deployment(deploymentId, n);
 const inspectionKey = operation({ deploymentId, operationId }, 'INSPECTION');
 const authorizer = releaseKey(deploymentId, 'r0004');
 const approvalKey = recoveryApprovalKey(deploymentId, approvalId);
+const audit = { inspectionVolumeId, snapshotId, sourceVolumeId, selection };
+const baseline = {
+  writerDigest: hash(
+    canonical({ candidate: { revision, sha256: manifestDigest }, graphDigest, walRuntime: null }),
+  ),
+};
+const projection = {
+  ...baseProjection,
+  inspectionBinding: hash(canonical(audit)),
+  evidenceBinding: hash(canonical({ approval: review, baseline })),
+};
 async function fixture() {
   const db = new MemoryStore();
   await db.seed(key('ROUTES'), route);
@@ -177,7 +188,7 @@ async function fixture() {
   await db.seed(key('WAL#' + sourceVolumeId), source);
   await db.seed(key('WAL#' + inspectionVolumeId), inspection);
   await db.seed(key('WAL#' + volumeId), replay);
-  await db.seed(inspectionKey, { inspectionVolumeId, snapshotId, sourceVolumeId, selection });
+  await db.seed(inspectionKey, audit);
   await db.seed(approvalKey, review);
   await db.seed(key('INVENTORY'), inventory);
   await db.seed(authorizer, release);
@@ -196,13 +207,30 @@ async function fixture() {
     queueGeneration: source.queueGeneration,
     revision,
   });
-  await db.seed(operation({ deploymentId, operationId }, 'BASELINE'), {
-    writerDigest: hash(
-      canonical({ candidate: { revision, sha256: manifestDigest }, graphDigest, walRuntime: null }),
-    ),
-  });
+  await db.seed(operation({ deploymentId, operationId }, 'BASELINE'), baseline);
   return db;
 }
+it.each([
+  [inspectionKey, { ...audit, selection: { ...selection, entries: [{ disposition: 'CLEARED' }] } }],
+  [approvalKey, { ...review, preserveOnly: true }],
+  [
+    operation({ deploymentId, operationId }, 'BASELINE'),
+    { ...baseline, baseline: { digest: 'other' } },
+  ],
+] as const)(
+  'requires the same reviewed input at reservation and confirmation %#',
+  async (ref, value) => {
+    const db = await fixture();
+    const changes = await reserveUnit(db, deploymentId, permit, 100);
+    await db.seed(ref, value);
+    await expect(db.write(changes)).rejects.toThrow('CONFLICT');
+    await expect(reserveUnit(db, deploymentId, permit, 100)).rejects.toThrow();
+    const opened = await fixture();
+    await opened.write(await reserveUnit(opened, deploymentId, permit, 100));
+    await opened.seed(ref, value);
+    await expect(reserveUnit(opened, deploymentId, permit, 101)).rejects.toThrow();
+  },
+);
 it('cancels a prepared replay reservation if the original writer changes before commit', async () => {
   const db = await fixture();
   const changes = await reserveUnit(db, deploymentId, permit, 100);

@@ -110,6 +110,56 @@ const reader: ReaderEvidence = {
 function inventory(r = reader, q = baseline) {
   return verifyInventory(projection, r, routes, q, ['a']);
 }
+it('separates delivered dispatches from live identities in a mixed queue before replay', () => {
+  const id = queueId('a', 'logs');
+  const batch = { ordinal: 1, items: 4, wrapperSha256: hash('synthetic-wrapper-1') };
+  const remainingDigest = hash(
+    [id, ...[0, 1, 2].map((n) => '2.' + hash('synthetic-wrapper-2') + '.' + n), ''].join('\0'),
+  );
+  const next = baseline.map((q) =>
+    queueId(q.route, q.signal) === id
+      ? {
+          ...q,
+          pending: '3',
+          delivered: '7',
+          itemDigest: remainingDigest,
+          deliveredBatches: [batch],
+        }
+      : q,
+  );
+  const split = {
+    ordinals: [1],
+    items: 4,
+    batchDigest: hash(id + '\0' + '1.' + batch.wrapperSha256 + '.4\0'),
+    remainingDigest,
+  };
+  const observe = (patch: object = {}) => {
+    const queues = rows.map((row) =>
+      row.id === id ? { ...row, excluded: { ...split, ...patch } } : row,
+    );
+    return { ...reader, queues, inventoryDigest: hash(JSON.stringify(queues)) };
+  };
+  const checked = inventory(observe(), next);
+  expect(checked.entries.find((q) => q.id === id)).toMatchObject({
+    items: 3,
+    itemDigest: remainingDigest,
+    physicalItems: 7,
+    physicalItemDigest: cohort(id, 7),
+    disposition: 'PENDING',
+    excluded: split,
+  });
+  expect(checked.queues).toEqual([id]);
+  expect(() => inventory(reader, next)).toThrow();
+  expect(() => inventory(observe(), baseline)).toThrow();
+  for (const patch of [
+    { items: 3 },
+    { ordinals: [2] },
+    { ordinals: [1, 1] },
+    { batchDigest: hash('wrong') },
+    { remainingDigest: hash('wrong') },
+  ])
+    expect(() => inventory(observe(patch), next)).toThrow();
+});
 const sender: SenderEvidence = {
   startId: 'replay-writer',
   generation: '1'.repeat(32),

@@ -1,3 +1,5 @@
+import { reconciliationDigest } from '../scripts/ubuntu/wal-reconciliation.js';
+import { reconciliationFor } from './recovery-overlap.js';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   Destination,
@@ -15,6 +17,7 @@ import { registeredPin } from '../lib/releases/wal-lock.js';
 import type { Installed } from './configureInventory.js';
 import {
   matchesOriginalWriter,
+  recoveryEvidenceDigest,
   writerBindingDigest,
   type Source,
   type Worker,
@@ -22,6 +25,7 @@ import {
 } from './recovery-state.js';
 import type { Selection } from './recovery-evidence.js';
 import {
+  canonical,
   deployment,
   hash,
   operation,
@@ -248,7 +252,9 @@ export async function replayReservation(
   const a = approved.value,
     j = audit.value;
   requireEvidence(
-    a.deploymentId === id &&
+    !a.preserveOnly &&
+      a.deploymentId === id &&
+      hash(canonical(j)) === r.inspectionBinding &&
       a.operationId === operationId &&
       a.approvalId === r.approvalId &&
       a.volumeId === r.sourceVolumeId &&
@@ -257,6 +263,11 @@ export async function replayReservation(
       a.revision === p.revision &&
       a.manifestDigest === r.manifestDigest &&
       a.readerDigest === r.readerDigest &&
+      a.deliveryProofDigest === r.deliveryProofDigest &&
+      isDeepStrictEqual(reconciliationFor(j.selection), r.reconcile) &&
+      (r.reconcile
+        ? r.reconciledDigest === reconciliationDigest(r)
+        : r.reconciledDigest === undefined) &&
       a.authorizationRevision === r.authorizationRevision &&
       a.authorizationDigest === r.authorizationDigest &&
       routes.every((route) => a.routes.some((v) => v === route)) &&
@@ -320,6 +331,7 @@ export async function replayReservation(
       record.durability === 'ebs' &&
       record.candidate.revision === r.revision &&
       record.candidate.sha256 === r.manifestDigest &&
+      recoveryEvidenceDigest(a, baseline.value) === r.evidenceBinding &&
       baseline.value.writerDigest === writerBindingDigest(record, writer.value.graphDigest) &&
       (!walRuntime || walRuntime.reader.sha256 === r.readerDigest) &&
       writer.value.state === 'STOPPED' &&
@@ -342,7 +354,7 @@ export async function replayReservation(
       d.mount?.writable &&
       !d.mount.creation &&
       p.volumeGeneration &&
-      d.mount.volumeGeneration === p.volumeGeneration &&
+      d.mount.volumeGeneration === (r.reconcile ? r.replayMountGeneration : p.volumeGeneration) &&
       d.mount.bootId === p.bootId &&
       d.mount.volumeId === p.volumeId &&
       d.mount.filesystemUuid === p.filesystemUuid,

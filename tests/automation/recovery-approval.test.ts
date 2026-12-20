@@ -36,6 +36,17 @@ const proof = {
   evidenceDigest: 'd'.repeat(64),
   writerFence: 'ORDERLY',
 };
+it('does not accept a delivery exclusion on an approval that only preserves a crash source', () => {
+  const preserve = { ...proof, writerFence: 'COMPUTE_STOPPED', preserveOnly: true };
+  const deliveryProofDigest = 'e'.repeat(64);
+  expect(validateRecovery(scope, request, preserve, 1000)).toMatchObject({ preserveOnly: true });
+  expect(validateRecovery(scope, request, { ...proof, deliveryProofDigest }, 1000)).toMatchObject({
+    deliveryProofDigest,
+  });
+  expect(() =>
+    validateRecovery(scope, request, { ...preserve, deliveryProofDigest }, 1000),
+  ).toThrow('RECOVERY_DOCUMENT');
+});
 it('binds replay approval to account, deployment, expiry, historical writer and one eligible destination set', async () => {
   const db = new MemoryStore();
   const review = validateRecovery(scope, request, proof, 1000);

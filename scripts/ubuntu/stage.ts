@@ -22,6 +22,7 @@ import {
   type VerifiedRelease,
 } from './artifacts.js';
 import { requireProof } from './authority.js';
+import { verifyReconciliation } from './clone-reconciliation.js';
 import type { HostCloud } from './cloud.js';
 import {
   recoveryCredentialDigest,
@@ -453,9 +454,16 @@ export async function stage(
   recovery?: Recovery,
 ) {
   const { role } = cloud.cfg;
+  const inspecting = recovery && ['PREPARING', 'INSPECTING'].includes(recovery.phase);
+  if (inspecting)
+    requireProof(
+      recovery.reconcile === undefined && recovery.reconciledDigest === undefined,
+      'RECONCILIATION_PHASE',
+    );
+  else if (recovery) verifyReconciliation(recovery, verifiedMount());
   const release = await fetchRelease(cloud, revision, recovery);
   const m = release.manifest;
-  if (recovery && ['PREPARING', 'INSPECTING'].includes(recovery.phase)) {
+  if (inspecting) {
     await confirm();
     update('collector', { ...record('collector'), preparedRevision: revision });
     return;

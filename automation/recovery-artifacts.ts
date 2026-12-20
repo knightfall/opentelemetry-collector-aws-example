@@ -22,11 +22,16 @@ import { drainedEvidence } from './recovery-history.js';
 import type { RecoveryApproval } from './recovery-approval.js';
 import { bindDestinations, type Selection } from './recovery-evidence.js';
 import { authorization } from './recovery-source.js';
-import { matchesOriginalWriter, writerBindingDigest } from './recovery-state.js';
+import {
+  matchesOriginalWriter,
+  recoveryEvidenceDigest,
+  writerBindingDigest,
+} from './recovery-state.js';
 import { protection, type Guard, type Protected, type Source } from './recovery-storage.js';
 import { routeKey, startKey } from './registry.js';
 import type { Run } from './runtime.js';
 import { finalJournal } from './shutdown.js';
+import { deliveryProof } from './recovery-overlap.js';
 import { check, put, required } from './store.js';
 
 async function replayRegistration(w: Run) {
@@ -273,28 +278,30 @@ export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApprov
     return { permit, writerDigest, roles, drained, reader: ref, graph: original.templates.ingress };
   });
   const baseline = await finalJournal(w, context.permit, s.volumeId);
+  const proof = deliveryProof(baseline.queues);
   requireEvidence(
     baseline.digest === a.evidenceDigest &&
+      proof.deliveryProofDigest === a.deliveryProofDigest &&
       (!s.journalDigest || s.journalDigest === baseline.digest),
     'BASELINE_CHANGED',
   );
+  const receipt = {
+    baseline,
+    writerDigest: context.writerDigest,
+    ...(context.drained.length ? { drained: context.drained } : {}),
+    snapshotId: s.snapshotId,
+    sourceVolumeId: s.volumeId,
+    uuid: s.uuid,
+    releaseDigest: s.releaseDigest,
+    binaryDigest: s.binaryDigest,
+    revision: s.revision,
+    reader: context.reader,
+    storageDirectory: '/var/lib/otelcol/wal',
+    extension: 'file_storage/wal',
+    queueGeneration: s.queueGeneration,
+  };
   await w.change('register-baseline', async (now) => {
     const audit = await w.db.get(operation(w.ref, 'BASELINE'));
-    const receipt = {
-      baseline,
-      writerDigest: context.writerDigest,
-      ...(context.drained.length ? { drained: context.drained } : {}),
-      snapshotId: s.snapshotId,
-      sourceVolumeId: s.volumeId,
-      uuid: s.uuid,
-      releaseDigest: s.releaseDigest,
-      binaryDigest: s.binaryDigest,
-      revision: s.revision,
-      reader: context.reader,
-      storageDirectory: '/var/lib/otelcol/wal',
-      extension: 'file_storage/wal',
-      queueGeneration: s.queueGeneration,
-    };
     if (audit.value) {
       requireEvidence(isDeepStrictEqual(audit.value, receipt), 'BASELINE_CHANGED');
       return [];
@@ -305,7 +312,13 @@ export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApprov
       put(audit, receipt),
     ];
   });
-  return { roles: context.roles, graph: context.graph, drained: context.drained, baseline };
+  return {
+    roles: context.roles,
+    graph: context.graph,
+    drained: context.drained,
+    baseline,
+    proof: { ...proof, evidenceBinding: recoveryEvidenceDigest(a, receipt) },
+  };
 }
 
 async function render(w: Run, original: ObjectRef, queues: string[]) {

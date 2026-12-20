@@ -170,7 +170,9 @@ function verifyRecoveryStart(proof: StartProof) {
       r.hostGeneration === p.hostGeneration &&
       r.copyGeneration === p.volumeGeneration &&
       r.filesystemUuid === p.filesystemUuid &&
-      prepared.mount?.volumeGeneration === p.volumeGeneration &&
+      prepared.mount &&
+      prepared.mount.volumeGeneration ===
+        (r.reconcile ? r.replayMountGeneration : p.volumeGeneration) &&
       r.recoveryGeneration === p.recoveryGeneration &&
       r.routeGeneration === p.routeGeneration &&
       r.credentialDigest &&

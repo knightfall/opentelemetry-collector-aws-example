@@ -43,6 +43,8 @@ import * as quotas from '../../automation/quotas.js';
 import * as commands from '../../automation/ssm.js';
 import { recover } from '../../automation/recoverWalVolume.js';
 import { recoveryApprovalKey } from '../../automation/recovery-approval.js';
+import { canonical } from '../../automation/contracts.js';
+import { reconciliationDigest } from '../../scripts/ubuntu/wal-reconciliation.js';
 import { slotKey, startKey } from '../../automation/registry.js';
 import { renderEbs } from '../../collector/render/ebs.js';
 import { queueId } from '../../collector/render/routes.js';
@@ -116,9 +118,12 @@ function identities(id: string, count: number, wrapper = 'first-second-third') {
   const ids = Array.from({ length: count }, (_, i) => '2.' + digest + '.' + i);
   return hash([id, ...ids, ''].join('\0'));
 }
+const confirmed = { ordinal: 1, items: 2, wrapperSha256: hash('already-delivered') };
+const overlapQueue = queueId('a', 'logs');
 async function fixture(
   authorizationRevision: 'r0043' | typeof revision = 'r0043',
   preservedCrash = false,
+  overlap = false,
 ) {
   const writerFence = preservedCrash ? 'COMPUTE_STOPPED' : 'ORDERLY';
   const t = await harness('recoverWalVolume', request, recover);
@@ -215,6 +220,9 @@ async function fixture(
     issuedAt: t.now() - 10,
     expiresAt: t.now() + 240000,
     evidenceDigest: hash('baseline'),
+    ...(overlap
+      ? { deliveryProofDigest: hash(canonical([{ id: overlapQueue, batches: [confirmed] }])) }
+      : {}),
     document: { key: 'approvals/recovery/approval.json', versionId: 'v1', sha256: hash('proof') },
   };
   await db.seed(recoveryApprovalKey(example.id, 'approval'), proof);
@@ -328,6 +336,11 @@ async function fixture(
     vi.stubEnv(key, value);
 
   const faults = {
+    lateReconcile: false,
+    wrongReconcile: false,
+    failedReconcile: false,
+    alteredProof: false,
+
     wrongInstanceType: false,
     wrongRootIops: false,
     unknownInstance: false,
@@ -392,7 +405,20 @@ async function fixture(
       unknown: 0,
       permanent: 0,
       digest: hash(prior ? 'baseline' : 'replay'),
-      queues: prior ? queues : selected,
+      queues: prior
+        ? queues.map((q) =>
+            overlap && queueId(q.route, q.signal) === overlapQueue
+              ? {
+                  ...q,
+                  admitted: '5',
+                  delivered: '2',
+                  deliveredBatches: [
+                    faults.alteredProof ? { ...confirmed, ordinal: 0 } : confirmed,
+                  ],
+                }
+              : q,
+          )
+        : selected,
     };
   });
   sdkSend(S3Client.prototype).mockImplementation(async (cmd) => {
@@ -763,7 +789,18 @@ async function fixture(
           actionId: receipt.actionId,
           deviceBytes: 515 * 2 ** 30,
         };
-        if (replay) return { ...receipt, mount };
+        if (replay) {
+          if (!r.reconcile) return { ...receipt, mount };
+          reader = {
+            status: 'STARTED',
+            volumeId: clone,
+            snapshotId,
+            sourceVolumeId: volumeId,
+            readerDigest: offlineReader.sha256,
+            reconciliationDigest: reconciliationDigest(r),
+          };
+          return { ...receipt, mount, reader };
+        }
         reader = {
           status: 'STARTED',
           snapshotId,
@@ -837,7 +874,15 @@ async function fixture(
       };
     };
     if (reader?.status === 'STARTED') {
-      if (faults.lateScan) faults.lateScan = false;
+      if (reader.volumeId === clone) {
+        if (faults.lateReconcile) faults.lateReconcile = false;
+        else
+          reader = {
+            ...reader,
+            status: faults.failedReconcile ? 'FAILED' : 'EXITED',
+            ...(faults.wrongReconcile ? { reconciliationDigest: hash('other') } : {}),
+          };
+      } else if (faults.lateScan) faults.lateScan = false;
       else {
         const queues = faults.missingQueue
           ? rows.slice(1)
@@ -851,7 +896,24 @@ async function fixture(
                     }
                   : q,
               )
-            : rows;
+            : rows.map((q) =>
+                overlap && q.id === overlapQueue
+                  ? {
+                      ...q,
+                      dispatched: 1,
+                      items: 5,
+                      itemDigest: hash('physical-five'),
+                      excluded: {
+                        ordinals: [1],
+                        items: 2,
+                        batchDigest: hash(
+                          [q.id, '1.' + confirmed.wrapperSha256 + '.2', ''].join('\0'),
+                        ),
+                        remainingDigest: q.itemDigest,
+                      },
+                    }
+                  : q,
+              );
         reader = {
           ...reader,
           status: 'EXITED',
@@ -916,6 +978,44 @@ async function fixture(
   return { ...t, faults, volumes, data, projection, proof, rows, atLaunch: () => atLaunch };
 }
 
+it('keeps all five physical identities in the audit but opens only the three pending items after clone reconciliation', async () => {
+  const t = await fixture('r0043', false, true);
+  t.faults.lateReconcile = true;
+  const outcome = await t.invoke();
+  expect(outcome, JSON.stringify([outcome, t.effects])).toMatchObject({
+    status: 'SUCCEEDED',
+    phase: 'PARKED',
+  });
+  const r = await t.projection();
+  expect(r.reconciledDigest).toBe(reconciliationDigest(r));
+  expect((await t.db.get(operation(t.ref, 'DISPOSITION'))).value).toMatchObject({
+    entries: expect.arrayContaining([
+      expect.objectContaining({
+        id: overlapQueue,
+        physicalItems: 5,
+        items: 3,
+        replayed: '3',
+        disposition: 'CLEARED',
+      }),
+    ]),
+  });
+  expect(t.effects.filter((x) => x === 'replay-wal-PREPARE_MOUNT')).toHaveLength(1);
+  expect(t.effects.filter((x) => x === 'replay-wal-START_UNIT-collector')).toHaveLength(1);
+}, 30000);
+it.each(['wrongReconcile', 'failedReconcile', 'alteredProof'] as const)(
+  'refuses any replay graph or start after %s',
+  async (fault) => {
+    const t = await fixture('r0043', false, true);
+    t.faults[fault] = true;
+    const outcome = await t.invoke();
+    expect(outcome?.status).not.toBe('SUCCEEDED');
+    expect(t.effects).not.toContain('graph');
+    expect(t.effects.some((x) => x.startsWith('replay-wal-START'))).toBe(false);
+    expect(t.effects.includes('create-REPLAY')).toBe(fault !== 'alteredProof');
+    expect(t.volumes[0]?.State).toBe('available');
+  },
+  30000,
+);
 it('replays only approved queues on a second same-zone copy and preserves all evidence through clean detach', async () => {
   const t = await fixture();
   t.faults.lateScan = true;
@@ -1098,6 +1198,132 @@ async function successor(t: Awaited<ReturnType<typeof fixture>>, inspectHandoff 
   expect(next.getStatus()).toBe('SUCCEEDED');
   return next.getResult();
 }
+async function reconciliationHandoff() {
+  const t = await fixture('r0043', false, true);
+  t.faults.lateReconcile = true;
+  const usage = vi
+    .spyOn(History.prototype, 'usage', 'get')
+    .mockReturnValue({ operations: 12500, bytes: 500 });
+  const first = await t.invoke();
+  expect(first, JSON.stringify([first, t.effects])).toMatchObject({
+    status: 'SUCCEEDED',
+    phase: 'HANDOFF_REQUESTED',
+  });
+  expect((await t.db.get(operation(t.ref, 'HANDOFF#root#1'))).value).toMatchObject({
+    phase: 'REPLAY_MOUNTED',
+    copyId: clone,
+  });
+  expect(t.effects).not.toContain('graph');
+  usage.mockRestore();
+  t.advance(23 * 3600);
+  return t;
+}
+it('adopts an outstanding clone reconciliation without mounting, pruning or starting twice', async () => {
+  const t = await reconciliationHandoff();
+  const second = await successor(t, true);
+  expect(second, JSON.stringify([second, t.effects])).toMatchObject({
+    status: 'SUCCEEDED',
+    phase: 'PARKED',
+  });
+  for (const effect of ['replay-wal-PREPARE_MOUNT', 'replay-wal-START_UNIT-collector', 'graph'])
+    expect(t.effects.filter((x) => x === effect)).toHaveLength(1);
+}, 30000);
+
+it.each(['REPLAY_MOUNTED', 'OPEN'] as const)(
+  'retains disabled queues when the %s inspection changes during handoff',
+  async (phase) => {
+    for (const mode of ['omitted', 'cleared']) {
+      const t = phase === 'REPLAY_MOUNTED' ? await reconciliationHandoff() : await handoff(false);
+      const key = operation(t.ref, 'INSPECTION');
+      const receipt = (await t.db.get<{ selection: { entries: { disposition: string }[] } }>(key))
+        .value!;
+      const entries = receipt.selection.entries;
+      expect(entries.some((entry) => entry.disposition === 'PARKED')).toBe(true);
+      receipt.selection.entries =
+        mode === 'omitted'
+          ? entries.filter((entry) => entry.disposition !== 'PARKED')
+          : entries.map((entry) =>
+              entry.disposition === 'PARKED' ? { ...entry, disposition: 'CLEARED' } : entry,
+            );
+      await t.db.seed(key, receipt);
+      const starts = t.effects.filter((e) => e.includes('START_UNIT'));
+      expect(await successor(t)).toMatchObject({ status: 'BLOCKED' });
+      expect(t.effects.filter((e) => e.includes('START_UNIT'))).toEqual(starts);
+      expect((await t.db.get(operation(t.ref, 'DISPOSITION'))).value).toBeUndefined();
+    }
+  },
+  30000,
+);
+
+function afterProjection(
+  t: Awaited<ReturnType<typeof fixture>>,
+  phase: 'INSPECTED' | 'REPLAY_READY',
+  callback: () => Promise<void>,
+) {
+  const write = t.db.write.bind(t.db);
+  const inject = vi.fn(callback);
+  t.db.write = async (changes) => {
+    await write(changes);
+    if (
+      changes.some(
+        (c) =>
+          c.before.key.sk === 'RECOVERY#' + instanceId &&
+          (c.after as { phase?: string })?.phase === phase,
+      )
+    ) {
+      t.db.write = write;
+      await inject();
+    }
+  };
+  return inject;
+}
+
+it.each(['evidence', 'fence', 'preserve', 'interval', 'missing', 'batch', 'inspection'] as const)(
+  'stops before a start on changed replay evidence in %s',
+  async (fault) => {
+    const t = await fixture('r0043', true, true);
+    const changed = afterProjection(t, 'REPLAY_READY', async () => {
+      if (fault === 'inspection') {
+        const key = operation(t.ref, 'INSPECTION');
+        const receipt = (await t.db.get<{ selection: { entries: { disposition: string }[] } }>(key))
+          .value!;
+        receipt.selection.entries = receipt.selection.entries.filter(
+          (entry) => entry.disposition !== 'PARKED',
+        );
+        await t.db.seed(key, receipt);
+      } else if (fault === 'missing' || fault === 'interval' || fault === 'batch') {
+        const key = operation(t.ref, 'BASELINE');
+        const row = (
+          await t.db.get<{
+            baseline?: { digest: string; queues: { deliveredBatches?: { ordinal: number }[] }[] };
+          }>(key)
+        ).value!;
+        if (fault === 'missing') delete row.baseline;
+        else if (fault === 'interval') row.baseline!.digest = hash('other');
+        else
+          row.baseline!.queues.find(
+            (q) => q.deliveredBatches?.length,
+          )!.deliveredBatches![0]!.ordinal += 1;
+        await t.db.seed(key, row);
+      } else {
+        const update =
+          fault === 'preserve'
+            ? { preserveOnly: true }
+            : fault === 'fence'
+              ? { writerFence: 'ORDERLY' }
+              : { evidenceDigest: hash('other') };
+        await t.db.seed(recoveryApprovalKey(example.id, 'approval'), { ...t.proof, ...update });
+      }
+    });
+    const outcome = await t.invoke();
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(t.effects.filter((e) => e.includes('START_UNIT'))).toEqual([]);
+    expect(outcome).toMatchObject({ status: 'BLOCKED' });
+    expect((await t.db.get(operation(t.ref, 'DISPOSITION'))).value).toBeUndefined();
+  },
+  30000,
+);
+
 it.each(['wrongInstanceType', 'wrongRootIops'] as const)(
   'fences recovery launch capacity drift at %s without claiming the source',
   async (fault) => {
@@ -1171,24 +1397,9 @@ it.each([
   'refuses $row field $name drift (missing $missing) after REPLAY_READY and before sending START_UNIT',
   async (fault) => {
     const t = await fixture();
-    const write = t.db.write.bind(t.db);
-    let injected = false;
-    t.db.write = async (changes) => {
-      await write(changes);
-      if (
-        changes.some(
-          (c) =>
-            c.before.key.sk === 'RECOVERY#' + instanceId &&
-            (c.after as { phase?: string })?.phase === 'REPLAY_READY',
-        )
-      ) {
-        t.db.write = write;
-        injected = true;
-        await alterRuntime(t, fault);
-      }
-    };
+    const injected = afterProjection(t, 'REPLAY_READY', () => alterRuntime(t, fault));
     const result = await t.invoke();
-    expect(injected).toBe(true);
+    expect(injected).toHaveBeenCalledTimes(1);
     expect(t.effects).not.toContain('replay-wal-START_UNIT-collector');
     expect(result).toMatchObject({ status: 'BLOCKED' });
   },
@@ -1261,7 +1472,7 @@ it.each(['rollback', 'unresolved'] as const)(
   30000,
 );
 
-it.each(['confirmed', 'missing'] as const)(
+it.each(['confirmed', 'missing', 'changed baseline', 'changed inspection'] as const)(
   'reconciles a %s previous receipt before authorizing a second approved operation',
   async (previous) => {
     const t = await fixture();
@@ -1291,7 +1502,7 @@ it.each(['confirmed', 'missing'] as const)(
       request: { kind: 'recover', volumeId },
       outcome: { status: 'SUCCEEDED' },
     });
-    if (previous === 'confirmed')
+    if (previous !== 'missing')
       await t.db.seed(operation(prior, 'DISPOSITION'), {
         snapshotId,
         sourceVolumeId: volumeId,
@@ -1306,7 +1517,18 @@ it.each(['confirmed', 'missing'] as const)(
           },
         ],
       });
+    const updated = previous.startsWith('changed')
+      ? afterProjection(t, 'INSPECTED', async () => {
+          const ref = operation(t.ref, previous === 'changed baseline' ? 'BASELINE' : 'INSPECTION');
+          const receipt = await t.db.get<object>(ref);
+          await t.db.seed(ref, { ...receipt.value, snapshotId: 'snap-99999999999999999' });
+        })
+      : undefined;
     const result = await t.invoke();
+    if (updated) {
+      expect(updated).toHaveBeenCalledTimes(1);
+      expect((await t.db.get(operation(t.ref, 'DISPOSITION'))).value).toBeUndefined();
+    }
     expect(result).toMatchObject(
       previous === 'confirmed' ? { status: 'SUCCEEDED', phase: 'PARKED' } : { status: 'BLOCKED' },
     );

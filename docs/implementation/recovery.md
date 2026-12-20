@@ -35,7 +35,7 @@ For a retired writer, match the separate `STOP` authorization and `EXIT` receipt
 
 For a lost owner whose slot is still present, the watchdog can retain a positive `TERMINATED#<instance>` observation after EC2 forgets the instance. Match deployment, account, Region, role, instance and observation time. An absent instance alone proves nothing. A conflicting slot, failed isolation or missing evidence blocks the claim.
 
-After `PRESERVED`, keep the original and locked image. Replay requires a separate review, a new operation ID and a fresh approval without `preserveOnly`. Match the original evidence digest again. An ambiguous prior snapshot request requires incident reconciliation before any further mutation.
+A preservation-only approval must omit `deliveryProofDigest`. After `PRESERVED`, keep the original and locked image. Replay requires a separate review, a new operation ID and a fresh approval without `preserveOnly`. Match the original evidence digest again. An ambiguous prior snapshot request requires incident reconciliation before any further mutation.
 
 ### Lost host during a resize
 
@@ -107,11 +107,24 @@ The qualified writer must record each stable identity at admission, preserve it 
 3. The independent journal returns this digest for the pending identities at the original fence. The disposable reader computes it directly from the preserved bytes. The controller compares every queue including parked and empty queues **before** it allocates the replay copy. An equal count with different identities is a hold. The physical database digest and inventory digest serve separate purposes.
 4. At replay exit, compute the digest for the confirmed delivered identities in that same original order. Sink receipt order and user-supplied telemetry attributes cannot define the identity. Require equality with the approved cohort and zero pending deliveries. The independent journal retains item-level evidence. The controller stores only the digests and counts.
 
+### When the sink confirmed delivery before a crash
+
+A successful write can precede deletion of the dispatched bbolt entry. A matching count alone cannot identify that entry. If ordinary shutdown reports `DELIVERY_REQUIRES_INSPECTION`, the writer can already be stopped with its slot retired while the disk remains `OPEN`. Keep the gate closed, preserve the incident and disk, and escalate for separately authorized resolution. Do not restart the original, change its status by hand or submit an orderly replay for that state.
+
+The following procedure applies only to a source that has independently passed the [isolated recovery gates](../automation/protocol.md#mount-the-replay-clone), including the applicable writer fence and locked snapshot. The stock binary remains unqualified. This procedure still depends on an independent journal and a qualified sender.
+
+1. At the original fence the journal may supply `deliveredBatches` for a queue. Each entry contains the numeric dispatched `ordinal`, the lowercase SHA-256 of the raw request in `wrapperSha256` and the positive item count in `items`. Require independent terminal receipts for **every** item in that wrapper. Keep ordinals strictly increasing and use at most 64 entries across all queues. A missing receipt, partial success, permanent rejection or unresolved call cannot authorize an exclusion. The closed replay interval never carries these candidates.
+2. The recovery reviewer binds the original `evidenceDigest` and a separate `deliveryProofDigest`. Use the [canonical projection](../../automation/recovery-overlap.ts) of nonempty `{id, batches}` objects in queue-ID order. Omit the second digest when there are no candidates. Recompute it from the independently fetched baseline before launching a worker and on each handoff. The journal supplies identities and counts only. Never include payloads or endpoint credentials.
+3. The read-only reader checks the separate inspection volume. Only dispatched entries found on disk may match. A candidate already absent needs no edit. For matches, hash the queue ID and each `<ordinal>.<wrapperSha256>.<items>` in bbolt byte order with a NUL after each field. Compare this digest, the excluded count and the remaining item digest with the approved evidence. Reject any unexplained difference. Keep both the original physical inventory and the pending subset in the audit.
+4. A queue with no outstanding work stays closed. Keep disabled queues parked. For a selected queue containing both delivered and pending requests, launch [the clone helper](../../scripts/ubuntu/wal-reader/reconcile.go) only after the inspection volume is detached. It checks the fresh replay clone, validates matched requests and metadata under an exclusive transaction, removes only confirmed dispatched requests, updates the dispatch list and proves the remaining identities. It never modifies the original or inspection copy. Each database commits separately. On partial completion, interruption, failed verification or uncertain exit, isolate the entire clone and require a new approved attempt from the locked snapshot. Never retry the edit in place.
+5. Before staging or granting any start, require the matching `EXITED` receipt and `reconciledDigest`. The [bound input](../../scripts/ubuntu/wal-reconciliation.ts) identifies the operation, worker, original writer instance and start ID, snapshot, all three distinct volumes, original mount generation, original binary, immutable release and reader, inspection and exact edit plan. A successor renews the mutation leases and observes that same job and mount. It cannot run the edit twice. The final delivery ledger must close the remaining cohort, including its exact item identities.
+
 ## Verify the result
 
 Read `OP#<deploymentId>#<operationId>` and the related deployment records.
 
 - `BASELINE` identifies the retained writer, release, reader, filesystem, storage layout and journal interval. `WORKER` binds the isolated host and launch token. The controller retains the original detached throughout.
+- Compare the [complete approval, baseline and inspection records](../automation/protocol.md#recovery-artifacts) with the worker's `evidenceBinding` and `inspectionBinding`. Include the disabled destinations. A matching inventory digest alone cannot prove that every parked queue remains accounted for. If any of those records changed during a handoff, hold the copies and investigate before authorizing another attempt.
 - The [worker controller](../../automation/recovery-worker.ts) writes `RECOVERY_LAUNCH#<operationId>` in the deployment partition in the same transaction that marks the action `ISSUING`. It records a unique account and token match before checking placement. The record reaches `OBSERVED` with the verified action, then `REGISTERED` with the worker projection and receipt. An earlier phase can contain a billable instance ID. Only the separately verified projection can authorize worker activity.
 - `INSPECTION` records the dedicated inspection copy, reader digest of the inventory, physical queue ranges, dispatched requests, decoded item counts, IDs and per-queue selection. The controller requires reader exit, unmount and confirmed detach before creating a fresh replay clone. An empty selection finishes without a replay start.
 - `RECOVERY#<instanceId>` binds the new mount, selected queues, immutable credential references and versions, route generation and versioned nonsecret graph at `recovery/<deploymentId>/<operationId>/<cloneId>/collector.yaml`. Its `REPLAY_READY` phase and the clone's `REPLAY_ATTACHED` disposition with `mountPhase=READY` permit the one-use start transaction. The Collector slot, projection and clone enter `OPEN` together before execution.
@@ -127,10 +140,17 @@ Read `OP#<deploymentId>#<operationId>` and the related deployment records.
 
 ## Local verification
 
+Run the [isolated Ubuntu checks](host.md#reproduce-local-checks) with a fresh package. Confirm that the installer restricts the write-capable helper to the recovery role and that only the selected synthetic queue changes on the second XFS copy. The guest's test plan crosses boots for this exercise. Production still requires current operation, boot, mount, proof and lease checks.
+
 ```bash
 npm run test:unit -- recoverWalVolume
 npm run test:automation -- recovery-permits
 npm run test:durable -- recovery
+OTELCOL_BINARY="$PWD/.local/bin/otelcol-contrib" \
+  go -C scripts/ubuntu/wal-reader test -mod=readonly -count=2 \
+    -tags integration,reconcile -run '^TestRealCollectorDeliveredOverlap$' -v .
 ```
+
+The [local overlap test](../../scripts/ubuntu/wal-reader/overlap_test.go) holds the first synthetic sink response, queues a second record and kills only the test Collector. A fresh, unmodified control copy sends both records after restart. The test supplies an explicit selection for the first dispatch on a different copy. That copy must send exactly the pending record and drain. The source and inspection files must still match the original bytes. The fixture supplies the selection to test the file operation. A lost reply by itself never authorizes exclusion.
 
 The tests exercise the official local durable runner with synthetic service responses. The positive path substitutes a different simulated binary digest only in the fixture. The actual stock pin remains blocked. These checks do not establish live IAM, EBS lock enforcement, physical device behavior, runtime admission safety or end-to-end delivery.

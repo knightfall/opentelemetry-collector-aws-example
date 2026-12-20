@@ -5,13 +5,14 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { cloudWatchConfig } from '../../scripts/ubuntu/monitor.js';
 import { fullCoverage, guard, peerServer, seed, senderStorage } from './services.js';
 import { readerPath, recordMount } from '../../scripts/ubuntu/records.js';
+import { serviceArguments, serviceExited } from '../../scripts/ubuntu/reader-service.js';
 import {
   archiveReader,
   inspectReader,
   readerArguments,
   verifiedInventory,
 } from '../../scripts/ubuntu/reader.js';
-import type { MountReceipt } from '../../scripts/ubuntu/contract.js';
+import type { MountReceipt, ReconcileQueue } from '../../scripts/ubuntu/contract.js';
 import {
   bootId,
   atomic,
@@ -22,6 +23,7 @@ import {
   run,
   runRoot,
   stateRoot,
+  trustedFile,
   show,
   systemctl,
   walPath,
@@ -42,6 +44,10 @@ import { dataUnits, firewall } from '../../scripts/ubuntu/units.js';
 
 const vol1 = 'vol-0123456789abcdef0';
 const vol2 = 'vol-0123456789abcdef1';
+const vol3 = 'vol-0123456789abcdef2';
+const planPath = stateRoot + '/actions/vm-plan.json';
+const selected = 'exporter_otlp_http_a_logs';
+const terminalOrdinals = { [selected]: [2] };
 const receiptPath = stateRoot + '/fixture.json';
 function enumerate(id: string) {
   guard();
@@ -135,6 +141,68 @@ function proveNoImplicitMount(receipt: MountReceipt) {
   assert.equal(readdirSync(walPath).length, 0);
 }
 
+async function waitForExit(job: string) {
+  for (let i = 0; i < 60; i++) {
+    await pause(500);
+    if (serviceExited(job)) return;
+  }
+  assert.fail('Timed out waiting for the isolated fixture service');
+}
+
+async function reconcileClone(expected: string[]) {
+  const digest = (name: string) => hash(readFileSync(walPath + '/' + name));
+  const before = expected.map(digest);
+  const job = 'otel-reconcile-' + hash(bootId()) + '.service';
+  const output = stateRoot + '/actions/vm-result';
+  atomic(output, '');
+  run(
+    '/usr/bin/systemd-run',
+    serviceArguments('/opt/otel/host/otel-reconcile-wal', job, output, planPath),
+  );
+  await waitForExit(job);
+  assert.equal(trustedFile(output, 64).toString(), 'RECONCILED\n');
+  assert.deepEqual(readdirSync(walPath).sort(), expected);
+  assert.deepEqual(
+    expected.filter((name, i) => digest(name) !== before[i]),
+    [selected],
+  );
+}
+
+async function verifyCommittedClone(expected: string[], previous: MountReceipt) {
+  const plan = JSON.parse(trustedFile(planPath, 16384).toString()) as { queues: [ReconcileQueue] };
+  const [row] = plan.queues;
+  assert.equal(row.id, selected);
+  const receipt = await mountVerified(
+    {
+      volumeId: previous.volumeId,
+      volumeGeneration: previous.volumeGeneration,
+      uuid: previous.filesystemUuid,
+      purpose: 'INSPECT',
+      actionId: 'guest-verify',
+      confirm: async () => guard(),
+    },
+    enumerate,
+  );
+  assert.equal(receipt.writable, false);
+  const token = hash(bootId());
+  const output = stateRoot + '/actions/inventory-' + token + '.json';
+  atomic(output, '');
+  run(
+    '/usr/bin/systemd-run',
+    readerArguments('/opt/otel/releases/r0042/wal-reader-linux-amd64', token, expected),
+  );
+  await waitForExit('otel-inspect-' + token + '.service');
+  const { queues } = verifiedInventory(trustedFile(output, 16384), expected);
+  const remaining = queues.find((q) => q.id === selected);
+  assert.ok(remaining?.decodable);
+  assert.equal(remaining.pending, 1);
+  assert.equal(remaining.dispatched, 0);
+  assert.equal(remaining.items, 1);
+  assert.equal(remaining.itemDigest, row.excluded.remainingDigest);
+  unmountVerified(receipt, enumerate);
+  console.log('OTEL_VM_RECONCILED');
+}
+
 async function main() {
   guard();
   const phase = process.argv[2];
@@ -142,7 +210,7 @@ async function main() {
   if (phase === 'peer') return peerServer();
   if (phase === 'sender') return senderStorage();
   if (phase === 'full') return fullCoverage();
-  assert.ok(phase && ['create', 'grow', 'copy', 'interrupt', 'hold'].includes(phase));
+  assert.ok(phase && ['create', 'grow', 'copy', 'reconcile', 'interrupt', 'hold'].includes(phase));
   checkedDirectory(runRoot, 0o755);
   const confirm = async () => guard();
   const actionId = 'guest-only';
@@ -221,7 +289,7 @@ async function main() {
     console.log('OTEL_VM_CREATED');
     return;
   }
-  const restored = phase === 'copy';
+  const restored = phase === 'copy' || phase === 'reconcile';
   let uuid: string;
   if (restored) {
     assert.equal(existsSync(receiptPath), false);
@@ -232,7 +300,7 @@ async function main() {
     assert.throws(() => preflight(previous));
     uuid = previous.filesystemUuid;
   }
-  const volumeId = restored ? vol2 : vol1;
+  const volumeId = phase === 'reconcile' ? vol3 : restored ? vol2 : vol1;
   assert.throws(() => selectDisk(enumerate(volumeId), volumeId, null));
   assert.throws(() =>
     selectDisk(enumerate(volumeId), volumeId, '00000000-0000-0000-0000-000000000000'),
@@ -244,12 +312,15 @@ async function main() {
       actionId,
       uuid,
       confirm,
-      purpose: restored ? 'INSPECT' : 'REPLAY',
+      purpose: phase === 'copy' ? 'INSPECT' : 'REPLAY',
     },
     enumerate,
   );
   assert.deepEqual(readdirSync(walPath).sort(), expected);
-  if (restored) {
+  if (phase === 'reconcile') {
+    assert.equal(receipt.writable, true);
+    await reconcileClone(expected);
+  } else if (restored) {
     assert.equal(receipt.writable, false);
     const executable = '/opt/otel/releases/r0042/wal-reader-linux-amd64';
     const token = hash(bootId());
@@ -260,6 +331,7 @@ async function main() {
       job,
       output,
       expectedQueues: expected,
+      terminalOrdinals,
       bootId: bootId(),
       sourceVolumeId: vol1,
       volumeId: vol2,
@@ -267,7 +339,7 @@ async function main() {
       status: 'STARTED',
       readerDigest: hash(readFileSync(executable)),
     });
-    run('/usr/bin/systemd-run', readerArguments(executable, token, expected));
+    run('/usr/bin/systemd-run', readerArguments(executable, token, expected, terminalOrdinals));
     let reader = inspectReader();
     for (let i = 0; i < 30 && reader?.status === 'STARTED'; i++) {
       await pause(500);
@@ -289,7 +361,7 @@ async function main() {
       const file = lstatSync(output);
       let valid = false;
       try {
-        verifiedInventory(readFileSync(output), expected);
+        verifiedInventory(readFileSync(output), expected, terminalOrdinals);
         valid = true;
       } catch {
         /* no output data in logs */
@@ -311,6 +383,20 @@ async function main() {
       assert.equal(item.dispatched, 1);
       assert.equal(item.items, 2);
     }
+    // Carry only synthetic metadata across guest boots. No production replay permit.
+    const row = inventory.find((q) => q.id === selected);
+    assert.ok(row?.excluded);
+    const { id, first, next, pending, dispatched, items, digest, excluded } = row;
+    assert.deepEqual(excluded.ordinals, [2]);
+    assert.equal(excluded.items, 1);
+    assert.ok(inventory.every((q) => q.id === selected || q.excluded === undefined));
+    atomic(
+      planPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        queues: [{ id, first, next, pending, dispatched, items, digest, excluded }],
+      }),
+    );
     console.log('OTEL_VM_INSPECTED');
   } else {
     testPreflight(receipt);
@@ -320,10 +406,17 @@ async function main() {
     assert.equal(result.deviceBytes, 2 ** 30);
     assert.equal((await growVerified(receipt, 1, confirm, enumerate)).blocks, result.blocks);
     assert.deepEqual(readdirSync(walPath).sort(), expected);
+    assert.equal(receipt.filesystemUuid, uuid);
+    for (const name of expected)
+      assert.equal(
+        hash(readFileSync(walPath + '/' + name)),
+        hash(readFileSync('/media/otel/queues/' + name)),
+      );
     console.log('OTEL_VM_GREW');
   }
   stageAgent(volumeId);
   unmountVerified(receipt, enumerate);
+  if (phase === 'reconcile') await verifyCommittedClone(expected, receipt);
   proveNoImplicitMount(receipt);
   console.log('OTEL_VM_UNMOUNTED');
 }

@@ -1,4 +1,9 @@
-import type { Source, Worker, WorkerIdentity } from './recovery-state.js';
+import {
+  recoveryEvidenceDigest,
+  type Source,
+  type Worker,
+  type WorkerIdentity,
+} from './recovery-state.js';
 export type { Worker } from './recovery-state.js';
 import { isDeepStrictEqual } from 'node:util';
 import { DescribeAutoScalingInstancesCommand } from '@aws-sdk/client-auto-scaling';
@@ -14,7 +19,15 @@ import { matchesNetwork } from '../scripts/ubuntu/network.js';
 import { fleet } from './admission.js';
 import { bounded, env } from './aws.js';
 import { compute, instanceView, tag } from './compute.js';
-import { Blocked, deployment, hash, instanceId, operation, requireEvidence } from './contracts.js';
+import {
+  Blocked,
+  canonical,
+  deployment,
+  hash,
+  instanceId,
+  operation,
+  requireEvidence,
+} from './contracts.js';
 import { actionKey, cancelPrepared, type Action } from './intents.js';
 import { active, guardLeases, held } from './leases.js';
 import { targets } from './drain.js';
@@ -366,11 +379,25 @@ async function machine(
 
 export async function authority(session: Session, r: Worker, now: number, volume?: string) {
   const { w, s, a } = session;
-  const [row, auth, id] = await Promise.all([
+  const [row, auth, id, baseline, inspection] = await Promise.all([
     required<Worker>(w.db, workerKey(w, r.instanceId)),
     replayAuthority(w, s, a, now, r),
     machine(session, r, r.instanceId, volume),
+    required(w.db, operation(w.ref, 'BASELINE'), 'BASELINE_CHANGED'),
+    r.inspectionDigest
+      ? required(w.db, operation(w.ref, 'INSPECTION'), 'INSPECTION_DIVERGED')
+      : undefined,
   ]);
+  requireEvidence(
+    r.evidenceBinding === recoveryEvidenceDigest(a, baseline.value),
+    'BASELINE_CHANGED',
+  );
+  requireEvidence(
+    inspection
+      ? r.inspectionBinding === hash(canonical(inspection.value))
+      : r.inspectionBinding === undefined,
+    'INSPECTION_DIVERGED',
+  );
   requireEvidence(
     id === r.instanceId &&
       r.authorized &&
@@ -390,7 +417,10 @@ export async function authority(session: Session, r: Worker, now: number, volume
       isDeepStrictEqual(r, row.value),
     'WORKER_CLAIM_LOST',
   );
-  return { row, guards: auth.guards };
+  return {
+    row,
+    guards: [...auth.guards, check(baseline), ...(inspection ? [check(inspection)] : [])],
+  };
 }
 
 export function generations(w: Run, id: string, s: Protected, copyId?: string) {
@@ -462,7 +492,10 @@ function launchParameters(w: Run, plan: WorkerIdentity) {
   };
 }
 
-export async function launchWorker(session: Session) {
+export async function launchWorker(
+  session: Session,
+  proof: Pick<Worker, 'deliveryProofDigest' | 'terminalOrdinals' | 'evidenceBinding'>,
+) {
   const { w, s, a } = session;
   const plan = await w.read('select-isolated-template', async (now) => {
     const approved = await replayAuthority(w, s, a, now, session.preflight?.plan);
@@ -599,6 +632,7 @@ export async function launchWorker(session: Session) {
         recoveryGeneration: w.lease('WAL#' + s.volumeId).generation,
         routeGeneration: a.routeGeneration,
         phase: 'PREPARING',
+        ...proof,
         authorized: true,
         expiresAt,
       };

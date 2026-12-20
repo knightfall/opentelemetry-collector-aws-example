@@ -354,6 +354,8 @@ For [`PREPARE_MOUNT`](../automation/protocol.md#mount-the-replay-clone) execute 
 
 Sync a receipt with action, boot, volume, generation, device, UUID, mount ID and verified writable path. Bind later checks to that same mount. Reconcile an interrupted mount with `inspect`. A different boot, conflicting evidence or uncertain mutation blocks reuse. Require `REPLAY_MOUNTED` before final staging. Each `START_UNIT` must verify the same live mount and a fresh unit permit. A missing mount fails the start without remounting.
 
+When [confirmed deliveries remain physically dispatched](../implementation/recovery.md#when-the-sink-confirmed-delivery-before-a-crash), the mount action starts a separate, one-shot `otel-reconcile-wal` job. Only the replay role installs it. The mounting code itself never opens the databases. The job runs as `otelcol` with private networking, no capabilities, a fixed WAL path and a bounded plan on standard input. The [host verifier](../../scripts/ubuntu/clone-reconciliation.ts) matches the archived inspection to the exact selected queues and verifies the executable digest before launch. Check a fresh job observation and successful output before staging, starting or unmounting. The ordinary inspection executable has no write mode.
+
 ## Inspect and extend XFS
 
 Merge this [Classic CloudWatch Agent disk configuration](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Agent-common-scenarios.html) into the root-managed `/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json` after verifying the active WAL mount. Preserve the built-in instance expression. Inject the **actual verified volume ID** as a literal custom dimension for this mount only. Never copy the example volume ID to other hosts.

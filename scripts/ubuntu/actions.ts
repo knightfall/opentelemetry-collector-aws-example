@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { expectedRevision, requireLease, requireProof } from './authority.js';
 import { absentServices } from './boot.js';
+import { archiveReconciliation, prepareReconciliation } from './clone-reconciliation.js';
 import type { HostCloud } from './cloud.js';
 import type { HostAction, HostResult, Intent, Recovery, Unit, Wal } from './contract.js';
 import { applyAgent } from './monitor.js';
@@ -195,6 +196,7 @@ async function storageAction(
       );
       await authorized();
       if (purpose === 'INSPECT') archiveReader(volumeId);
+      else if (recovery) archiveReconciliation(recovery, mount);
       unmountVerified(mount);
       recordMount(null);
       applyAgent(cloud.cfg.deploymentId, cloud.cfg.role, undefined, cloud.host.region);
@@ -238,6 +240,9 @@ async function storageAction(
   if (purpose === 'INSPECT') {
     await check();
     result.reader = launchReader(recovery, mount);
+  } else {
+    const receipt = await prepareReconciliation(recovery, mount, check);
+    if (receipt) result.reader = receipt;
   }
 }
 

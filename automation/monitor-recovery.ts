@@ -231,7 +231,8 @@ async function activeOwner(s: Scope, db: Store, w: Worker, now: number) {
   ))
     return false;
   if (op.attempt === w.attempt) return true;
-  if (op.attempt !== w.attempt + 1 || !['INSPECTING', 'OPEN'].includes(w.phase)) return false;
+  if (op.attempt !== w.attempt + 1 || !['INSPECTING', 'REPLAY_MOUNTED', 'OPEN'].includes(w.phase))
+    return false;
   // resumeHandoff atomically advances the operation and clears its outcome.
   // Only the linked work records carry the handoff proof during adoption.
   const read = async (attempt: number) => {
