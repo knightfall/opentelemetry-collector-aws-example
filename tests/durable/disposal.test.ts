@@ -26,13 +26,14 @@ import {
   operationKey,
 } from '../../automation/contracts.js';
 import { disposalApprovalKey, disposalInput } from '../../automation/disposal-approval.js';
-import { accept } from '../../automation/dispatch.js';
+import { accept, reference } from '../../automation/dispatch.js';
 import { drain } from '../../automation/drainCollector.js';
 import { handler as hook } from '../../automation/hook.js';
 import { hookKey, hookNames, initialHook } from '../../automation/hooks.js';
 import { watchServices } from '../../automation/monitor-fleet.js';
 import { watch } from '../../automation/retention-watchdog.js';
-import { fence } from '../../automation/monitor-guard.js';
+import { fence, incidentKey } from '../../automation/monitor-guard.js';
+import { reconcileWork } from '../../automation/monitor-work.js';
 import { required, type Store } from '../../automation/store.js';
 import { groupIds } from '../../automation/withdrawal.js';
 import { promiseCommands } from '../fixtures/commands.js';
@@ -64,7 +65,7 @@ const members = ['a', 'b', 'c'].map((zone, i) => ({
 async function setup(fault = '', mode: 'ebs' | 'msk' = 'ebs') {
   const scope = mode === 'ebs' ? s : msk,
     role = mode === 'ebs' ? 'ingress' : 'egress';
-  const { db, dispatch } = services();
+  const { db, dispatch, work } = services();
   const request = {
     schemaVersion: 1 as const,
     kind: 'dispose' as const,
@@ -106,7 +107,21 @@ async function setup(fault = '', mode: 'ebs' | 'msk' = 'ebs') {
     now - 1500,
   );
   await complete(db, priorAttemptId, 'BLOCKED');
-  if (fault !== 'incident')
+  if (fault === 'work-first' || fault === 'global-only') {
+    const ref = reference({ deploymentId: s.id, operationId: priorAttemptId });
+    const task = await required<WorkRow>(db, workKey(ref));
+    await reconcileWork(
+      s,
+      { ...work, now: () => now - 1250, status: async () => 'SUCCEEDED' },
+      { arn: task.value.executionArn!, name: task.value.executionName },
+    );
+    expect((await db.get(key('BLOCK'))).value).toEqual({
+      operationId: priorAttemptId,
+      reasonCode: 'WORK_BLOCKED',
+      at: now - 1250,
+    });
+  }
+  if (fault !== 'incident' && fault !== 'global-only')
     await fence(db, s.id, { instanceId: id, reasonCode: 'RETAINED_INSTANCE', at: now - 1200 });
   await t.seed('LOCK#HOST#' + id, {
     owner: priorAttemptId,
@@ -420,6 +435,7 @@ it.each(['normal', 'lost', 'lost-completion', 'broker'])(
 );
 it.each([
   'incident',
+  'global-only',
   'worker',
   'command',
   'pending-command',
@@ -448,10 +464,11 @@ it.each(['early', 'replay', 'unsafe-after', 'changed', 'missing-compute'])(
   },
 );
 
-it.each(['verified', 'changed', 'wrong-disk', 'prior-success'])(
+it.each(['verified', 'work-first', 'wrong-receipt', 'changed', 'wrong-disk', 'prior-success'])(
   'independently checks the new disposal receipt (%s)',
   async (fault) => {
-    const t = await setup();
+    const t = await setup(fault === 'work-first' ? fault : '');
+    const originalBlock = await required(t.db, key('BLOCK'));
     expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED' });
     const row = await required<WorkRow>(t.db, workKey(t.ref));
     const w = row.value;
@@ -464,6 +481,12 @@ it.each(['verified', 'changed', 'wrong-disk', 'prior-success'])(
         '/receipt',
     });
     if (fault === 'prior-success') await t.seed('OP#' + priorAttemptId, { phase: 'SUCCEEDED' });
+    if (fault === 'wrong-receipt')
+      await t.db.seed(incidentKey(s.id, { instanceId: id, reasonCode: 'RETAINED_INSTANCE' }), {
+        instanceId: members[0]!.InstanceId,
+        reasonCode: 'RETAINED_INSTANCE',
+        at: t.now() - 1200,
+      });
     const api = watchServices(s);
     api.inventory = async (role) => ({
       role,
@@ -479,9 +502,10 @@ it.each(['verified', 'changed', 'wrong-disk', 'prior-success'])(
     api.detached = async (volume, owner, az) =>
       fault !== 'wrong-disk' && volume === disk && owner === id && az === 'a';
     const report = await watch(s, t.db, api, t.now() + 20);
-    expect(report.HookIncidents).toBe(fault === 'verified' ? 0 : 1);
+    const verified = fault === 'verified' || fault === 'work-first';
+    expect(report.HookIncidents).toBe(verified ? 0 : 1);
     const h = await required<{ verified?: boolean }>(t.db, hookKey(t.selector));
-    expect(!!h.value.verified).toBe(fault === 'verified');
-    expect((await t.db.get(key('BLOCK'))).value).toMatchObject({ reasonCode: 'RETAINED_INSTANCE' });
+    expect(!!h.value.verified).toBe(verified);
+    expect(await required(t.db, key('BLOCK'))).toEqual(originalBlock);
   },
 );

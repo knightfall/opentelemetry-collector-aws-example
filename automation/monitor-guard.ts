@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { Pending } from '../scripts/ubuntu/contract.js';
 import { Blocked, deployment, hash, requireEvidence, operationSchema } from './contracts.js';
-import { check, put, type Change, type Store } from './store.js';
+import { check, put, required, type Change, type Store } from './store.js';
 
 export const sweep = operationSchema
   .pick({ deploymentId: true })
@@ -20,6 +20,26 @@ export const incidentKey = (id: string, incident: Omit<Incident, 'at'>) =>
     'INCIDENT#' +
       hash(JSON.stringify([incident.reasonCode, incident.instanceId, incident.operationId])),
   );
+
+// BLOCK holds the deployment's first cause, which may identify only a worker.
+// Retention is independently recorded for the exact host by fleet observation.
+export async function retainedIncident(db: Store, id: string, instanceId: string) {
+  const reasonCode = 'RETAINED_INSTANCE';
+  const receipt = await required<Incident>(
+    db,
+    incidentKey(id, { instanceId, reasonCode }),
+    'NO_RETENTION_INCIDENT',
+  );
+  const incident = receipt.value;
+  requireEvidence(
+    incident.instanceId === instanceId &&
+      incident.reasonCode === reasonCode &&
+      incident.operationId === undefined &&
+      Number.isSafeInteger(incident.at),
+    'PRIOR_INCIDENT_MISMATCH',
+  );
+  return receipt;
+}
 
 // A watchdog cannot assert ownership of a worker lease. It can revoke admission independently.
 // Keep the first cause on BLOCK and one immutable receipt for each subsequent distinct incident.

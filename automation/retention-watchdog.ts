@@ -38,7 +38,7 @@ import {
   type WatchInventory,
 } from './hooks.js';
 import { emit } from './metrics.js';
-import { blockKey, fence, sweep, visit, type Incident } from './monitor-guard.js';
+import { blockKey, fence, retainedIncident, sweep, visit, type Incident } from './monitor-guard.js';
 import { watchServices, type FleetView, type WatchServices } from './monitor-fleet.js';
 import { check, put, required, type Change, type Present, type Store } from './store.js';
 
@@ -173,11 +173,12 @@ async function disposalProof(
       worker.outcome?.phase === 'DISPOSED',
     'DISPOSAL_MISMATCH',
   );
-  const [intent, archive, old, block] = await Promise.all([
+  const [intent, archive, old, block, incident] = await Promise.all([
     required<Disposal>(db, disposalKey(s.id, h.instanceId)),
     required<Hook>(db, deployment(s.id, 'ARCHIVED_HOOK#' + prior)),
     required<OperationRow>(db, operationKey({ deploymentId: s.id, operationId: prior })),
     required<Incident>(db, blockKey(s.id)),
+    retainedIncident(db, s.id, h.instanceId),
   ]);
   const d = intent.value;
   requireEvidence(
@@ -205,7 +206,8 @@ async function disposalProof(
       !archive.value.verified &&
       old.value.operationId === prior &&
       (old.value.phase === 'BLOCKED' || old.value.phase === 'FAILED') &&
-      block.value.instanceId === h.instanceId &&
+      incident.value.at >= archive.value.startedAt &&
+      incident.value.at <= d.issuedAt &&
       view.retention &&
       view.desired === d.desiredCapacity &&
       view.members.size === d.desiredCapacity &&
@@ -215,7 +217,7 @@ async function disposalProof(
         : d.volumeId && (await aws.detached(d.volumeId, h.instanceId, d.az)) === true),
     'DISPOSAL_MISMATCH',
   );
-  return [check(intent), check(archive), check(old), check(block)];
+  return [check(intent), check(archive), check(old), check(block), check(incident)];
 }
 
 // Only the sealed handler may resolve a lifecycle action. Verification is a separate,

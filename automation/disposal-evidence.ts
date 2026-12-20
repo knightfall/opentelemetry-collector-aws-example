@@ -19,7 +19,7 @@ import { functionArn, reference } from './dispatch.js';
 import type { DrainReceipt } from './drainCollector.js';
 import { hookKey, type Hook } from './hooks.js';
 import type { Lock } from './leases.js';
-import { blockKey, incidentKey, type Incident } from './monitor-guard.js';
+import { blockKey, retainedIncident, type Incident } from './monitor-guard.js';
 import { protectedRecord, type Protected } from './recovery-storage.js';
 import { pendingKey, slotKey, startKey, type Rollout } from './registry.js';
 import type { Run } from './runtime.js';
@@ -72,11 +72,7 @@ export async function priorEvidence(w: Run, a: DisposalReview, now: number, arch
   const [review, block, incident, gate, h, op, worker, ...slots] = await Promise.all([
     approvedDisposal(w.s, w.db, w.ref.operationId, w.input, now),
     required<Incident>(w.db, blockKey(w.s.id), 'ADMISSION_NOT_FENCED'),
-    required<Incident>(
-      w.db,
-      incidentKey(w.s.id, { reasonCode: 'RETAINED_INSTANCE', instanceId: id }),
-      'NO_RETENTION_INCIDENT',
-    ),
+    retainedIncident(w.db, w.s.id, id),
     w.db.get<Rollout>(pendingKey(w.s.id)),
     required<Hook>(w.db, archived ? deployment(w.s.id, 'ARCHIVED_HOOK#' + prior) : priorKey(a)),
     required<OperationRow>(w.db, operationKey(ref)),
@@ -90,10 +86,7 @@ export async function priorEvidence(w: Run, a: DisposalReview, now: number, arch
   requireEvidence(
     isDeepStrictEqual(review.value, a) &&
       a.expiresAt > now + 60 &&
-      block.value.instanceId === id &&
       (!gate.value || gate.value.grantsState === 'BLOCKED') &&
-      incident.value.instanceId === id &&
-      incident.value.reasonCode === 'RETAINED_INSTANCE' &&
       incident.value.at >= old.startedAt &&
       incident.value.at <= a.issuedAt &&
       old.deploymentId === w.s.id &&
