@@ -70,13 +70,24 @@ function environment(
         throw new Error('Expected exact, independently approved qualification reference');
       vars.QUALIFICATION_REF = JSON.stringify(ref.data);
     }
-    const projection = ({ min, desired, max, templateGeneration, amiId }: Environment['host']) => ({
+    const projection = ({
       min,
       desired,
       max,
       templateGeneration,
       amiId,
+      instanceType,
+      acceptedTemplate,
+    }: Environment['host']) => ({
+      min,
+      desired,
+      max,
+      templateGeneration,
+      amiId,
+      instanceType,
+      acceptedTemplate,
     });
+    vars.VOLUME_KEY_ARN = store.keys.volume.attrArn;
     vars.FLEET_PLAN = JSON.stringify({
       ingress: projection(props.host),
       ...(props.egress ? { egress: projection(props.egress) } : {}),
@@ -140,9 +151,9 @@ function environment(
     vars.JOURNAL_STAGE = props.evidence.stage;
   }
   if (fleets.recovery && props.buffer.durability === 'ebs') {
-    if (inventory || controller) {
+    if (controller) {
       vars.WAL_KEY_ARN = store.keys.volume.attrArn;
-      if (controller) vars.MAX_WAL_GIB = String(props.buffer.maxWalGiB);
+      vars.MAX_WAL_GIB = String(props.buffer.maxWalGiB);
     }
     if (inventory || handler === 'recoverWalVolume') {
       vars.RECOVERY_TEMPLATE_ID = fleets.recovery.ref;

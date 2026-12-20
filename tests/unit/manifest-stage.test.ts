@@ -120,6 +120,28 @@ it.each(['ebs', 'msk'] as const)(
     await expect(store.put(ref.key, Buffer.from('conflicting'))).rejects.toThrow();
   },
 );
+it('binds the new queue limit to the release while keeping existing occupancy separate', async () => {
+  const { put, output, source, stage } = fixture('ebs');
+  const evidence = { ...structuredClone(ebsEvidence), deployedQueueBytes: 16.875 * 2 ** 30 };
+  put('capacity.json', JSON.stringify(evidence));
+  const first = await stage();
+  const active = parseManifest(readFileSync(join(output, first.candidate.manifestKey)));
+  expect(active.storage).toMatchObject({ queueBytesPerSignal: 33.75 * 2 ** 30 });
+  const graph = parse(readFileSync(join(output, active.templates.ingress.key), 'utf8'));
+  for (const exporter of Object.values(graph.exporters))
+    expect(exporter).toMatchObject({ sending_queue: { queue_size: 33.75 * 2 ** 30 } });
+  evidence.deployedQueueBytes = 33.75 * 2 ** 30;
+  evidence.startingBytes['b.logs'] = 2 ** 30;
+  put('active.yaml', source);
+  put('capacity.json', JSON.stringify(evidence));
+  const next = { revision: 'r0042', expectedRevision: 'r0041', active: first.candidate };
+  await expect(stage({ ...next, flags: { strategy: 'ssm' } })).rejects.toThrow(/queue/);
+  const candidate = await stage({ ...next, flags: { strategy: 'instance-refresh' } });
+  const updated = parseManifest(readFileSync(join(output, candidate.candidate.manifestKey)));
+  expect(updated.storage).toMatchObject({ queueBytesPerSignal: 35.75 * 2 ** 30 });
+  expect(updated.compatibility).not.toEqual(active.compatibility);
+});
+
 it('rechecks the pinned predecessor and carries forward switches omitted by the caller', async () => {
   const { stage, put, source, output } = fixture('ebs');
   const first = await stage({ flags: { otlpUrlEnabled: 'false' } });

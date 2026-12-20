@@ -15,6 +15,7 @@ const temporary = new Set([
   'RequestLimitExceeded',
   'ServiceUnavailable',
   'ServiceUnavailableException',
+  'ServiceException',
   'InternalServerError',
   'InternalServerException',
   'TimeoutError',
@@ -59,17 +60,19 @@ export class History {
     private readonly jitter = () => Math.random(),
     private readonly remaining = () => ctx.lambdaContext.getRemainingTimeInMillis(),
   ) {}
-  private budget(reserve = 32) {
+  private budget(final: boolean, bytes = 60000 + 512) {
+    const reserve = final ? 0 : 32;
     requireEvidence(
-      this.calls + this.waits < 20000 - reserve && this.bytes < 64 * 1024 * 1024 - reserve * 65536,
+      this.calls + this.waits < 20000 - reserve &&
+        this.bytes + bytes <= 64 * 1024 * 1024 - reserve * 65536,
       'HISTORY_LIMIT',
     );
   }
   get usage() {
     return { operations: this.calls + this.waits, bytes: this.bytes };
   }
-  async pause(label: string, seconds: number) {
-    this.budget();
+  async pause(label: string, seconds: number, final = false) {
+    this.budget(final, 256);
     requireEvidence(Number.isInteger(seconds) && seconds > 0 && seconds <= 300, 'INVALID_WAIT');
     await this.ctx.wait('wait-' + ++this.waits + '-' + label, { seconds });
     this.bytes += 256;
@@ -90,7 +93,7 @@ export class History {
     let attempt = 0;
     let yields = 0;
     for (;;) {
-      this.budget(final ? 0 : 32);
+      this.budget(final);
       const name = label + '-' + ++this.calls;
       const status: Result<T> = await this.ctx.step<Result<T>>(name, async () => {
         if (this.remaining() < 30000) return { kind: 'yield' };
@@ -122,11 +125,11 @@ export class History {
           throw new Blocked(status.code);
         case 'retry':
           attempt++;
-          await this.pause('retry', status.delay);
+          await this.pause('retry', status.delay, final);
           break;
         case 'yield':
           requireEvidence(++yields <= 8, 'INVOCATION_BUDGET');
-          await this.pause('yield', 1);
+          await this.pause('yield', 1, final);
           break;
       }
     }

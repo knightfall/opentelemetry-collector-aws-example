@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import type { HostTemplate } from './host-capacity.js';
 // Host-readable projections in DEPLOY#<deploymentId>. Times are Unix seconds.
 // Never copy credentials, queue contents or command text into these records.
 export const hostVerbs = [
@@ -109,7 +110,8 @@ export type HostPolicy = {
   account: string;
   region: string;
   amiId: string;
-  previousTemplate?: { id: string; version: number; amiId: string };
+  template: HostTemplate;
+  previousTemplate?: HostTemplate & { amiId: string };
   availabilityZones: readonly string[];
   asg?: string;
   listenerFqdn?: string;
@@ -240,6 +242,7 @@ export type StartPermit = Slot & {
   recoveryGeneration?: number;
   credentialDigest?: string;
   invocationId?: string;
+  pid?: number;
   processStart?: string;
   probeId?: string;
   markerVerdict?: 'PASS' | 'FAIL';
@@ -286,6 +289,7 @@ export type MountReceipt = {
   actionId?: string;
   freeBytes?: number;
   deviceBytes?: number;
+  filesystemBytes?: number;
 };
 export type SenderEvidence = {
   startId: string;

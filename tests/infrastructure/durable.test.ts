@@ -94,11 +94,18 @@ describe.each(['ebs', 'msk'] as const)('%s versioned workflows', (mode) => {
       (row) => row.Properties.Handler === 'configureInventory.handler',
     )!.Properties.Environment.Variables;
     expect(registry).toMatchObject({
+      VOLUME_KEY_ARN: expect.anything(),
       INGRESS_PROFILE_ARN: expect.anything(),
       INGRESS_GROUP_ID: expect.anything(),
       SECONDARY_PROFILE_ARN: expect.anything(),
       SECONDARY_GROUP_ID: expect.anything(),
       APP_SUBNETS: expect.anything(),
+    });
+    expect(JSON.parse(String(registry.FLEET_PLAN))).toMatchObject({
+      ingress: { instanceType: props.host.instanceType, acceptedTemplate: null },
+      ...(props.egress
+        ? { egress: { instanceType: props.egress.instanceType, acceptedTemplate: null } }
+        : {}),
     });
     expect(registry.INGRESS_PROFILE_ARN).not.toEqual(registry.SECONDARY_PROFILE_ARN);
     expect(registry.INGRESS_GROUP_ID).not.toEqual(registry.SECONDARY_GROUP_ID);
@@ -258,6 +265,12 @@ it('keeps mutable candidate versions local across two successive EBS syntheses',
     const inventory = code.find((f) => f.Properties.Handler === 'configureInventory.handler')!
       .Properties.Environment.Variables;
     expect(inventory.RECOVERY_TEMPLATE_ID).toHaveProperty('Fn::ImportValue');
+    expect(JSON.parse(String(inventory.FLEET_PLAN))).toMatchObject({
+      ingress: {
+        instanceType: props.host.instanceType,
+        acceptedTemplate: props.host.acceptedTemplate,
+      },
+    });
     expect(inventory.BOOTSTRAP_DIGESTS).toContain('"replay"');
     expect(JSON.stringify(code)).not.toContain('RECOVERY_TEMPLATE_VERSION');
     return { published, templates: c.findResources('AWS::EC2::LaunchTemplate') };

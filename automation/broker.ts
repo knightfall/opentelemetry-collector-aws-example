@@ -87,12 +87,15 @@ export async function readGroup(
 ): Promise<KafkaSample> {
   const topic = deploymentId + '.' + group.split('.')[2];
   const observedAt = now();
-  const metadata = await admin.metadata({
-    topics: [topic],
-    autocreateTopics: false,
-    forceUpdate: true,
-  });
-  const t = metadata.topics.get(topic);
+  const describeTopic = async () => {
+    const metadata = await admin.metadata({
+      topics: [topic],
+      autocreateTopics: false,
+      forceUpdate: true,
+    });
+    return metadata.topics.get(topic);
+  };
+  const t = await describeTopic();
   requireEvidence(
     t &&
       t.id &&
@@ -101,9 +104,40 @@ export async function readGroup(
       t.partitionsCount <= MAX_MSK_PARTITIONS,
     'TOPIC_ID_UNKNOWN',
   );
-  const partitionIndexes = Array.from({ length: t.partitionsCount }, (_, i) => i);
-  const read = (timestamp: bigint) =>
-    admin.listOffsets({
+  const { id: topicId, partitionsCount } = t;
+  const partitionIndexes = Array.from({ length: partitionsCount }, (_, i) => i);
+  const membership = async () => {
+    const description = (await admin.describeGroups({ groups: [group] })).get(group);
+    requireEvidence(
+      description && !description.error && description.id === group,
+      'GROUP_UNAVAILABLE',
+    );
+    const assignments = new Map<number, string>();
+    for (const [id, member] of description.members) {
+      requireEvidence(
+        id === member.id && !member.assignmentError && !member.metadataError && member.assignments,
+        'BAD_ASSIGNMENT',
+      );
+      for (const assignment of member.assignments.values()) {
+        requireEvidence(assignment.topic === topic, 'WRONG_TOPIC');
+        for (const part of assignment.partitions) {
+          requireEvidence(
+            partitionIndexes.includes(part) && !assignments.has(part),
+            'DUPLICATE_OWNER',
+          );
+          assignments.set(part, member.id);
+        }
+      }
+    }
+    return {
+      state: description.state,
+      protocol: description.protocol,
+      members: [...description.members.keys()].sort(),
+      owners: partitionIndexes.map((i) => assignments.get(i)),
+    };
+  };
+  const read = async (timestamp: bigint) => {
+    const offsets = await admin.listOffsets({
       topics: [
         {
           name: topic,
@@ -111,8 +145,18 @@ export async function readGroup(
         },
       ],
     });
-  const [members, offsets, low, high] = await Promise.all([
-    admin.describeGroups({ groups: [group] }),
+    const bounds = offsets.find((t) => t.name === topic)?.partitions;
+    requireEvidence(bounds?.length === partitionIndexes.length, 'OFFSET_MISSING');
+    return partitionIndexes.map((i) => {
+      const value = bounds.find((p) => p.partitionIndex === i)?.offset;
+      requireEvidence(value !== undefined && value >= 0n, 'OFFSET_MISSING');
+      return value;
+    });
+  };
+  // Classic DescribeGroups has no generation. Bracket the reads with the complete
+  // assignment. The controller separately pins the callback epoch and GROUP version.
+  const before = await membership();
+  const [offsets, low, high] = await Promise.all([
     admin.listConsumerGroupOffsets({
       groups: [{ groupId: group, topics: [{ name: topic, partitionIndexes }] }],
       requireStable: true,
@@ -120,51 +164,32 @@ export async function readGroup(
     read(-2n),
     read(-1n),
   ]);
-  const membership = members.get(group);
   const commits = offsets.find((g) => g.groupId === group)?.topics.find((t) => t.name === topic);
+  requireEvidence(commits?.partitions.length === partitionIndexes.length, 'GROUP_UNAVAILABLE');
+  const next = partitionIndexes.map((i) => {
+    const commit = commits.partitions.find((p) => p.partitionIndex === i)?.committedOffset;
+    requireEvidence(commit !== undefined && commit >= -1n, 'OFFSET_MISSING');
+    return commit;
+  });
+  // An append and commit can overtake the parallel end read. Recheck the end
+  // once, strictly after OffsetFetch. Preserve a missing, reset or still invalid
+  // commit so the reconciler can fence just that partition.
+  const end = partitionIndexes.some((i) => next[i]! > high[i]! || low[i]! > high[i]!)
+    ? await read(-1n)
+    : high;
+  const [after, current] = await Promise.all([membership(), describeTopic()]);
   requireEvidence(
-    membership &&
-      !membership.error &&
-      membership.id === group &&
-      commits &&
-      commits.partitions.length === partitionIndexes.length,
-    'GROUP_UNAVAILABLE',
+    current?.id === topicId &&
+      current.partitionsCount === partitionsCount &&
+      JSON.stringify(before) === JSON.stringify(after),
+    'BROKER_UNSTABLE',
   );
-  const assignments = new Map<number, string>();
-  for (const member of membership.members.values()) {
-    requireEvidence(
-      !member.assignmentError && !member.metadataError && member.assignments,
-      'BAD_ASSIGNMENT',
-    );
-    for (const assignment of member.assignments.values()) {
-      requireEvidence(assignment.topic === topic, 'WRONG_TOPIC');
-      for (const part of assignment.partitions) {
-        requireEvidence(
-          partitionIndexes.includes(part) && !assignments.has(part),
-          'DUPLICATE_OWNER',
-        );
-        assignments.set(part, member.id);
-      }
-    }
-  }
   const partitions = partitionIndexes.map((partition) => {
-    const lower = low
-      .find((t) => t.name === topic)
-      ?.partitions.find((p) => p.partitionIndex === partition)?.offset;
-    const upper = high
-      .find((t) => t.name === topic)
-      ?.partitions.find((p) => p.partitionIndex === partition)?.offset;
-    const commit = commits.partitions.find((p) => p.partitionIndex === partition)?.committedOffset;
-    requireEvidence(
-      lower !== undefined &&
-        upper !== undefined &&
-        lower >= 0n &&
-        lower <= upper &&
-        commit !== undefined &&
-        commit >= -1n,
-      'OFFSET_MISSING',
-    );
-    const memberId = assignments.get(partition);
+    const lower = low[partition]!,
+      upper = end[partition]!,
+      commit = next[partition]!;
+    requireEvidence(lower <= upper, 'OFFSET_MISSING');
+    const memberId = before.owners[partition];
     return {
       partition,
       logStartOffset: String(lower),
@@ -178,12 +203,13 @@ export async function readGroup(
     clusterArn,
     group,
     topic,
-    topicId: t.id,
+    topicId,
     observedAt,
     partitions,
-    state: membership.state,
-    members: [...membership.members.keys()].sort(),
+    state: before.state,
+    members: before.members,
   });
-  requireEvidence(sample.success && now() - observedAt <= 5, 'BROKER_UNSTABLE');
+  const elapsed = now() - observedAt;
+  requireEvidence(sample.success && elapsed >= 0 && elapsed <= 5, 'BROKER_UNSTABLE');
   return sample.data;
 }

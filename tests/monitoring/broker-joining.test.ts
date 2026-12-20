@@ -122,8 +122,8 @@ async function joining(strategy: Strategy = 'instance-refresh', rollback = false
           }
         : {
             lastSealedEpoch: 4,
-            ...(!frozen ? { joiningEpoch: 4 } : {}),
-            ...(early ? { hadOwner: true, ...(!frozen ? { joiningOffset: '8' } : {}) } : {}),
+            hadOwner: true,
+            ...(!frozen ? { joiningEpoch: 4, joiningOffset: '8' } : {}),
           }),
     };
   };
@@ -260,6 +260,74 @@ it('allows a final accounted commit since the last active closing sample but nev
     }),
   ).toEqual({ groups: 6, gaps: 3 });
 });
+
+async function closingLag(rollback: boolean) {
+  const t = await joining('instance-refresh', rollback);
+  const k = key('BROKER_LAG#example.a.logs');
+  await t.db.seed(k, {
+    clusterArn: 'cluster',
+    topicId: 'id-logs',
+    at: start - 60,
+    enabled: false,
+    routeGeneration: 2,
+    empty: false,
+    positions: [{ next: '7', end: '10', lag: 3, boundary: '10', boundaryAt: start - 60 }],
+  });
+  const closure = {
+    routeGeneration: 2,
+    epoch: 4,
+    offset: '8',
+    at: start - 30,
+    lagStamp: (await t.db.get(k)).stamp,
+  };
+  return { ...t, closure };
+}
+
+it.each([false, true])(
+  'accepts only the exact final commit observed at freeze after cutover (rollback = %s)',
+  async (rollback) => {
+    for (const mode of ['frozen', 'waiting'] as const) {
+      const { sweep, closure } = await closingLag(rollback);
+      expect(await sweep(0, mode, { closure })).toMatchObject({ gaps: 0, retainedLag: 6 });
+      expect(await sweep(60, 'waiting', { closure })).toMatchObject({ gaps: 0, retainedLag: 6 });
+      expect(
+        await sweep(120, 'waiting', {
+          closure: { ...closure, offset: '9' },
+          expectedNextOffset: '9',
+          joiningOffset: '9',
+          logEndOffset: '11',
+        }),
+      ).toEqual({ groups: 6, gaps: 3 });
+    }
+  },
+);
+
+it.each([
+  { epoch: 5 },
+  { epoch: 0 },
+  { offset: '7' },
+  { routeGeneration: 1 },
+  { routeGeneration: 4 },
+  { at: start - 80 },
+  { at: start + 1 },
+  { lagStamp: 'other' },
+  { lagStamp: null },
+])('rejects an unproven final commit with a mismatched closure %j', async (patch) => {
+  const { sweep, closure } = await closingLag(false);
+  for (const age of [0, 60]) {
+    expect(
+      (await sweep(age, 'waiting', { closure: { ...closure, ...patch } })).gaps,
+    ).toBeGreaterThan(0);
+  }
+});
+
+it.each([{ closure: undefined }, { hadOwner: false }, { joiningOffset: '7' }, { ownerEpoch: 2 }])(
+  'retains the seal requirements during an accounted closing advance %j',
+  async (patch) => {
+    const { sweep, closure } = await closingLag(true);
+    expect((await sweep(0, 'waiting', { closure, ...patch })).gaps).toBeGreaterThan(0);
+  },
+);
 
 it.each(['instance-refresh', 'ssm'] as const)(
   'monitors a multi-minute %s join and rollback without waiving the first owner',

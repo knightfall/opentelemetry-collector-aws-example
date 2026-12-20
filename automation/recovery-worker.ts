@@ -19,6 +19,7 @@ import { actionKey, cancelPrepared, type Action } from './intents.js';
 import { active, guardLeases, held } from './leases.js';
 import { targets } from './drain.js';
 import type { RecoveryApproval } from './recovery-approval.js';
+import { matchesTemplateCapacity, type HostCapacity } from '../scripts/ubuntu/host-capacity.js';
 import { preflightRegistration, replayAuthority } from './recovery-artifacts.js';
 import { sealedHost } from './recovery-evidence.js';
 import { workerTags, type RecoveryLaunch } from './recovery-launch.js';
@@ -61,10 +62,13 @@ async function template(
   s: Pick<Source, 'az' | 'keyArn'>,
   {
     ami,
+    capacity,
     generation,
     templateId,
     templateVersion,
-  }: Pick<WorkerIdentity, 'ami' | 'generation' | 'templateId' | 'templateVersion'>,
+  }: Pick<WorkerIdentity, 'ami' | 'generation' | 'templateId' | 'templateVersion'> & {
+    capacity: HostCapacity;
+  },
 ): Promise<WorkerIdentity> {
   const group = env('RECOVERY_GROUP_ID'),
     profile = env('RECOVERY_PROFILE_ARN');
@@ -99,6 +103,7 @@ async function template(
       t?.LaunchTemplateId === templateId &&
       t.VersionNumber === templateVersion &&
       d?.ImageId === ami &&
+      matchesTemplateCapacity(d, capacity) &&
       d.IamInstanceProfile?.Arn === profile &&
       tag(tags, 'DeploymentId') === w.s.id &&
       tag(tags, 'Fleet') === 'replay' &&
@@ -136,16 +141,26 @@ async function template(
 }
 
 // A detached, already preserved source needs no mutation to evaluate the
-// worker template. A stopped or interrupted writer follows preservation first.
-export async function preflightWorker(w: Run, a: RecoveryApproval): Promise<Preflight> {
+// worker template. Only a fresh crash without a protected image needs
+// preservation before replay preflight can be evaluated.
+export async function preflightWorker(w: Run, a: RecoveryApproval): Promise<Preflight | undefined> {
   const source = await w.read('preflight-source', async (now) => {
     const row = await required<Source>(w.db, walKey(w.s.id, a.volumeId));
     const s = row.value;
+    if (
+      a.writerFence === 'COMPUTE_STOPPED' &&
+      !s.snapshotId &&
+      !s.preservationDigest &&
+      !s.lastRecovery
+    )
+      return null;
     requireEvidence(
-      a.writerFence === 'ORDERLY' &&
+      !a.preserveOnly &&
+        s.writerFence === a.writerFence &&
+        (a.writerFence === 'ORDERLY' ||
+          (s.lastRecovery ? s.journalDigest : s.preservationDigest) === a.evidenceDigest) &&
         row.stamp &&
         s.volumeId === a.volumeId &&
-        s.writerFence === 'ORDERLY' &&
         s.disposition === 'PARKED' &&
         s.protectedBy &&
         s.protectedBy !== w.ref.operationId &&
@@ -158,6 +173,7 @@ export async function preflightWorker(w: Run, a: RecoveryApproval): Promise<Pref
     );
     return row;
   });
+  if (!source) return;
   try {
     const plan = await w.read('preflight-template', async (now) => {
       const approved = await preflightRegistration(w, source.value, a, now);
@@ -170,7 +186,7 @@ export async function preflightWorker(w: Run, a: RecoveryApproval): Promise<Pref
   }
 }
 
-// Restore only the exact orderly source checked before this operation. The
+// Restore only the exact protected source checked before this operation. The
 // original snapshot, writer fence, cohorts and prior dispositions stay intact.
 export async function rejectTemplate(
   w: Run,
@@ -182,7 +198,10 @@ export async function rejectTemplate(
   // A release or route revocation can be audited before the claim. After
   // acquisition it must retain the source for independent reconciliation.
   const beforeClaim =
-    !claim && ['REPLAY_REVOKED', 'UNREGISTERED_RELEASE', 'RELEASE_MISMATCH'].includes(reasonCode);
+    !claim &&
+    ['REPLAY_REVOKED', 'UNREGISTERED_RELEASE', 'RELEASE_MISMATCH', 'UNQUALIFIED_READER'].includes(
+      reasonCode,
+    );
   if (
     !beforeClaim &&
     ![
@@ -205,10 +224,17 @@ export async function rejectTemplate(
       w.db.get(operation(w.ref, 'PREFLIGHT_REJECTED')),
     ]);
     if (launch.value || worker.value) return false;
+    const resources = [
+      ...(a.writerFence === 'COMPUTE_STOPPED' ? ['HOST#' + source.value.owner] : []),
+      'WAL#' + a.volumeId,
+    ];
     if (
       claim &&
       !receipt.value &&
-      (w.leases.length !== 1 ||
+      (!isDeepStrictEqual(
+        w.leases.map((l) => l.resource),
+        resources,
+      ) ||
         !isDeepStrictEqual(row.value, claim.source) ||
         claim.source.protectedBy !== w.ref.operationId ||
         claim.source.recoveryStatus !== 'RECOVERING' ||
@@ -253,9 +279,12 @@ export async function rejectTemplate(
       return isDeepStrictEqual(receipt.value, proof) && isDeepStrictEqual(row.value, source.value);
     const { guards } = await active(w.db, w.ref, now);
     if (claim) {
-      const lease = await held(w.db, w.lease('WAL#' + a.volumeId), now, 60);
-      if (lease.value.outstanding?.length) return false;
-      guards.push(check(lease, now + 60), put(row, source.value));
+      for (const resource of resources) {
+        const lease = await held(w.db, w.lease(resource), now, 60);
+        if (lease.value.outstanding?.length) return false;
+        guards.push(check(lease, now + 60));
+      }
+      guards.push(put(row, source.value));
     } else {
       if (row.stamp !== source.stamp || w.leases.length) return false;
       guards.push(check(row));
@@ -263,7 +292,7 @@ export async function rejectTemplate(
     await w.db.write([...guards, check(action), check(launch), check(worker), put(receipt, proof)]);
     return true;
   });
-  if (claim && rejected) await w.unlock();
+  if (claim && rejected) await w.unlockAll();
 }
 async function machine(
   { w, s }: Session,

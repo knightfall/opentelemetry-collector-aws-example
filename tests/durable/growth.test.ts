@@ -5,7 +5,8 @@ import { ModifyVolumeCommand, DescribeVolumesModificationsCommand } from '@aws-s
 import { expand } from '../../automation/expandWalVolume.js';
 import { growthKey } from '../../automation/growth-queue.js';
 import { GiB, type GrowthIntent, type WalRecord } from '../../automation/growth.js';
-import { deployment } from '../../automation/contracts.js';
+import { deployment, hash } from '../../automation/contracts.js';
+import { actionKey } from '../../automation/intents.js';
 import { harness, example } from './harness.js';
 import * as disks from '../../automation/compute.js';
 import * as metrics from '../../automation/metrics.js';
@@ -90,6 +91,7 @@ async function setup(
     launchedAt: 1,
     root: 'vol-00000000000000000',
     wal: volumeId,
+    maxWalGiB: 700,
   });
   vi.spyOn(disks, 'describeVolume').mockImplementation(async () => ({
     VolumeId: volumeId,
@@ -225,6 +227,67 @@ it('reconciles a lost EBS response and grows XFS on a new fenced generation exac
   });
 }, 30000);
 
+it.each(['planning', 'issue', 'missing'] as const)(
+  'respects the predecessor WAL ceiling during %s before any modification',
+  async (phase) => {
+    const t = await setup();
+    const read = t.instance.getMockImplementation()!;
+    let count = 0;
+    t.instance.mockImplementation(async (...args) => {
+      const host = await read(...args);
+      if (phase === 'missing') {
+        const { maxWalGiB: _missing, ...without } = host;
+        return without;
+      }
+      return { ...host, maxWalGiB: phase === 'issue' && ++count === 1 ? 700 : 500 };
+    });
+    expect(await t.invoke()).toMatchObject(
+      phase === 'missing'
+        ? { status: 'BLOCKED', reasonCode: 'MISSING_CEILING' }
+        : { status: 'NO_OP', phase: 'RESIZE_NOT_ISSUED' },
+    );
+    expect(t.effects).toEqual([]);
+    expect((await t.db.get(growthKey(example.id, volumeId))).value).toBeUndefined();
+    expect(
+      (await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value,
+    ).not.toHaveProperty('owner');
+    if (phase !== 'missing')
+      expect(metrics.emit).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ WalGrowthCapped: 1 }),
+      );
+    expect((await t.db.get(deployment(example.id, 'WAL#' + volumeId))).value).not.toHaveProperty(
+      'growth',
+    );
+  },
+  30000,
+);
+it('keeps the growth reservation when an existing resize could have been issued', async () => {
+  const t = await setup();
+  const read = t.instance.getMockImplementation()!;
+  t.instance.mockImplementation(async (...args) => ({ ...(await read(...args)), maxWalGiB: 500 }));
+  const label = 'resize-' + volumeId;
+  const id =
+    label +
+    '-' +
+    hash(JSON.stringify([example.id, t.ref.operationId, t.ref.workId, t.ref.attempt, label])).slice(
+      0,
+      32,
+    );
+  const key = actionKey(t.ref, id);
+  await t.db.seed(key, { phase: 'ISSUING' });
+  expect(await t.invoke()).toMatchObject({ status: 'BLOCKED', reasonCode: 'GROWTH_FENCED' });
+  expect(t.effects).toEqual([]);
+  expect((await t.db.get(key)).value).toEqual({ phase: 'ISSUING' });
+  expect((await t.db.get(growthKey(example.id, volumeId))).value).toHaveProperty(
+    'growthOperationId',
+    t.ref.operationId,
+  );
+  expect((await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value).toHaveProperty(
+    'owner',
+    t.ref.operationId,
+  );
+}, 30000);
 const interrupted = {
   operationId: 'test-operation',
   size: 343,

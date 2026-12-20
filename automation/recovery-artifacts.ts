@@ -52,7 +52,7 @@ async function replayRegistration(w: Run) {
 
 function approvedRuntime(
   w: Run,
-  { inventory, policy }: Awaited<ReturnType<typeof replayRegistration>>,
+  { inventory, policy, replay }: Awaited<ReturnType<typeof replayRegistration>>,
   s: Pick<Source, 'az' | 'keyArn' | 'binaryDigest'>,
   a: RecoveryApproval,
   now: number,
@@ -60,6 +60,10 @@ function approvedRuntime(
   const p = policy.value;
   requireEvidence(
     p.role === 'wal-replay' &&
+      p.template?.id === replay.templateId &&
+      p.template.version === replay.version &&
+      p.template.capacity?.volumeKeyArn === s.keyArn &&
+      !p.template.capacity.wal &&
       p.amiId &&
       p.account === w.s.account &&
       p.deploymentId === w.s.id &&
@@ -78,7 +82,7 @@ function approvedRuntime(
       (!a.routes.includes('main') || p.runtimeProof.verified.includes('first-insert')),
     'RUNTIME_NOT_APPROVED',
   );
-  return { ami: p.amiId, expiresAt: p.runtimeProof.expiresAt };
+  return { ami: p.amiId, expiresAt: p.runtimeProof.expiresAt, capacity: p.template.capacity };
 }
 
 async function replayRoutes(w: Run, a: RecoveryApproval, now: number) {
@@ -101,6 +105,7 @@ async function replayRoutes(w: Run, a: RecoveryApproval, now: number) {
 }
 
 export async function preflightRegistration(w: Run, s: Source, a: RecoveryApproval, now: number) {
+  requireEvidence(!a.preserveOnly, 'PRESERVATION_ONLY');
   const registration = await replayRegistration(w);
   const { generation, replay } = registration;
   // A parked row can predate the stored digest. Resolve the exact approved
@@ -113,14 +118,27 @@ export async function preflightRegistration(w: Run, s: Source, a: RecoveryApprov
     'RUNTIME_NOT_APPROVED',
   );
   const historical = await manifest(w, s.revision, a.manifestDigest, now);
+  requireEvidence(historical.offlineReader?.sha256 === a.readerDigest, 'UNQUALIFIED_READER');
   const binaryDigest = historical.collector.binarySha256;
   requireEvidence(
     s.binaryDigest === undefined || s.binaryDigest === binaryDigest,
     'RUNTIME_NOT_APPROVED',
   );
-  const { ami } = approvedRuntime(w, registration, { az: s.az, keyArn, binaryDigest }, a, now);
+  const { ami, capacity } = approvedRuntime(
+    w,
+    registration,
+    { az: s.az, keyArn, binaryDigest },
+    a,
+    now,
+  );
   await replayRoutes(w, a, now);
-  return { ami, generation, templateId: replay.templateId, templateVersion: replay.version };
+  return {
+    ami,
+    capacity,
+    generation,
+    templateId: replay.templateId,
+    templateVersion: replay.version,
+  };
 }
 
 export async function replayAuthority(
@@ -130,6 +148,7 @@ export async function replayAuthority(
   now: number,
   plan?: { templateId: string; templateVersion: number; generation: number; ami: string },
 ) {
+  requireEvidence(!a.preserveOnly, 'PRESERVATION_ONLY');
   const registration = await replayRegistration(w);
   const { inventory, generation, replay, policy } = registration;
   const runtime = approvedRuntime(w, registration, s, a, now);
@@ -175,6 +194,7 @@ export async function replayAuthority(
       s.lockExpiresAt,
     ),
     ami: runtime.ami,
+    capacity: runtime.capacity,
     generation,
     templateId: replay.templateId,
     templateVersion: replay.version,

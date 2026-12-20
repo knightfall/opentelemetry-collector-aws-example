@@ -14,7 +14,7 @@ import {
   type RegistrationRequest,
   type ReleaseManifest,
 } from './manifest.js';
-import { checkTemplate, type ObjectStore } from './publish.js';
+import { checkTemplate, walQueueLimit, type ObjectStore } from './publish.js';
 
 const template = z.strictObject({
   id: z.string().regex(/^lt-(?:[0-9a-f]{8}|[0-9a-f]{17})$/),
@@ -55,6 +55,7 @@ export type ReleaseRow = {
   eligible: Role[];
   destinations: ReleaseManifest['destinations'];
   compatibility: string;
+  queueBytesPerSignal?: number;
   credentialVersions: ReleaseManifest['credentialVersions'];
   credentialRefs: ReleaseManifest['credentialRefs'];
   strategy: Approval['strategy'];
@@ -161,6 +162,10 @@ export async function registerRelease(
     durability: manifest.durability,
     eligible: (['main', 'a', 'b'] as const).filter((role) => manifest.eligible[role]),
     compatibility: manifest.compatibility,
+    ...('extension' in manifest.storage &&
+      manifest.storage.queueBytesPerSignal !== undefined && {
+        queueBytesPerSignal: manifest.storage.queueBytesPerSignal,
+      }),
     destinations: manifest.destinations,
     credentialVersions: manifest.credentialVersions,
     credentialRefs: manifest.credentialRefs,
@@ -183,7 +188,9 @@ export async function registerRelease(
       predecessor.candidate.revision !== expectedRevision ||
       predecessor.durability !== manifest.durability ||
       predecessor.deploymentId !== deploymentId ||
-      (approval.strategy === 'ssm' && predecessor.compatibility !== row.compatibility) ||
+      (approval.strategy === 'ssm' &&
+        (predecessor.compatibility !== row.compatibility ||
+          predecessor.queueBytesPerSignal !== row.queueBytesPerSignal)) ||
       (['main', 'a', 'b'] as const).some(
         (id) =>
           predecessor.destinations[id] &&
@@ -200,7 +207,11 @@ export async function registerRelease(
   for (const ref of artifactRefs(manifest)) {
     const bytes = await store.get(ref);
     verifyObject(ref, bytes);
-    if (templates.has(ref.key)) checkTemplate({ bytes, sha256: ref.sha256 });
+    if (templates.has(ref.key)) {
+      const graph = checkTemplate({ bytes, sha256: ref.sha256 });
+      if (manifest.durability === 'ebs' && walQueueLimit(graph) !== row.queueBytesPerSignal)
+        throw new Error('Incompatible WAL queue cap');
+    }
     if (manifest.offlineReader?.objectKey === ref.key) {
       verifyReaderLock(manifest.offlineReader, candidate.revision, manifest.storage.layout, bytes);
     }

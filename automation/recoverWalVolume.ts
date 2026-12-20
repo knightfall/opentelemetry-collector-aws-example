@@ -21,12 +21,17 @@ export async function recover(w: Run) {
   }
   try {
     const a = await w.read('approval', async (now) => (await authorization(w, now)).value);
+    if (a.preserveOnly) {
+      requireEvidence(!w.row.previousAttempt && w.ref.attempt === 1, 'UNLINKED_PRESERVATION');
+      const source = await prepareSource(w, i, a);
+      return w.success('PRESERVED', source.revision);
+    }
     if (w.row.previousAttempt) {
       const { session, observation } = await resume(w, a, started);
       return await replay(session, observation);
     }
     requireEvidence(w.ref.attempt === 1, 'UNLINKED_RECOVERY');
-    const preflight = a.writerFence === 'ORDERLY' ? await preflightWorker(w, a) : undefined;
+    const preflight = await preflightWorker(w, a);
     const s = await prepareSource(w, i, a, preflight?.source.stamp ?? undefined);
     try {
       return await replay({ w, s, a, started, ...(preflight ? { preflight } : {}) });

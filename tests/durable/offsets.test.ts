@@ -171,6 +171,12 @@ it.each([
 
 it.each([
   'enable',
+  'enable-after-close',
+  'enable-unused',
+  'enable-unused-conflict',
+  'enable-unused-after-ingress',
+  'enable-unused-advanced',
+  'reverse-after-ingress',
   'reverse-before-freeze',
   'reverse-after-freeze',
   'unproved-stop',
@@ -195,12 +201,23 @@ it.each([
       expectedRevision: 'r0001',
       revision: 'r0002',
     };
-    const rollback = change !== 'enable';
-    const original = { ...policy, allowed: ['main', 'a'], ingress: ['main', 'a'] } as const;
-    const closing = planRevision('msk', original, ['main']).first;
-    const prior = rollback ? closing : policy;
+    const rollback = !change.startsWith('enable');
+    const unused = change.startsWith('enable-unused');
+    const afterIngress =
+      change === 'enable-after-close' || change === 'reverse-after-ingress' || unused;
+    const original = {
+      ...policy,
+      allowed: ['main', 'a'],
+      ingress:
+        unused && change !== 'enable-unused-after-ingress'
+          ? (['main'] as const)
+          : (['main', 'a'] as const),
+    } as const;
+    const { first: closing, final: closed } = planRevision('msk', original, ['main']);
+    const prior = afterIngress ? closed : rollback ? closing : policy;
+    const initial = afterIngress ? closing : prior;
     const { first } = planRevision('msk', prior, original.allowed);
-    if (rollback) {
+    if (rollback && !afterIngress) {
       expect(closing).toMatchObject({
         phase: 'CLOSING',
         allowed: ['main'],
@@ -218,6 +235,11 @@ it.each([
       { kind: 'deploy', request: update },
       async (w) => {
         await w.lock('ROLLOUT', 'deployment');
+        if (afterIngress) {
+          await reconcilePositions(w, inventory, closing, ['a']);
+          await advance(w, 'cutover', (p) => sealed(p, 'INGRESS_READY'), closed, w.at + 2000);
+          await reconcilePositions(w, inventory, closed, ['a']);
+        }
         await advance(
           w,
           rollback ? 'return-policy' : 'first',
@@ -277,7 +299,7 @@ it.each([
       scope,
     );
     await t.seed('INVENTORY', inventory);
-    await t.seed('ROUTES', prior);
+    await t.seed('ROUTES', initial);
     if (rollback)
       await t.db.seed(operation(t.ref, 'ORIGINAL'), {
         base: { manifest: { revision: 'r0001' } },
@@ -305,6 +327,17 @@ it.each([
     });
     const groups = groupIds(scope.id, first.allowed);
     for (const { group, route, signal } of groups) {
+      if (afterIngress && !unused && route === 'a') {
+        await t.seed('BROKER_LAG#' + group, {
+          clusterArn,
+          topicId: 'id-' + signal,
+          at: t.now() - 60,
+          enabled: false,
+          routeGeneration: closing.routeGeneration,
+          empty: false,
+          positions: [{ next: '1', end: '3', lag: 2, boundary: '3', boundaryAt: t.now() - 60 }],
+        });
+      }
       await t.seed('GROUP#' + group + '#0', {
         deploymentId: scope.id,
         clusterArn,
@@ -312,12 +345,12 @@ it.each([
         topicId: 'id-' + signal,
         topic: scope.id + '.' + signal,
         partition: 0,
-        routeGeneration: prior.routeGeneration,
+        routeGeneration: initial.routeGeneration,
         established: true,
-        frozen: route === 'a' && (!rollback || change === 'reverse-after-freeze'),
+        frozen: route === 'a' && !afterIngress && (!rollback || change === 'reverse-after-freeze'),
         establishedAt: t.now() - 90,
         observedAt: t.now(),
-        logStartOffset: '0',
+        logStartOffset: unused && route === 'a' ? '2' : '0',
         expectedNextOffset: '2',
         logEndOffset: '3',
         ...(route === 'main'
@@ -328,7 +361,13 @@ it.each([
               ownerStartId: 'start',
               ownerInstanceId: 'host',
             }
-          : { lastSealedEpoch: change === 'unproved-stop' ? 0 : 4, hadOwner: true }),
+          : unused
+            ? {
+                createdBy: 'bootstrap',
+                lastSealedEpoch: 0,
+                hadOwner: change === 'enable-unused-conflict',
+              }
+            : { lastSealedEpoch: change === 'unproved-stop' ? 0 : 4, hadOwner: true }),
       });
     }
     vi.spyOn(aws, 'clock').mockImplementation(t.now);
@@ -337,6 +376,7 @@ it.each([
       const { group } = groupRequest.parse(input);
       const signal = group.split('.')[2]!;
       const live = group.includes('.main.');
+      if (afterIngress && !live) t.advance(10);
       return {
         deploymentId: scope.id,
         clusterArn,
@@ -349,14 +389,22 @@ it.each([
         partitions: [
           {
             partition: 0,
-            logStartOffset: '0',
-            committedNextOffset: '2',
+            logStartOffset: unused && !live ? '2' : '0',
+            committedNextOffset: !live && change === 'enable-unused-advanced' ? '3' : '2',
             logEndOffset: '3',
             ...(live ? { memberId: 'reader' } : {}),
           },
         ],
       };
     });
+    if (unused && change !== 'enable-unused') {
+      expect(await t.invoke()).toMatchObject({
+        status: 'BLOCKED',
+        reasonCode: 'POSITION_NOT_SEALED',
+      });
+      expect(observations).toHaveLength(0);
+      return;
+    }
     if (change === 'unproved-stop' || change === 'wrong-rollback') {
       expect(await t.invoke()).toMatchObject({
         status: 'BLOCKED',
@@ -370,10 +418,17 @@ it.each([
     expect((await t.db.get(deployment(scope.id, 'ROUTES'))).value).toEqual(first);
     for (const result of observations)
       expect(result).toMatchObject({ groups: 6, gaps: 0, lag: 3, retainedLag: 3 });
-    expect((await t.db.get(deployment(scope.id, 'GROUP#example.a.logs#0'))).value).toMatchObject({
+    const row = (await t.db.get(deployment(scope.id, 'GROUP#example.a.logs#0'))).value;
+    if (unused) expect(row).not.toHaveProperty('closure');
+    expect(row).toMatchObject({
       frozen: false,
-      joiningEpoch: 4,
+      joiningEpoch: unused ? 0 : 4,
+      joiningOffset: '2',
       routeGeneration: first.routeGeneration,
+      ...(afterIngress &&
+        !unused && {
+          closure: { routeGeneration: closing.routeGeneration, epoch: 4, offset: '2' },
+        }),
     });
   },
 );

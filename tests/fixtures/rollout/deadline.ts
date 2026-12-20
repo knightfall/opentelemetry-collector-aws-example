@@ -212,6 +212,9 @@ export async function failedDrain(strategy: 'instance-refresh' | 'ssm') {
           async status() {
             return 'FAILED';
           },
+          async lookup() {
+            throw new Error('Unexpected dispatch lookup');
+          },
           async detached() {
             return false;
           },

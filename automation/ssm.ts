@@ -176,6 +176,7 @@ export async function command(
     verb: `ssm-${args.verb}`,
     parameters: input,
     host: action,
+    deadline,
     seconds: Math.min(300, deadline - w.at),
     interval: 5,
     issue: async () =>

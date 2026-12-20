@@ -15,6 +15,7 @@ import {
   reconcileOwnership,
   type BrokerProof,
   type Callback,
+  type DispositionContext,
   type GroupRow,
   type Ownership,
   type Position,
@@ -23,7 +24,15 @@ import {
 import { groupRequest, kafkaSample, validateOffsets, type KafkaSample } from './kafka.js';
 import { provisionedGroups } from './msk-inventory.js';
 import { decimalOffset } from './partition.js';
-import { check, put, required, type Change, type Present, type Store } from './store.js';
+import {
+  check,
+  closeGrant,
+  put,
+  required,
+  type Change,
+  type Present,
+  type Store,
+} from './store.js';
 
 const evidenceSchema = z.strictObject({
   schemaVersion: z.literal(1),
@@ -45,7 +54,13 @@ export function brokerOutcomeKey(p: Position, epoch: number, offset: string, att
 
 // An assignment mismatch closes access immediately. Only a real revoke or a positive process
 // fence can seal the epoch. The original callback receipt must stop granting at the same instant.
-async function close(db: Store, owner: Ownership, row: Present<GroupRow>, now: number) {
+async function close(
+  db: Store,
+  owner: Ownership,
+  row: Present<GroupRow>,
+  now: number,
+  controls: Change[] = [],
+) {
   if (owner.status === 'closing' || owner.status === 'revoking' || owner.status === 'sealed')
     return;
   const [current, receipt] = await Promise.all([
@@ -55,17 +70,49 @@ async function close(db: Store, owner: Ownership, row: Present<GroupRow>, now: n
   requireEvidence(
     current.value.event.eventId === owner.event.eventId &&
       current.value.epoch === owner.epoch &&
+      identity(current.value.caller, current.value.event) === identity(owner.caller, owner.event) &&
       current.value.status === owner.status,
     'EVENT_SUPERSEDED',
   );
   await db.write([
     check(row),
-    put(current, { ...current.value, status: 'closing', updatedAt: now }),
+    ...controls,
+    current.value.status === 'granted'
+      ? closeGrant(current, now)
+      : put(current, { ...current.value, status: 'closing', updatedAt: now }),
     put(receipt, {
       fingerprint: receipt.value.fingerprint,
       response: { status: 'hold', epoch: owner.epoch },
     }),
   ]);
+}
+
+// A newer observation of the same assignment or a record claim can
+// race grant confirmation. Only retry the local writer check. An old
+// Kafka sample can never close against a newer group version.
+async function recheckGrant(ctx: DispositionContext, owner: Ownership, now: number) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const row = await required<GroupRow>(ctx.db, groupKey(owner.event));
+    const observations: Change[] = [];
+    try {
+      await binding(ctx, owner.event, now, observations);
+      return;
+    } catch (failure) {
+      try {
+        await close(
+          ctx.db,
+          owner,
+          row,
+          now,
+          observations.filter((c) => c.before.key.sk !== row.key.sk),
+        );
+      } catch (error) {
+        if (error instanceof Blocked && error.code === 'CONFLICT' && attempt < 2) continue;
+        throw error;
+      }
+      throw failure;
+    }
+  }
 }
 
 // Only an independently verified, immutable receipt for this exact attempt can settle it.
@@ -243,8 +290,18 @@ async function partition(
       requireEvidence(!sample.members.includes(owner.event.memberId), 'MEMBER_STILL_ACTIVE');
       healthy = (await reconcileLost(db, owner, row, now)) && p.memberId === undefined;
     } else {
+      // If this sweep grants the callback, a failed confirmation must close
+      // the newly committed epoch, never the pending row it replaced.
+      let expected = owner;
       try {
-        if (owner.status === 'pending') await reconcileOwnership(ctx, owner.event, proof, now, row);
+        if (owner.status === 'pending') {
+          const result = await reconcileOwnership(ctx, owner.event, proof, now, row);
+          requireEvidence(
+            result.status === 'granted' && result.epoch === owner.epoch + 1,
+            'EVENT_SUPERSEDED',
+          );
+          expected = { ...owner, status: 'granted', epoch: result.epoch };
+        }
         const [confirmed, controls] = await Promise.all([
           required<Ownership>(db, ownerKey(owner.event)),
           binding(ctx, owner.event, now),
@@ -252,6 +309,7 @@ async function partition(
         const latest = confirmed.value;
         requireEvidence(
           latest.status === 'granted' &&
+            latest.epoch === expected.epoch &&
             latest.event.eventId === owner.event.eventId &&
             latest.event.memberId === p.memberId &&
             latest.event.startId === owner.event.startId &&
@@ -263,6 +321,7 @@ async function partition(
         const checks = controls.guards.filter((change) => change.before.key.sk !== row.key.sk);
         delete updated.joiningEpoch;
         delete updated.joiningOffset;
+        delete updated.closure;
         await db.write([
           ...checks,
           check(confirmed),
@@ -277,11 +336,11 @@ async function partition(
         ]);
         return true;
       } catch (error) {
-        if (
-          error instanceof Blocked &&
-          !['CONFLICT', 'EVENT_SUPERSEDED', 'OBSERVATION_SUPERSEDED'].includes(error.code)
-        )
-          await close(db, owner, row, now);
+        const code = error instanceof Blocked ? error.code : undefined;
+        if (code === 'EVENT_SUPERSEDED' || code === 'OBSERVATION_SUPERSEDED') throw error;
+        if (expected.status === 'granted' && code !== 'GRANT_REPLACED')
+          await recheckGrant(ctx, expected, now);
+        else if (code && code !== 'CONFLICT') await close(db, expected, row, now);
         throw error;
       }
     }
@@ -292,23 +351,27 @@ async function partition(
       requireEvidence(
         sealed.value.status === 'sealed' &&
           sealed.value.epoch === owner?.epoch &&
+          Number.isSafeInteger(sealed.value.epoch) &&
+          sealed.value.epoch >= 0 &&
           !sealed.value.held &&
           !sealed.value.open,
         'UNSEALED_EPOCH',
       );
-      updated.lastSealedEpoch = sealed.value.epoch;
-      updated.hadOwner = true;
-    } else {
+    }
+    const epoch = sealed.value?.epoch ?? 0;
+    if (epoch === 0) {
       requireEvidence(
         !original.hadOwner &&
           !original.ownerEpoch &&
           !original.lastSealedEpoch &&
           !original.memberId &&
+          !sealed.value?.next &&
           original.createdBy,
         'NO_INITIALIZATION',
       );
-      updated.lastSealedEpoch = 0;
     }
+    updated.lastSealedEpoch = epoch;
+    updated.hadOwner = epoch > 0;
     await db.write([check(sealed), put(row, updated)]);
   } else await db.write([put(row, updated)]);
   return healthy;

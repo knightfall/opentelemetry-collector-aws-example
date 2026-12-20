@@ -1,6 +1,10 @@
-import { expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import { GetParameterCommand, SSMClient } from '@aws-sdk/client-ssm';
+import * as aws from '../../automation/aws.js';
+import { handler } from '../../automation/dispatchDeployment.js';
+import { promiseCommands } from '../fixtures/commands.js';
 import { accept, startPrepared, type Dispatch } from '../../automation/dispatch.js';
-import { deployment, workKey } from '../../automation/contracts.js';
+import { deployment, workKey, releaseKey } from '../../automation/contracts.js';
 import { MemoryStore } from './memory.js';
 
 const request = {
@@ -27,6 +31,84 @@ function fixture() {
   };
   return { dispatcher, starts, db };
 }
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
+it.each([
+  [undefined, undefined, false],
+  [undefined, 1024, false],
+  [1024, undefined, false],
+  [1024, 2048, false],
+  [0, 0, false],
+  [-1, -1, false],
+  [1.5, 1.5, false],
+  [Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER + 1, false],
+  ['1024', '1024', false],
+  [1024, 1024, true],
+  [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, true],
+] as const)(
+  'checks registered EBS caps %j and %j before dispatching SSM',
+  async (current, target, accepted) => {
+    const { db, dispatcher, starts } = fixture();
+    vi.spyOn(aws, 'dispatcher').mockReturnValue(dispatcher);
+    vi.spyOn(aws, 'clock').mockReturnValue(100);
+    vi.stubEnv('DEPLOYMENT_ID', request.deploymentId);
+    vi.stubEnv('MODE', 'ebs');
+    vi.stubEnv('AWS_REGION', dispatcher.region);
+    const context = {
+      invokedFunctionArn:
+        'arn:aws:lambda:ap-southeast-2:111122223333:function:otel-example-dispatchDeployment:live',
+    };
+    const ref = (revision: string) => ({
+      revision,
+      manifestKey: 'releases/' + revision + '/manifest.json',
+      versionId: 'v1',
+      sha256: 'a'.repeat(64),
+    });
+    const row = (revision: string, queueBytesPerSignal: unknown) => ({
+      deploymentId: request.deploymentId,
+      candidate: ref(revision),
+      durability: 'ebs',
+      eligible: ['main'],
+      strategy: 'ssm',
+      expectedRevision: revision === request.revision ? request.expectedRevision : 'r0040',
+      compatibility: 'b'.repeat(64),
+      approvalExpiresAt: 200,
+      ...(queueBytesPerSignal === undefined ? {} : { queueBytesPerSignal }),
+    });
+    await db.seed(
+      releaseKey(request.deploymentId, request.expectedRevision),
+      row(request.expectedRevision, current),
+    );
+    await db.seed(
+      releaseKey(request.deploymentId, request.revision),
+      row(request.revision, target),
+    );
+    promiseCommands(SSMClient.prototype).mockImplementation(async (cmd) => {
+      if (!(cmd instanceof GetParameterCommand)) throw new Error('Unexpected SSM mutation');
+      return {
+        Parameter: {
+          Name: '/otel/example/active',
+          Type: 'String',
+          Version: 4,
+          Value: JSON.stringify(ref(request.expectedRevision)),
+        },
+      };
+    });
+    const prior = structuredClone(db.rows);
+    if (accepted) {
+      await expect(handler(request, context)).resolves.toMatchObject({ disposition: 'ACCEPTED' });
+      expect(starts).toHaveLength(1);
+    } else {
+      await expect(handler(request, context)).rejects.toThrow('INCOMPATIBLE_RELEASE');
+      expect(starts).toEqual([]);
+      expect(db.rows).toEqual(prior);
+    }
+  },
+);
 
 it('matches a completed duplicate before rechecking an obsolete predecessor', async () => {
   const { dispatcher, starts } = fixture();

@@ -23,6 +23,75 @@ const launch = {
 };
 const launchKey = key('RECOVERY_LAUNCH#' + operationId);
 const other = 'i-1234567890abcdef1';
+function activeOwner() {
+  const { launch } = knownWorker();
+  return {
+    deploymentId: s.id,
+    operationId: launch.operationId,
+    phase: 'RUNNING',
+    attempt: 1,
+    deadline: 2300,
+    request: { kind: 'recover', volumeId: launch.sourceVolumeId, approvalId: launch.approvalId },
+  };
+}
+it.each([
+  'healthy',
+  'fabricated',
+  'blocked',
+  'failed',
+  'terminal',
+  'missing',
+  'mismatch',
+  'stale',
+  'expired',
+  'unlinked',
+  'read-error',
+] as const)('checks active worker ownership when controller state is %s', async (fault) => {
+  const { db } = services();
+  const { launch, instance } = knownWorker();
+  const op = activeOwner();
+  await db.seed(key('RECOVERY_LAUNCH#' + launch.operationId), launch);
+  await db.seed(key('RECOVERY#' + launch.instanceId), {
+    ...launch,
+    phase: fault === 'fabricated' || fault === 'unlinked' ? 'INSPECTING' : 'PREPARING',
+    authorized: true,
+    expiresAt: 2100,
+  });
+  if (fault === 'blocked') op.phase = 'BLOCKED';
+  if (fault === 'failed') op.phase = 'FAILED';
+  if (fault === 'terminal') op.phase = 'SUCCEEDED';
+  if (fault === 'mismatch') op.request.approvalId = 'other-review';
+  if (fault === 'stale') op.attempt = 3;
+  if (fault === 'expired') op.deadline = 1400;
+  if (fault === 'fabricated' || fault === 'unlinked') op.attempt = 2;
+  const ownerKey = key('OP#' + launch.operationId);
+  if (fault !== 'missing')
+    await db.seed(ownerKey, {
+      ...op,
+      ...(fault === 'fabricated'
+        ? {
+            outcome: {
+              operationId: launch.operationId,
+              workId: 'root',
+              status: 'SUCCEEDED',
+              phase: 'HANDOFF_REQUESTED',
+            },
+          }
+        : {}),
+    });
+  if (fault === 'read-error') vi.spyOn(db, 'get').mockRejectedValue(new Error('unavailable'));
+  const before = db.version;
+  for (let i = 0; i < 2; i++) {
+    const actual = await recoveryInventory(s, db, 1500, async () => ({
+      Reservations: [{ OwnerId: s.account, Instances: [instance] }],
+    }));
+    expect(actual).toEqual({
+      HeldRecoveryHosts: 0,
+      UnresolvedRecoveryHosts: fault === 'healthy' ? 0 : 1,
+    });
+  }
+  expect(db.version).toBe(before);
+});
 const machine = (InstanceId: string, ClientToken = launchToken) => ({
   InstanceId,
   ClientToken,
@@ -147,6 +216,7 @@ it.each([
   const { launch, instance } = knownWorker();
   const api = promiseCommands(compute(s));
   const active = fault === 'active' || fault === 'expired';
+  if (active) await db.seed(key('OP#' + launch.operationId), activeOwner());
   const worker = {
     ...launch,
     ...(active

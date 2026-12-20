@@ -280,3 +280,19 @@ export async function proveWithdrawal(
   }
   return hash(canonical(digests));
 }
+
+export async function verifyRetainedOffsets(w: Run, p: StartPermit, now: number) {
+  const policy = await required<Routes>(w.db, routeKey(w.s.id));
+  const routes = [...new Set([...p.routes, ...policy.value.allowed])];
+  requireEvidence(routes.includes('main'), 'MISSING_BROKER_ROUTES');
+  await Promise.all(
+    groupIds(w.s.id, routes).map(async (cohort) => {
+      const observation = await verified(w, cohort, now);
+      requireEvidence(
+        ![...observation.mapped.values()].includes(p.instanceId) &&
+          observation.baseline.every((row) => row.ownerInstanceId !== p.instanceId),
+        'MEMBER_STILL_ACTIVE',
+      );
+    }),
+  );
+}

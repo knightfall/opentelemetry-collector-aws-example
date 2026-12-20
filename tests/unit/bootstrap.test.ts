@@ -1445,7 +1445,8 @@ import { join } from 'node:path';
 import { fingerprint, priorResult } from '../../scripts/ubuntu/actions.js';
 import { validReceipt } from '../../scripts/ubuntu/admission.js';
 import { checkEnrollment } from '../../scripts/ubuntu/boot.js';
-import { verifyIdentity } from '../../scripts/ubuntu/cloud.js';
+import { verifyIdentity as verifyHostIdentity } from '../../scripts/ubuntu/cloud.js';
+import type { Volume } from '@aws-sdk/client-ec2';
 import {
   recoveryCredentialDigest,
   type Enroll,
@@ -1468,6 +1469,7 @@ describe('host identity and enrollment', () => {
   const id = {
     accountId: '111122223333',
     architecture: 'x86_64' as const,
+    instanceType: 'm7i.2xlarge' as const,
     instanceId,
     imageId: 'ami-0123456789abcdef0',
     privateIp: '10.0.0.4',
@@ -1486,6 +1488,16 @@ describe('host identity and enrollment', () => {
     region,
     deploymentId: 'example',
     amiId: id.imageId,
+    walKeyArn: 'kms',
+    template: {
+      id: 'lt-0123456789abcdef0',
+      version: 3,
+      capacity: {
+        instanceType: id.instanceType,
+        volumeKeyArn: 'kms',
+        wal: { walGiB: 343, maxWalGiB: 700, iops: 8000, throughputMiBps: 250 },
+      },
+    },
     network,
     availabilityZones: [region + 'a', region + 'b', region + 'c'],
   };
@@ -1508,6 +1520,23 @@ describe('host identity and enrollment', () => {
   };
   const instance = {
     InstanceId: instanceId,
+    InstanceType: id.instanceType,
+    RootDeviceName: '/dev/sda1',
+    RootDeviceType: 'ebs' as const,
+    BlockDeviceMappings: [
+      {
+        DeviceName: '/dev/sda1',
+        Ebs: {
+          VolumeId: 'vol-0123456789abcdef1',
+          DeleteOnTermination: true,
+          Status: 'attached' as const,
+        },
+      },
+      {
+        DeviceName: '/dev/sdf',
+        Ebs: { VolumeId: volumeId, DeleteOnTermination: false, Status: 'attached' as const },
+      },
+    ],
     ImageId: id.imageId,
     IamInstanceProfile: { Arn: network.instanceProfileArn },
     SubnetId: nic.SubnetId,
@@ -1529,6 +1558,27 @@ describe('host identity and enrollment', () => {
     versionId: 'version',
     sha256: 'f'.repeat(64),
   };
+  const disks: Volume[] = instance.BlockDeviceMappings.map(({ DeviceName, Ebs }, index) => ({
+    VolumeId: Ebs.VolumeId,
+    State: 'in-use',
+    Attachments: [{ ...Ebs, Device: DeviceName, InstanceId: instanceId, State: 'attached' }],
+    AvailabilityZone: id.availabilityZone,
+    Tags: instance.Tags.slice(0, 2),
+    VolumeType: 'gp3',
+    Encrypted: true,
+    KmsKeyId: policy.walKeyArn,
+    Size: index ? 343 : 32,
+    Iops: index ? 8000 : 3000,
+    Throughput: index ? 250 : 125,
+  }));
+  type Check = Parameters<typeof verifyHostIdentity>;
+  const verifyIdentity = (
+    identity: Check[0],
+    policy: Check[1],
+    instance: Check[2],
+    cfg: Check[3],
+    volumes = disks,
+  ) => verifyHostIdentity(identity, policy, instance, cfg, volumes);
   const host = verifyIdentity(id, policy, instance, cfg);
   const enroll: Enroll = {
     instanceId,
@@ -1606,9 +1656,81 @@ describe('host identity and enrollment', () => {
         verifyIdentity(id, policy, { ...instance, NetworkInterfaces: [{ ...nic, ...delta }] }, cfg),
       ).toThrow('HOST_IDENTITY');
   });
+  it('checks instance type, launch version and each attached disk against the host policy', () => {
+    const small = { ...id, instanceType: 't3.nano' };
+    expect(() => verifyIdentity(small, policy, instance, cfg)).toThrow('HOST_IDENTITY');
+    expect(() =>
+      verifyIdentity(small, policy, { ...instance, InstanceType: 't3.nano' }, cfg),
+    ).toThrow('HOST_IDENTITY');
+    expect(() =>
+      verifyIdentity(
+        id,
+        { ...policy, template: { ...policy.template, version: 4 } },
+        instance,
+        cfg,
+      ),
+    ).toThrow('HOST_IDENTITY');
+    const [root, wal] = instance.BlockDeviceMappings;
+    for (const mappings of [
+      [root!],
+      [root!, root!],
+      [root!, wal!, wal!],
+      [{ ...root!, Ebs: { ...root!.Ebs, DeleteOnTermination: false } }, wal!],
+      [root!, { ...wal!, Ebs: { ...wal!.Ebs, DeleteOnTermination: true } }],
+    ])
+      expect(() =>
+        verifyIdentity(id, policy, { ...instance, BlockDeviceMappings: mappings }, cfg),
+      ).toThrow('HOST_IDENTITY');
+    for (const volumes of [disks.slice(0, 1), [disks[0]!, disks[0]!], [...disks, disks[0]!]])
+      expect(() => verifyIdentity(id, policy, instance, cfg, volumes)).toThrow('HOST_IDENTITY');
+    for (const index of [0, 1])
+      for (const change of [
+        { Size: 344 },
+        { Iops: 8001 },
+        { Throughput: 251 },
+        { Encrypted: false },
+        { KmsKeyId: 'other' },
+        { VolumeType: 'gp2' as const },
+        { State: 'available' as const },
+        { Attachments: [] },
+        { Tags: [] },
+        { MultiAttachEnabled: true },
+      ])
+        expect(() =>
+          verifyIdentity(
+            id,
+            policy,
+            instance,
+            cfg,
+            disks.map((d, i) => (i === index ? { ...d, ...change } : d)),
+          ),
+        ).toThrow('HOST_IDENTITY');
+    const enrolled = {
+      ...disks[1]!,
+      Size: 515,
+      Tags: [
+        ...disks[1]!.Tags!,
+        { Key: 'StorageRole', Value: 'wal' },
+        { Key: 'AllowWalGrowth', Value: 'true' },
+      ],
+    };
+    expect(verifyIdentity(id, policy, instance, cfg, [enrolled, disks[0]!])).toMatchObject(id);
+    expect(() =>
+      verifyIdentity(id, policy, instance, cfg, [disks[0]!, { ...enrolled, Size: 701 }]),
+    ).toThrow('HOST_IDENTITY');
+  });
   it('accepts a previous image only through its exact approved launch template during refresh', () => {
-    const target = { ...policy, amiId: 'ami-0123456789abcdef1' };
+    const target = {
+      ...policy,
+      amiId: 'ami-0123456789abcdef1',
+      template: {
+        ...policy.template,
+        version: 4,
+        capacity: { ...policy.template.capacity, instanceType: 'm7i.4xlarge' },
+      },
+    };
     const previousTemplate = {
+      capacity: policy.template.capacity,
       id: host.templateId,
       version: host.templateVersion,
       amiId: id.imageId,

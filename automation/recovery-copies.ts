@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { MountReceipt, ReaderEvidence } from '../scripts/ubuntu/contract.js';
 import { describeVolume, exactAttachment, inspectInstance } from './compute.js';
 import { requireEvidence } from './contracts.js';
-import { sealedHost, verifyRecoveryMount } from './recovery-evidence.js';
+import { sealedHost, verifyCopyGeometry, verifyRecoveryMount } from './recovery-evidence.js';
 import { closedSlots } from './recovery-source.js';
 import { allocate, copyPlan, moveCopy, protection, verifyCopy } from './recovery-storage.js';
 import {
@@ -248,7 +248,7 @@ export async function mountOnce(session: Session, r: Worker, purpose: Purpose) {
     generation,
     receipt.actionId,
   );
-  requireEvidence(mount.deviceBytes === s.performance.size * 2 ** 30, 'WRONG_GEOMETRY');
+  verifyCopyGeometry(mount, s.performance.size, s.growth);
   if (inspectOnly) readerIdentity(r, x.reader);
   const result = await project(
     session,

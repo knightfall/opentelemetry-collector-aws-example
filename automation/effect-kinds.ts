@@ -20,6 +20,7 @@ export const effectKinds = [
   'capacity-minimum',
   'capacity-surge',
   'retire-owned-spare',
+  'dispose-retained',
   'publish-active',
   'initialize-offsets',
   'publish-graph',

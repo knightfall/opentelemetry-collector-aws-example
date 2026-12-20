@@ -121,7 +121,12 @@ export const manifestSchema = z.strictObject({
   listenerTrustBundleRef: identifier,
   compatibility: digest,
   storage: z.union([
-    z.strictObject({ extension: z.literal('file_storage/wal'), layout: z.literal(1) }),
+    z.strictObject({
+      extension: z.literal('file_storage/wal'),
+      layout: z.literal(1),
+      // Older immutable manifests are still required for historical replay.
+      queueBytesPerSignal: z.int().positive().optional(),
+    }),
     z.strictObject({
       topicPrefix: deploymentId,
       partitions: z.int().positive().max(MAX_MSK_PARTITIONS),

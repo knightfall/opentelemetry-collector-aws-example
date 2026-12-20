@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
   DescribeInstancesCommand,
@@ -17,6 +18,10 @@ import {
   identifier,
   instanceId,
   operation,
+  operationKey,
+  type OperationRow,
+  workKey,
+  type WorkRow,
   operationSchema,
   requireEvidence,
   volumeId,
@@ -27,7 +32,7 @@ import {
   recoveryApprovalKey,
   type RecoveryApproval,
 } from './recovery-approval.js';
-import { accept, type Dispatch } from './dispatch.js';
+import { accept, reference, type Dispatch } from './dispatch.js';
 import { required, type Store } from './store.js';
 
 export const recoveryRequest = operationSchema.extend({
@@ -201,6 +206,63 @@ function registered(s: Scope, w: Worker, l: RecoveryLaunch, now: number) {
   );
 }
 
+// A hard failure may strand a fully registered worker before the controller
+// writes its HELD projection. A live EC2 instance alone cannot prove ownership.
+async function activeOwner(s: Scope, db: Store, w: Worker, now: number) {
+  if (
+    !identifier.safeParse(w.operationId).success ||
+    w.workId !== 'root' ||
+    !Number.isSafeInteger(w.attempt) ||
+    w.attempt < 1
+  )
+    return false;
+  const op = (
+    await db.get<OperationRow>(operationKey({ deploymentId: s.id, operationId: w.operationId }))
+  ).value;
+  if (!(
+    op?.phase === 'RUNNING' &&
+    op.deploymentId === s.id &&
+    op.operationId === w.operationId &&
+    Number.isSafeInteger(op.deadline) &&
+    op.deadline > now &&
+    op.request?.kind === 'recover' &&
+    op.request.approvalId === w.approvalId &&
+    op.request.volumeId === w.sourceVolumeId
+  ))
+    return false;
+  if (op.attempt === w.attempt) return true;
+  if (op.attempt !== w.attempt + 1 || !['INSPECTING', 'OPEN'].includes(w.phase)) return false;
+  // resumeHandoff atomically advances the operation and clears its outcome.
+  // Only the linked work records carry the handoff proof during adoption.
+  const read = async (attempt: number) => {
+    const ref = reference(op, w.workId, attempt);
+    const { value: row } = await required<WorkRow>(db, workKey(ref));
+    requireEvidence(
+      row.attempt === attempt &&
+        row.operationId === op.operationId &&
+        row.deploymentId === s.id &&
+        row.workId === w.workId &&
+        row.workflow === 'recoverWalVolume' &&
+        !row.parent &&
+        row.deadline === op.deadline &&
+        isDeepStrictEqual(row.input, op.request),
+      'WORKER_HANDOFF',
+    );
+    return row;
+  };
+  const [previous, next] = await Promise.all([read(w.attempt), read(op.attempt)]);
+  return (
+    previous.phase === 'SUCCEEDED' &&
+    !!previous.executionArn &&
+    previous.outcome?.status === 'SUCCEEDED' &&
+    previous.outcome.phase === 'HANDOFF_REQUESTED' &&
+    previous.outcome.operationId === w.operationId &&
+    previous.outcome.workId === w.workId &&
+    next.previousAttempt === w.attempt &&
+    ['PREPARED', 'DISPATCHED', 'RUNNING'].includes(next.phase)
+  );
+}
+
 function accounted(w: Worker, now: number) {
   if (w.phase === 'HELD')
     return (
@@ -322,8 +384,14 @@ export async function recoveryInventory(
     }
   }
   for (const id of workers.keys()) if (!confirmed.has(id)) unresolved.add(id);
+  const ownerGaps = await visit([...workers], async ([id, worker]) => {
+    if (worker.phase === 'HELD' || unresolved.has(id)) return;
+    // Count a failed read for this specific host as unresolved as well.
+    unresolved.add(id);
+    if (await activeOwner(s, db, worker, now)) unresolved.delete(id);
+  });
   return {
     HeldRecoveryHosts: held.size,
-    UnresolvedRecoveryHosts: Math.max(unresolved.size, incomplete || gaps ? 1 : 0),
+    UnresolvedRecoveryHosts: Math.max(unresolved.size, incomplete || gaps || ownerGaps ? 1 : 0),
   };
 }

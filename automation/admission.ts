@@ -129,6 +129,18 @@ export async function admit(
         (request.strategy !== 'ssm' || active.release.compatibility === candidate.compatibility),
       'INCOMPATIBLE_RELEASE',
     );
+    // Already registered approvals may carry a compatibility digest that
+    // predates WAL queue limits. Check both rows at dispatch and rollout.
+    if (request.strategy === 'ssm' && s.mode === 'ebs') {
+      const limit = candidate.queueBytesPerSignal;
+      requireEvidence(
+        limit !== undefined &&
+          Number.isSafeInteger(limit) &&
+          limit > 0 &&
+          active.release.queueBytesPerSignal === limit,
+        'INCOMPATIBLE_RELEASE',
+      );
+    }
   }
   return candidate;
 }

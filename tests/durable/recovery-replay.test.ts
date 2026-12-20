@@ -116,7 +116,11 @@ function identities(id: string, count: number, wrapper = 'first-second-third') {
   const ids = Array.from({ length: count }, (_, i) => '2.' + digest + '.' + i);
   return hash([id, ...ids, ''].join('\0'));
 }
-async function fixture(authorizationRevision: 'r0043' | typeof revision = 'r0043') {
+async function fixture(
+  authorizationRevision: 'r0043' | typeof revision = 'r0043',
+  preservedCrash = false,
+) {
+  const writerFence = preservedCrash ? 'COMPUTE_STOPPED' : 'ORDERLY';
   const t = await harness('recoverWalVolume', request, recover);
   const { db, seed } = t,
     operationId = t.ref.operationId;
@@ -206,7 +210,7 @@ async function fixture(authorizationRevision: 'r0043' | typeof revision = 'r0043
     authorizationDigest: authorized.candidate.sha256,
     routeGeneration: 8,
     routes: ['a'],
-    writerFence: 'ORDERLY',
+    writerFence,
     issuedAt: t.now() - 10,
     expiresAt: t.now() + 240000,
     evidenceDigest: hash('baseline'),
@@ -221,6 +225,11 @@ async function fixture(authorizationRevision: 'r0043' | typeof revision = 'r0043
     availabilityZones: [az],
     network: { securityGroupId: sg, instanceProfileArn: profile, subnetIds: [subnet] },
     amiId: ami,
+    template: {
+      id: template,
+      version: 3,
+      capacity: { instanceType: 'm7i.2xlarge', volumeKeyArn: 'kms' },
+    },
     walKeyArn: 'kms',
     journal: { host: 'journal.example.invalid', stage: 'live' },
     runtimeProof: {
@@ -266,7 +275,8 @@ async function fixture(authorizationRevision: 'r0043' | typeof revision = 'r0043
     queueGeneration: 3,
     protectedBy: 'earlier',
     preservationId: 'earlier',
-    writerFence: 'ORDERLY',
+    writerFence,
+    ...(preservedCrash ? { preservationDigest: hash('baseline') } : {}),
     snapshotId,
     lockExpiresAt: expiresAt,
     journalDigest: hash('baseline'),
@@ -310,6 +320,8 @@ async function fixture(authorizationRevision: 'r0043' | typeof revision = 'r0043
     vi.stubEnv(key, value);
 
   const faults = {
+    wrongInstanceType: false,
+    wrongRootIops: false,
     unknownInstance: false,
     launchReply: false,
     wrongZone: false,
@@ -438,6 +450,24 @@ async function fixture(authorizationRevision: 'r0043' | typeof revision = 'r0043
       }),
     },
   ];
+  const rootVolume: Volume = {
+    ...spec,
+    VolumeId: root,
+    State: 'in-use',
+    Iops: 3000,
+    Throughput: 125,
+    Size: 32,
+    Tags: tags(common),
+    Attachments: [
+      {
+        Device: '/dev/sda1',
+        InstanceId: instanceId,
+        VolumeId: root,
+        DeleteOnTermination: true,
+        State: 'attached',
+      },
+    ],
+  };
   let attached: string | undefined, token: string | undefined, hostTags: Tag[] | undefined;
   let atLaunch: unknown;
   const network = { DeviceIndex: 0, AssociatePublicIpAddress: false, Groups: [sg] };
@@ -462,7 +492,7 @@ async function fixture(authorizationRevision: 'r0043' | typeof revision = 'r0043
     if (cmd instanceof DescribeVolumesCommand) {
       const { VolumeIds, Filters } = cmd.input;
       return {
-        Volumes: volumes.filter(
+        Volumes: [...volumes, rootVolume].filter(
           (v) =>
             VolumeIds?.includes(v.VolumeId!) ??
             Filters?.every((f) =>
@@ -512,10 +542,15 @@ async function fixture(authorizationRevision: 'r0043' | typeof revision = 'r0043
             VersionNumber: 3,
             LaunchTemplateData: {
               ImageId: ami,
+              InstanceType: faults.wrongInstanceType ? 't3.nano' : 'm7i.2xlarge',
               IamInstanceProfile: { Arn: profile },
               MetadataOptions: metadata,
               NetworkInterfaces: [network],
-              BlockDeviceMappings: [amiRoot],
+              BlockDeviceMappings: [
+                faults.wrongRootIops
+                  ? { ...amiRoot, Ebs: { ...amiRoot.Ebs, Iops: 9000 } }
+                  : amiRoot,
+              ],
               TagSpecifications: [
                 { ResourceType: 'instance', Tags: tags(host) },
                 { ResourceType: 'volume', Tags: tags(common) },
@@ -562,6 +597,9 @@ async function fixture(authorizationRevision: 'r0043' | typeof revision = 'r0043
               {
                 InstanceId: instanceId,
                 ClientToken: token,
+                InstanceType: 'm7i.2xlarge',
+                Architecture: 'x86_64',
+                RootDeviceType: 'ebs',
                 Tags: [
                   ...hostTags!,
                   ...tags({
@@ -944,7 +982,7 @@ it.each([
   30000,
 );
 
-async function successor(t: Awaited<ReturnType<typeof fixture>>) {
+async function successor(t: Awaited<ReturnType<typeof fixture>>, inspectHandoff = false) {
   const ref = { ...t.ref, attempt: 2 };
   const op = await t.db.get<OperationRow>(operationKey(t.ref));
   const arn = await resumeHandoff(
@@ -952,6 +990,11 @@ async function successor(t: Awaited<ReturnType<typeof fixture>>) {
     op.value!,
     t.now(),
   );
+  if (inspectHandoff)
+    expect(await recoveryInventory(example, t.db, t.now())).toEqual({
+      HeldRecoveryHosts: 0,
+      UnresolvedRecoveryHosts: 0,
+    });
   const handler = withDurableExecution(
     async (_event: unknown, ctx) => {
       const history = new History(
@@ -969,6 +1012,26 @@ async function successor(t: Awaited<ReturnType<typeof fixture>>) {
   expect(next.getStatus()).toBe('SUCCEEDED');
   return next.getResult();
 }
+it.each(['wrongInstanceType', 'wrongRootIops'] as const)(
+  'fences recovery launch capacity drift at %s without claiming the source',
+  async (fault) => {
+    const t = await fixture();
+    const source = deployment(example.id, 'WAL#' + volumeId);
+    const baseline = await t.db.get(source);
+    t.faults[fault] = true;
+    expect(await t.invoke()).toMatchObject({
+      status: 'BLOCKED',
+      reasonCode: 'UNSAFE_RECOVERY_TEMPLATE',
+    });
+    expect(t.effects).toEqual([]);
+    expect(await t.db.get(source)).toEqual(baseline);
+    expect((await t.db.get(operation(t.ref, 'PREFLIGHT_REJECTED'))).value).toMatchObject({
+      volumeId,
+      reasonCode: 'UNSAFE_RECOVERY_TEMPLATE',
+    });
+  },
+  30000,
+);
 async function handoff(scan: boolean) {
   const t = await fixture();
   t.faults.hold = !scan;
@@ -998,7 +1061,7 @@ it.each(['INSPECTING', 'OPEN'])(
   'a linked successor adopts the same %s process and releases all copies without restarting',
   async (phase) => {
     const t = await handoff(phase === 'INSPECTING');
-    const result = await successor(t);
+    const result = await successor(t, true);
     expect(result).toMatchObject({ status: 'SUCCEEDED', phase: 'PARKED' });
     expect(await t.projection()).toMatchObject({
       attempt: 2,
@@ -1339,6 +1402,7 @@ it.each(['claimed', 'routes revoked', 'PREPARED', 'before issue transaction', 'I
       const routes = await t.db.get<Routes>(deployment(example.id, 'ROUTES'));
       await t.db.seed(routes.key, { ...routes.value, allowed: ['main'] });
     };
+    const conflicts: string[] = [];
     if (phase === 'claimed') onClaim(t, revoke);
     else if (phase === 'routes revoked') onClaim(t, withdrawRoute);
     else if (phase === 'before issue transaction') {
@@ -1349,14 +1413,21 @@ it.each(['claimed', 'routes revoked', 'PREPARED', 'before issue transaction', 'I
         ) {
           t.db.write = write;
           await withdrawRoute();
+          return write(changes).catch((error: unknown) => {
+            if (error instanceof Error) conflicts.push(error.message);
+            throw error;
+          });
         }
         await write(changes);
       };
     } else onLaunchPhase(t, phase, revoke);
     expect(await t.invoke()).toMatchObject({
       status: 'BLOCKED',
-      reasonCode: phase === 'before issue transaction' ? 'CONFLICT' : 'REPLAY_REVOKED',
+      reasonCode: 'REPLAY_REVOKED',
     });
+    // A transaction conflict triggers a fresh authorization read. The retry
+    // must see the changed route and stop without issuing a launch.
+    expect(conflicts).toEqual(phase === 'before issue transaction' ? ['CONFLICT'] : []);
     expect(t.effects).toEqual(phase === 'ISSUING' ? ['launch'] : []);
     expect((await t.db.get(operation(t.ref, 'PREFLIGHT_REJECTED'))).value).toBeUndefined();
     expect((await t.db.get(source)).value).toMatchObject({
@@ -1367,6 +1438,82 @@ it.each(['claimed', 'routes revoked', 'PREPARED', 'before issue transaction', 'I
     expect((await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value).toMatchObject({
       owner: t.ref.operationId,
     });
+  },
+  30000,
+);
+
+it('rejects an approval with a different historical reader digest before the WAL claim', async () => {
+  const t = await fixture();
+  const source = deployment(example.id, 'WAL#' + volumeId);
+  const baseline = await t.db.get(source);
+  await t.db.seed(recoveryApprovalKey(example.id, 'approval'), {
+    ...t.proof,
+    readerDigest: hash('different-reader'),
+  });
+  expect(await t.invoke()).toMatchObject({ status: 'BLOCKED', reasonCode: 'UNQUALIFIED_READER' });
+  expect(t.effects).toEqual([]);
+  expect(await t.db.get(source)).toEqual(baseline);
+  expect((await t.db.get(operation(t.ref, 'PREFLIGHT_REJECTED'))).value).toMatchObject({
+    volumeId,
+    reasonCode: 'UNQUALIFIED_READER',
+  });
+}, 30000);
+it.each([
+  'valid',
+  'capacity',
+  'routes',
+  'claimed',
+  'PREPARED',
+  'ISSUING',
+  'previously parked',
+] as const)(
+  'checks an independently preserved crash source before replay, %s',
+  async (phase) => {
+    const t = await fixture('r0043', true);
+    const source = deployment(example.id, 'WAL#' + volumeId);
+    if (phase === 'previously parked') {
+      const row = await t.db.get<object>(source);
+      await t.db.seed(source, {
+        ...row.value,
+        lastRecovery: 'previous-attempt',
+        protectedBy: 'previous-attempt',
+        recoveryStatus: 'PARKED',
+      });
+    }
+    const baseline = await t.db.get(source);
+    if (phase === 'capacity' || phase === 'previously parked') t.faults.wrongRootIops = true;
+    if (phase === 'routes')
+      await t.seed('ROUTES', { phase: 'OPEN', allowed: ['main'], routeGeneration: 8 });
+    const drift = () => changeReplayPolicy(t, 'short expiry');
+    if (phase === 'claimed') onClaim(t, drift);
+    if (phase === 'PREPARED' || phase === 'ISSUING') onLaunchPhase(t, phase, drift);
+    const outcome = await t.invoke();
+    if (phase === 'valid') {
+      expect(outcome).toMatchObject({ status: 'SUCCEEDED', phase: 'PARKED' });
+      expect(t.effects.filter((x) => x === 'launch')).toHaveLength(1);
+      return;
+    }
+    expect(outcome?.status).toBe('BLOCKED');
+    const uncertain = phase === 'ISSUING';
+    expect(t.effects).toEqual(uncertain ? ['launch'] : []);
+    for (const resource of ['HOST#' + owner, 'HOST#' + instanceId, 'WAL#' + volumeId]) {
+      const lease = await t.db.get<{ owner?: string }>(deployment(example.id, 'LOCK#' + resource));
+      expect(lease.value?.owner).toBe(
+        uncertain && resource !== 'HOST#' + owner ? t.ref.operationId : undefined,
+      );
+    }
+    const result = await t.db.get(source);
+    const receipt = await t.db.get(operation(t.ref, 'PREFLIGHT_REJECTED'));
+    if (uncertain) {
+      expect(receipt.value).toBeUndefined();
+      expect(result.value).toMatchObject({
+        recoveryStatus: 'QUARANTINED',
+        protectedBy: t.ref.operationId,
+      });
+    } else {
+      expect(result.value).toEqual(baseline.value);
+      expect(receipt.value).toMatchObject({ sourceStamp: baseline.stamp, volumeId });
+    }
   },
   30000,
 );
