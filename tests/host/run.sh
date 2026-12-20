@@ -57,6 +57,8 @@ export GOTOOLCHAIN=local CGO_ENABLED=0 GOPROXY=off
 [[ $(go env GOVERSION) == go1.27.4 ]]
 node --version >> "$report/toolchain.log"
 go version >> "$report/toolchain.log"
+go -C scripts/ubuntu/wal-reader test -count=1 -mod=readonly ./...
+go -C scripts/ubuntu/wal-reader test -count=1 -mod=readonly -tags reconcile ./...
 go -C scripts/ubuntu/wal-reader build -mod=readonly -trimpath -o "$scratch/reader" .
 WAL_FIXTURE_DIR="$scratch/queues" go -C scripts/ubuntu/wal-reader test -count=1 -mod=readonly -tags fixture -run '^TestExportFixture$' .
 {
@@ -73,13 +75,13 @@ run_guest() {
   local media=() disk=()
   if [[ $phase == candidate ]]; then
     media+=("candidate.py=tests/host/candidate.py" "test-only.tar=$candidate" "sha256=$scratch/sha256")
-  elif [[ $phase == seed ]]; then
+  elif [[ $phase == seed || $phase == replayseed ]]; then
     media+=("seed.py=tests/host/seed.py" "bootstrap.tar.gz=$package/bootstrap.tar.gz"
       "bootstrap-lock.json=$package/bootstrap-lock.json" "forwarder.mjs=$package/forwarder.mjs"
       "guest.cjs=$scratch/guest.cjs" "reader=$scratch/reader")
   else
     disk=(-drive "if=none,id=wal,file=$scratch/$data,format=raw" -device "nvme,drive=wal,serial=$serial")
-    if [[ $phase == copy ]]; then media+=("uuid=$scratch/uuid"); fi
+    if [[ $phase == copy || $phase == reconcile ]]; then media+=("uuid=$scratch/uuid"); fi
   fi
   echo "Starting Ubuntu 24.04 guest for $phase"
   printf 'instance-id: otel-test-%s\nlocal-hostname: otel-guest\n' "$phase" > "$scratch/meta-data"
@@ -98,7 +100,7 @@ run_guest() {
     grep -A20 -E 'OTEL_VM|cloud-final.*FAILED|scripts-user|\.sh:|Error:|error:|Traceback' "$scratch/$phase.log" | tail -55 || true
     return 1
   fi
-  grep -oE 'OTEL_VM_[A-Z]+( (candidate|seed|create|grow|copy|interrupt|hold))?' "$scratch/$phase.log" | tee "$report/$phase.log"
+  grep -oE 'OTEL_VM_[A-Z]+( (candidate|seed|replayseed|create|grow|copy|reconcile|interrupt|hold))?' "$scratch/$phase.log" | tee "$report/$phase.log"
 }
 if [[ -n ${OTEL_VM_TEST_BUILD_SHA256:-} ]]; then
   [[ $OTEL_VM_TEST_BUILD_SHA256 =~ ^[a-f0-9]{64}$ ]]
@@ -109,6 +111,8 @@ if [[ -n ${OTEL_VM_TEST_BUILD_SHA256:-} ]]; then
   printf '%s  test-only.tar\n' "$OTEL_VM_TEST_BUILD_SHA256" >> "$report/inputs.sha256"
   run_guest candidate seed '' ''
 fi
+# Start from the same unprovisioned image. Never install the mutating helper on ingress.
+cp --reflink=auto --sparse=always "$scratch/seed.qcow2" "$scratch/recovery.qcow2"
 run_guest seed seed '' ''
 [[ $(grep -Ecx 'OTEL_VM_(ISOLATED|BINDREFUSED)' "$report/seed.log") == 1 ]]
 if [[ $kind == candidate ]]; then
@@ -119,12 +123,17 @@ elif grep -Fxq OTEL_VM_BINDREFUSED "$report/seed.log"; then
   echo 'Production start refused on this image because reserved ports are unprotected.'
 fi
 "${tools[@]}" qemu-img create -q -f qcow2 -F qcow2 -b "$scratch/seed.qcow2" "$scratch/live.qcow2"
-"${tools[@]}" qemu-img create -q -f qcow2 -F qcow2 -b "$scratch/seed.qcow2" "$scratch/recovery.qcow2"
+run_guest replayseed recovery '' ''
 run_guest create live live.raw vol0123456789abcdef0
 grep -Eo 'OTEL_VM_UUID [a-f0-9-]{36}' "$scratch/create.log" | cut -d' ' -f2 > "$scratch/uuid"
 [[ $(wc -l < "$scratch/uuid") == 1 ]]
+sha256sum "$scratch/live.raw" > "$scratch/source.sha256"
 cp --reflink=auto --sparse=always "$scratch/live.raw" "$scratch/inspection.raw"
 run_guest copy recovery inspection.raw vol0123456789abcdef1
+cp --reflink=auto --sparse=always "$scratch/live.raw" "$scratch/replay.raw"
+run_guest reconcile recovery replay.raw vol0123456789abcdef2
+grep -Fxq OTEL_VM_RECONCILED "$report/reconcile.log"
+sha256sum --check "$scratch/source.sha256"
 "${tools[@]}" qemu-img resize -q -f raw "$scratch/live.raw" 1G
 run_guest grow live live.raw vol0123456789abcdef0
 "${tools[@]}" qemu-img create -q -f qcow2 -F qcow2 -b "$scratch/seed.qcow2" "$scratch/interrupt.qcow2"

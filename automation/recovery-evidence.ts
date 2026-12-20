@@ -16,6 +16,7 @@ import { hash, requireEvidence } from './contracts.js';
 import { sameProcess } from './drain.js';
 import { GiB, type GrowthIntent } from './growth.js';
 import type { Interval } from './readJournal.js';
+import { pendingItems } from './recovery-overlap.js';
 
 export function sealedHost(x: HostInspection, bootId: string, now: number) {
   requireEvidence(
@@ -187,6 +188,7 @@ export function verifyInventory(
       digest,
       itemDigest,
       uninitialized,
+      excluded,
     }) => ({
       id,
       first,
@@ -198,6 +200,16 @@ export function verifyInventory(
       digest,
       itemDigest,
       ...(uninitialized === true ? { uninitialized } : {}),
+      ...(excluded
+        ? {
+            excluded: {
+              ordinals: excluded.ordinals,
+              items: excluded.items,
+              batchDigest: excluded.batchDigest,
+              remainingDigest: excluded.remainingDigest,
+            },
+          }
+        : {}),
     }),
   );
   requireEvidence(hash(JSON.stringify(ordered)) === reader.inventoryDigest, 'READER_DIGEST');
@@ -214,25 +226,29 @@ export function verifyInventory(
           : decodable === true) &&
         /^[a-f0-9]{64}$/.test(digest) &&
         /^[a-f0-9]{64}$/.test(itemDigest) &&
-        itemDigest === q.itemDigest &&
         (items > 0 || itemDigest === hash(id + '\0')) &&
         [first, next, pending, dispatched, items].every((n) => Number.isSafeInteger(n) && n >= 0) &&
         next - first === pending &&
         dispatched <= first &&
         items >= pending + dispatched &&
         (items === 0) === (pending + dispatched === 0) &&
-        BigInt(q.pending) === BigInt(items) &&
         BigInt(q.delivered) + BigInt(q.pending) === BigInt(q.admitted),
       'UNRECONCILED_QUEUE',
     );
+    const pendingOnly = pendingItems(row, q);
+    requireEvidence(
+      pendingOnly.itemDigest === q.itemDigest && BigInt(q.pending) === BigInt(pendingOnly.items),
+      'UNRECONCILED_QUEUE',
+    );
     const disposition =
-      items === 0
+      pendingOnly.items === 0
         ? ('CLEARED' as const)
         : approved.includes(q.route)
           ? ('PENDING' as const)
           : ('PARKED' as const);
     return {
       ...row,
+      ...pendingOnly,
       route: q.route,
       signal: q.signal,
       admitted: q.admitted,

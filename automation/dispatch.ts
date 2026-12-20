@@ -284,7 +284,9 @@ export async function resumeHandoff(d: Dispatch, submitted: OperationRow, now: n
       h.volumeId !== h.copyId &&
       volumeId.safeParse(h.copyId).success &&
       instanceId.safeParse(h.instanceId).success &&
-      (h.phase === 'INSPECTING' || (h.phase === 'OPEN' && identifier.safeParse(h.startId).success)),
+      (h.phase === 'OPEN'
+        ? identifier.safeParse(h.startId).success
+        : (h.phase === 'INSPECTING' || h.phase === 'REPLAY_MOUNTED') && h.startId === undefined),
     'INVALID_HANDOFF',
   );
   const successor = reference(submitted, 'root', submitted.attempt + 1);

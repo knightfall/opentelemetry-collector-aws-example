@@ -16,12 +16,13 @@ aws ec2 describe-images --region "$region" --owners 099720109477 \
   --query 'Images[].{Id:ImageId,Owner:OwnerId,Created:CreationDate,State:State,Arch:Architecture,VM:VirtualizationType,Root:RootDeviceName,Type:RootDeviceType,Disks:BlockDeviceMappings}'
 ```
 
-The following CloudFormation fragment illustrates the `LaunchTemplateData` for the EBS ingress group `otel-example-ingress`. Substitute the locked AMI's actual root mapping. Size root storage at least as large as its snapshot. The instance size and I/O values are test inputs subject to [capacity validation](../sizing/capacity.md). The ASG selects the private subnets. Its normal refresh moves from numbered template version `11` to `12`. A compatible SSM-only change leaves the template unchanged.
+The following CloudFormation fragment illustrates the `LaunchTemplateData` for the EBS ingress group `otel-example-ingress`. Verify that the locked AMI uses `/dev/sda1` and its root snapshot fits in 32 GiB. The instance size and I/O values are test inputs subject to [capacity validation](../sizing/capacity.md). The ASG selects the private subnets. Its normal refresh moves from numbered template version `11` to `12`. A compatible SSM-only change leaves the template unchanged.
 
 ```yaml
 LaunchTemplateData:
   ImageId: { Ref: LockedUbuntuAmiId }
   InstanceType: m7i.large
+  Monitoring: { Enabled: true }
   IamInstanceProfile:
     Arn: { Ref: IngressInstanceProfileArn }
   MetadataOptions:
@@ -39,8 +40,10 @@ LaunchTemplateData:
       Ebs:
         VolumeType: gp3
         VolumeSize: 32
+        Iops: 3000
+        Throughput: 125
         Encrypted: true
-        KmsKeyId: { Ref: RootKeyArn }
+        KmsKeyId: { Ref: VolumeKeyArn }
         DeleteOnTermination: true
     - DeviceName: /dev/sdf
       Ebs:
@@ -49,12 +52,19 @@ LaunchTemplateData:
         Iops: 3000
         Throughput: 125
         Encrypted: true
-        KmsKeyId: { Ref: WalKeyArn }
+        KmsKeyId: { Ref: VolumeKeyArn }
         DeleteOnTermination: false
   TagSpecifications:
     - ResourceType: volume
       Tags:
         - { Key: DeploymentId, Value: example }
+        - { Key: Fleet, Value: ingress }
+    - ResourceType: instance
+      Tags:
+        - { Key: DeploymentId, Value: example }
+        - { Key: Fleet, Value: ingress }
+        - { Key: HostRole, Value: ebs-ingress }
+        - { Key: TemplateGeneration, Value: '12' }
   UserData: { Ref: EncodedBootstrap }
 ```
 
@@ -64,7 +74,7 @@ MSK ingress and `otel-example-egress` omit the second mapping, WAL mount and gro
 
 ## Prepare the instance
 
-1. **Establish identity.** Read the instance identity document with [IMDSv2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html). Verify account, Region, instance, private address, AZ, role, ASG and launch template against the controller's record. Wait for working DNS, time synchronisation and private AWS API connectivity. For an ASG launch keep the hook pending. The controller sends the ASG heartbeats. For recovery verify the isolated launch intent and absence of any ASG membership instead.
+1. **Establish identity.** Read the instance identity document with [IMDSv2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html). Match the instance type and AMI in IMDSv2 and EC2 to the exact numbered template in the controller's record. Verify account, Region, instance, private address, AZ, role and ASG. Check every attached volume against the [recorded disk settings](../implementation/infrastructure.md#verify-each-serving-generation). Wait for working DNS, time synchronisation and private AWS API connectivity. For an ASG launch keep the hook pending. The controller sends the ASG heartbeats. For recovery verify the isolated launch intent and absence of any ASG membership instead.
 2. **Install prerequisites.** Use a reviewed Ubuntu package snapshot or mirrored packages with locked versions. Include `ca-certificates`, `util-linux`, `nvme-cli`, `xfsprogs`, `curl` and the dependencies of the bootstrap loader. Verify the [CloudWatch Agent Ubuntu amd64 package and signature](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/download-CloudWatch-Agent-on-EC2-Instance-commandline-first.html) before mirroring. Install the pinned artifact and start independent host monitoring. Use the [Snap SSM Agent](https://docs.aws.amazon.com/systems-manager/latest/userguide/agent-install-ubuntu-64-snap.html) already present on supported Canonical images. Require one running agent, its expected instance identity and Systems Manager online status. A second deb-based agent is a bootstrap error.
 3. **Resolve the revision.** For recovery use the [historical preparation record](#inspect-a-disposable-wal-copy). For live hosts read `/otel/example/active` and strongly read `PENDING`, `ROUTES` and this host's `ENROLL#…` in `otel-example-control`. Apply the [launch and rollback rules](rollouts.md#coordinate-releases-and-scale-out). Only [first deployment](../architecture/cdk-contract.md#first-deployment-without-a-circular-dependency) permits a confirmed absent pointer. Require a current bootstrap `PENDING` with null predecessor, the exact enrolled ASG, role, numbered template, route generation and registered manifest. Require a permit for this host and each unit before starting. A read error, stale override or mismatch blocks launch. Obtain the exact S3 object version for `releases/r0042/manifest.json` when selected. Verify the digest and each listed artifact, architecture, component inventory and reader compatibility before executing anything from that release. Select the exact pre-rendered MSK role variant for the approved flags or routes and verify its own digest. A [controlled replacement reboot](../automation/protocol.md#replace-a-live-disk-in-standby) is preparation only. Keep the installed predecessor stopped and restage the pending target without activating either revision.
 4. **Establish storage.** For live WAL roles follow the identity and mount gate below. Recovery boots with no data mount and both data services stopped. Wait for a fenced `stage` for the applicable recovery phase. Prepare the local action journal on root storage independently. An unavailable data disk must leave inspection, SSM and host monitoring operational.
@@ -114,7 +124,13 @@ After `HELLO`, keep one FIFO per WAL route and signal or Kafka group and partiti
 - **MSK egress only.** T22's root `otel-disposition-client.service` verifies the guard and start slot on `disposition.sock` at registration. Authenticate subsequent requests locally against the sealed session without reading the fleet control record per delivery. Use the instance profile, separate from Kafka credentials, to sign [private REST `POST /dispositions`](../architecture/cdk-contract.md#msk-record-dispositions) with SigV4. Require [current assignment and epoch](../automation/protocol.md#guarded-partition-ownership) before sending or marking.
 - **EBS ingress and WAL replay only.** T18's root `otel-journal.service` accepts events on `journal.sock` only from the verified Collector under its matching permit. Sign [`POST /journal/events`](../architecture/cdk-contract.md#external-ebs-evidence) with the instance role. Require synchronous, matching receipts at each [journal boundary](../specifications/durability.md#independent-ebs-recovery-evidence). Preserve unresolved work on missing proof. Give MSK hosts no journal socket or access.
 
-For WAL replay, the host checks the installed historical queue selection against the current recovery, permit, inspection digest and credential binding at sender `ARM` and at each service’s `HELLO`. Neither frame accepts a queue list. The sender and journal each require the exact route and signal before acknowledging a dispatch or posting an event. For example, approval for A logs and B metrics excludes A metrics and B logs. Any mismatch blocks that operation. A rejected sender event also marks the generation incomplete.
+On all four roles, each socket registration checks the installed routes, route generation and applicable baseline against the current permit. A change requires a new authorized start. The host validates recovery metadata before moving files from staging.
+
+For EBS ingress and WAL replay, the host verifies the queue generation against the WAL registry and records it at installation. Both permit consumption and socket registration require the same generation and writable mount. Renewing a short lease cannot authorize a different queue generation.
+
+For WAL replay, installation also records the operation, original recovery and route generations, verified source volume, original writer, snapshot, inspection volume and digest, reader and any proof of delivery or reconciliation. The host checks these against the recovery record before consuming the permit, at sender `ARM` and at each service’s `HELLO`. A changed source, recovery generation or inspection blocks registration even if the queues still match.
+
+The host also checks the installed queue selection against the current recovery, permit, inspection digest and credential binding. Neither frame accepts a queue list. The sender and journal each require the exact route and signal before acknowledging a dispatch or posting an event. For example, approval for A logs and B metrics excludes A metrics and B logs. Any mismatch blocks that operation. A rejected sender event also marks the generation incomplete.
 
 ## Verify the Nitro disk before mounting
 
@@ -345,6 +361,8 @@ Only the recovery controller may dispatch `inspect-wal-copy` to the isolated rec
 For [`PREPARE_MOUNT`](../automation/protocol.md#mount-the-replay-clone) execute only the mounting branch of `replay-wal`. Verify the signed-off inspection result, boot and operation, live leases, replay purpose, snapshot lineage, untouched clone attachment, Nitro serial, unpartitioned XFS UUID and empty mount point under the local action lock. Require no other mount or matching UUID, no serving processes and no unit permits. Journal and sync the identity before a normal XFS mount at `/var/lib/otelcol/wal`. Any journal recovery occurs only on this disposable replay clone. Never format, initialize queues, repair or open a database.
 
 Sync a receipt with action, boot, volume, generation, device, UUID, mount ID and verified writable path. Bind later checks to that same mount. Reconcile an interrupted mount with `inspect`. A different boot, conflicting evidence or uncertain mutation blocks reuse. Require `REPLAY_MOUNTED` before final staging. Each `START_UNIT` must verify the same live mount and a fresh unit permit. A missing mount fails the start without remounting.
+
+When [confirmed deliveries remain physically dispatched](../implementation/recovery.md#when-the-sink-confirmed-delivery-before-a-crash), the mount action starts a separate, one-shot `otel-reconcile-wal` job. Only the replay role installs it. The mounting code itself never opens the databases. The job runs as `otelcol` with private networking, no capabilities, a fixed WAL path and a bounded plan on standard input. The [host verifier](../../scripts/ubuntu/clone-reconciliation.ts) matches the archived inspection to the exact selected queues and verifies the executable digest before launch. Check a fresh job observation and successful output before staging, starting or unmounting. The ordinary inspection executable has no write mode.
 
 ## Inspect and extend XFS
 

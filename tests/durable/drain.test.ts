@@ -115,6 +115,11 @@ it('pins the last A interval through a clean stop and restart without A', async 
   const next: StartPermit = {
     ...p,
     startId: 'second',
+    walRuntime: {
+      releaseDigest: hash('release'),
+      binaryDigest: hash('collector'),
+      readerDigest: hash('reader'),
+    },
     state: 'STARTING',
     operationId: 'update',
     routeGeneration: 2,

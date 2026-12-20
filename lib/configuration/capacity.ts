@@ -4,6 +4,7 @@ import { estimateCost } from './cost.js';
 import { capacityEvidence, type CapacityEvidence } from './evidence.js';
 import { validateSettings } from './resolve.js';
 import { signals, validate, type Settings } from './schema.js';
+import { queueDemand } from './wal-queues.js';
 
 export type { CapacityEvidence } from './evidence.js';
 export const GiB = 2 ** 30;
@@ -20,34 +21,38 @@ type Input<M extends Mode> = Extract<Settings, { durability: M }>;
 type Evidence<M extends Mode> = Extract<CapacityEvidence, { durability: M }>;
 
 function walPlan(s: Input<'ebs'>, e: Evidence<'ebs'>, catchUpSeconds: number, factor: number) {
-  const { sizing, wal } = s;
-  const weight = Object.values(sizing.signalWeights).reduce((sum, n) => sum + n, 0);
-  const shares = s.routes.flatMap(({ role }) =>
-    signals.map((signal) => {
-      const id = `${role}.${signal}`;
-      const initial = e.startingBytes[id];
-      const encoding = sizing.destinationEncodingFactors[role];
-      if (initial === undefined || encoding === undefined)
-        throw new Error('CAPACITY_INVALID startingBytes.' + id);
-      const rate =
-        ((sizing.measuredInputBytesPerSecond * sizing.signalWeights[signal]) / weight) *
-        sizing.busiestSurvivingHostShare *
-        encoding;
-      return { id, initial, rate, bytes: initial + rate * sizing.outageHours * 3600 };
-    }),
-  );
-  if (Object.keys(e.startingBytes).length !== shares.length)
-    throw new Error('CAPACITY_INVALID startingBytes');
+  const { wal } = s;
+  const { shares, largest, queueBytesPerSignal } = queueDemand(s, e.startingBytes);
   const total = shares.reduce((sum, p) => sum + p.bytes, 0);
-  const largest = Math.max(...shares.map((p) => p.bytes));
-  const computedCap = Math.ceil(largest * wal.queueHeadroomFactor);
-  const queueBytesPerSignal = e.deployedQueueBytes ?? computedCap;
-  limit('deployedQueueBytes', largest, queueBytesPerSignal);
-  if (!Number.isSafeInteger(queueBytesPerSignal))
-    throw new Error('CAPACITY_INVALID queueBytesPerSignal');
+  const occupied = shares.reduce((sum, p) => sum + p.initial, 0);
+  const physicalRate = shares.reduce((sum, p) => sum + p.rate, 0) * wal.physicalMultiplier;
+  const logicalRunway = (bytes: number) =>
+    Math.min(...shares.map((p) => (bytes - p.initial) / p.rate));
+  // Observations constrain the current writer. They never select the cap
+  // rendered for a new release. Available disk already excludes reserves.
+  if (e.deployedQueueBytes !== undefined)
+    limit('deployedQueueBytes', largest, e.deployedQueueBytes);
+  if (e.deployedAvailableBytes !== undefined)
+    limit(
+      'deployedAvailableBytes',
+      physicalRate * s.sizing.outageHours * 3600,
+      e.deployedAvailableBytes,
+    );
+  const existing =
+    e.deployedQueueBytes !== undefined || e.deployedAvailableBytes !== undefined
+      ? {
+          logicalRunwaySeconds:
+            e.deployedQueueBytes === undefined ? null : logicalRunway(e.deployedQueueBytes),
+          physicalRunwaySeconds:
+            e.deployedAvailableBytes === undefined ? null : e.deployedAvailableBytes / physicalRate,
+        }
+      : undefined;
   const fixed = wal.reserveGiB * GiB + e.parkedBytes + e.temporaryBytes;
   const footprint = (bytes: number) => (bytes * wal.physicalMultiplier + fixed) / GiB;
   const walGiB = Math.ceil(footprint(total) / wal.initialUtilizationTarget);
+  const logicalRunwaySeconds = logicalRunway(queueBytesPerSignal);
+  const physicalRunwaySeconds =
+    (walGiB * GiB - fixed - occupied * wal.physicalMultiplier) / physicalRate;
   const maximumFootprintGiB = footprint(queueBytesPerSignal * shares.length);
   limit('maxGiB', Math.max(walGiB, maximumFootprintGiB), wal.maxGiB);
   const firstGrowthGiB = Math.ceil(walGiB * 1.5);
@@ -153,9 +158,10 @@ function walPlan(s: Input<'ebs'>, e: Evidence<'ebs'>, catchUpSeconds: number, fa
     iopsDemand,
     iopsHeadroom,
     throughputHeadroomMiBps,
-    minimumRunwaySeconds: Math.min(
-      ...shares.map((p) => (queueBytesPerSignal - p.initial) / p.rate),
-    ),
+    ...(existing && { existing }),
+    logicalRunwaySeconds,
+    physicalRunwaySeconds,
+    minimumRunwaySeconds: Math.min(logicalRunwaySeconds, physicalRunwaySeconds),
     cost: estimateCost(
       s,
       buffer,

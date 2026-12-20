@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readdirSync, renameSync, unlinkSync, rmdirSync } from 'node:fs';
 import { requireProof, type Prepared } from './authority.js';
-import type { MountReceipt, ReaderEvidence, Unit } from './contract.js';
+import type { MountReceipt, ReaderEvidence, Recovery, Unit } from './contract.js';
+import type { replayOrigin } from './replay-scope.js';
 import {
   atomic,
   bootId,
@@ -15,6 +16,10 @@ import {
 import { checkMount, geometry, observeMount } from './storage.js';
 
 export type Candidate = Prepared & {
+  replayOrigin?: ReturnType<typeof replayOrigin>;
+  queueGeneration?: number;
+  routeGeneration?: number;
+  baselineRef?: string;
   replayQueues?: readonly string[];
   manifestDigest: string;
   schemaDigest: string;
@@ -114,14 +119,31 @@ export function verifiedMount(mount = mountReceipt()): MountReceipt {
   return { ...mount, deviceBytes, freeBytes, filesystemBytes: blocks * blockSize };
 }
 export const readerPath = stateRoot + '/units/reader.json';
-export type ReaderRecord = ReaderEvidence & {
-  bootId: string;
-  job: string;
-  output: string;
-  expectedQueues: string[];
-};
+export type ReaderRecord = ReaderEvidence &
+  Pick<
+    Recovery,
+    'operationId' | 'instanceId' | 'manifestDigest' | 'terminalOrdinals' | 'deliveryProofDigest'
+  > & {
+    bootId: string;
+    job: string;
+    output: string;
+    expectedQueues: string[];
+  };
 export function unresolvedReader() {
   return readState<ReaderRecord>(readerPath);
+}
+export const reconciliationPath = stateRoot + '/units/reconciliation.json';
+export type ReconciliationRecord = ReaderEvidence & {
+  bootId: string;
+  actionId: string;
+  volumeGeneration: number;
+  mountId: number;
+  filesystemUuid: string;
+  reconciliationDigest: string;
+  selected: readonly string[];
+};
+export function localReconciliation() {
+  return readState<ReconciliationRecord>(reconciliationPath);
 }
 export const probePath = runRoot + '/probe.json';
 export const admissionPath = runRoot + '/admission.json';

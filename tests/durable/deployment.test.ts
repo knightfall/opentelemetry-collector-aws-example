@@ -84,6 +84,8 @@ const ref = (revision: string) => ({
   sha256: 'a'.repeat(64),
 });
 type Fault =
+  | 'missing-cap'
+  | 'changed-cap'
   | 'disable-a'
   | 'disable-b'
   | 'noop'
@@ -127,11 +129,15 @@ async function scenario(
     durability: mode,
     eligible: fault?.startsWith('disable-') ? ['main', 'a', 'b'] : ['main', 'a'],
     compatibility: 'build',
+    ...(mode === 'ebs' && fault !== 'missing-cap' && fault !== 'noop' && !nativeRefresh
+      ? { queueBytesPerSignal: 1024 }
+      : {}),
     templates: Object.fromEntries(roles.map((role) => [role, original])),
     strategy: 'ssm',
   } as unknown as admission.Release;
   const target = {
     ...current,
+    ...(fault === 'changed-cap' ? { queueBytesPerSignal: 2048 } : {}),
     expectedRevision: request.expectedRevision,
     candidate: ref('r0042'),
     approvalExpiresAt: t.now() + (fault === 'expired' ? 660 : 360000),
@@ -389,6 +395,15 @@ it.each(['ebs', 'msk'] as const)(
   },
   30000,
 );
+it('uses the retained EBS pin only to observe the outgoing fleet before refresh', async () => {
+  const t = await scenario('instance-refresh', 'ebs');
+  expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'PUBLISHED' });
+  const calls = vi.mocked(starts.startPlan).mock.calls;
+  expect(calls.filter((call) => call[5] === 'observe-predecessor').map((call) => call[2])).toEqual([
+    'r0041',
+  ]);
+  expect(calls.some((call) => call[2] === 'r0042' && call[5] !== 'observe-predecessor')).toBe(true);
+});
 it.each(['ssm', 'instance-refresh'] as const)(
   'runs mixed MSK %s in the approved order and waits for empty groups',
   async (strategy) => {
@@ -472,7 +487,20 @@ it('reverses an eligible completed refresh under a fresh authorization and prese
     allowed: ['main', 'a'],
   });
 }, 30000);
-it('checks live convergence before returning a no-op', async () => {
+it.each(['missing-cap', 'changed-cap'] as const)(
+  'blocks a previously dispatched EBS SSM rollout with %s before any host work',
+  async (fault) => {
+    const t = await scenario('ssm', 'ebs', fault);
+    expect(await t.invoke()).toMatchObject({
+      status: 'BLOCKED',
+      reasonCode: 'INCOMPATIBLE_RELEASE',
+    });
+    expect(t.records).toEqual([]);
+    expect(t.writes()).toBe(0);
+    expect((await t.db.get(key('PENDING'))).value).toBeUndefined();
+  },
+);
+it('checks live convergence before returning a no-op for an older EBS release without a cap', async () => {
   const t = await scenario('ssm', 'ebs', 'noop');
   expect(await t.invoke()).toMatchObject({ status: 'NO_OP' });
   expect(t.writes()).toBe(0);

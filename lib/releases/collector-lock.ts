@@ -109,6 +109,7 @@ export function verifyReaderLock(
   revision: string,
   layout: number,
   bytes?: Uint8Array,
+  toolchain: string = READER_TOOLCHAIN,
 ): void {
   if (
     !/^r[0-9]{4,32}$/.test(revision) ||
@@ -116,7 +117,7 @@ export function verifyReaderLock(
     layout !== lock.layout ||
     lock.architecture !== 'amd64' ||
     !semver.test(lock.version) ||
-    lock.goVersion !== READER_TOOLCHAIN ||
+    lock.goVersion !== toolchain ||
     !/^[a-f0-9]{40}$/.test(lock.sourceRevision) ||
     lock.objectKey !== 'releases/' + revision + '/wal-reader-linux-amd64' ||
     !/^[a-zA-Z0-9._=+/-]{1,1024}$/.test(lock.versionId) ||
@@ -165,6 +166,9 @@ export function verifyReaderBuild(reader: OfflineReaderLock, input: unknown, sum
   if (
     reader.goVersion !== info.GoVersion ||
     settings.size !== info.Settings.length ||
+    // The separate replay-clone mutator is built from this module with a tag.
+    // Only the ordinary, untagged inspection executable can be a release reader.
+    !!settings.get('-tags') ||
     Object.entries(required).some(([key, value]) => settings.get(key) !== value)
   )
     throw new Error('Unexpected reader build provenance');

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { DescribeInstancesCommand } from '@aws-sdk/client-ec2';
-import { COLLECTOR_LOCK } from '../lib/releases/collector-lock.js';
+import { registeredPin } from '../lib/releases/wal-lock.js';
 import { filesystemUuid, type Slot, type StartPermit } from '../scripts/ubuntu/contract.js';
 import { group, releaseFor } from './admission.js';
 import { bounded, env } from './aws.js';
@@ -63,7 +63,9 @@ export async function authorization(w: Run, now: number, review?: RecoveryApprov
     now,
   );
   requireEvidence(
-    row.value.expiresAt > now + 60 && (!review || isDeepStrictEqual(row.value, review)),
+    row.value.expiresAt > now + 60 &&
+      (!row.value.preserveOnly || row.value.deliveryProofDigest === undefined) &&
+      (!review || isDeepStrictEqual(row.value, review)),
     'APPROVAL_CHANGED',
   );
   return row;
@@ -81,7 +83,7 @@ export async function closedSlots(w: Run, id: string) {
 
 export async function inStandby(w: Run, i: StandbyInput, az: string, volume?: string) {
   const [node, g, isolated, rollout, slots, hook] = await Promise.all([
-    inspectInstance(w.s, i.instanceId, 'ingress'),
+    inspectInstance(w.s, i.instanceId, 'ingress', 'recovery'),
     group(w.s, 'ingress'),
     targets(w.s, i.instanceId, false),
     gate(w),
@@ -347,6 +349,7 @@ export async function prepareSource(
   w: Run,
   i: RecoveryInput,
   review?: RecoveryApproval,
+  preflightStamp?: string,
 ): Promise<Protected> {
   requireEvidence(volumeId.safeParse(i.volumeId).success, 'INVALID_VOLUME');
   const crash = review?.writerFence === 'COMPUTE_STOPPED';
@@ -425,6 +428,8 @@ export async function prepareSource(
       inventoryOf(w.db, w.s),
     ]);
     const measured = verifySourceVolume(w, s, v);
+    const pin = registeredPin(release.walRuntime);
+    const readerDigest = release.walRuntime?.reader.sha256;
     const change =
       s.growth && s.growth.phase !== 'COMPLETED'
         ? await interruptedChangeAt(w, s, measured.size, now)
@@ -434,7 +439,10 @@ export async function prepareSource(
         inventory.buffer.maxWalGiB === Number(env('MAX_WAL_GIB')) &&
         (!review || review.manifestDigest === release.candidate.sha256) &&
         (!s.releaseDigest || s.releaseDigest === release.candidate.sha256) &&
-        (!s.binaryDigest || s.binaryDigest === COLLECTOR_LOCK.binarySha256),
+        (!s.binaryDigest || s.binaryDigest === pin.collector.binarySha256) &&
+        (!readerDigest || !review || review.readerDigest === readerDigest) &&
+        (!readerDigest || (s.releaseDigest && s.binaryDigest && s.readerDigest === readerDigest)) &&
+        (!s.readerDigest || !review || s.readerDigest === review.readerDigest),
       'RELEASE_MISMATCH',
     );
     const attached = v.State === 'in-use';
@@ -462,7 +470,7 @@ export async function prepareSource(
       performance: performanceFor(inventory.buffer, v),
       preservationId: s.preservationId ?? w.ref.operationId,
       releaseDigest: release.candidate.sha256,
-      binaryDigest: COLLECTOR_LOCK.binarySha256,
+      binaryDigest: pin.collector.binarySha256,
       writerFence: crash ? 'COMPUTE_STOPPED' : 'ORDERLY',
       ...(review?.preserveOnly
         ? {
@@ -490,7 +498,8 @@ export async function prepareSource(
     const p = writer.value;
     if (!isDeepStrictEqual(s, before) && isDeepStrictEqual(row.value, s)) return [];
     requireEvidence(
-      isDeepStrictEqual(row.value, before) &&
+      (!preflightStamp || row.stamp === preflightStamp) &&
+        isDeepStrictEqual(row.value, before) &&
         p.unit === 'collector' &&
         p.startId === s.startId &&
         p.volumeId === s.volumeId &&
@@ -498,6 +507,10 @@ export async function prepareSource(
         p.revision === s.revision &&
         p.filesystemUuid === s.uuid &&
         p.queueGeneration === s.queueGeneration &&
+        (!s.readerDigest ||
+          (p.walRuntime?.readerDigest === s.readerDigest &&
+            p.walRuntime.binaryDigest === s.binaryDigest &&
+            p.walRuntime.releaseDigest === s.releaseDigest)) &&
         p.routes.length &&
         p.routes.includes('main') &&
         !p.recoveryGeneration,
@@ -510,7 +523,8 @@ export async function prepareSource(
     if (crash || preservation) w.lease('HOST#' + s.owner);
     if (crash && (s.lastRecovery || before.preservationDigest)) {
       requireEvidence(
-        before.writerFence === 'COMPUTE_STOPPED' &&
+        preflightStamp &&
+          before.writerFence === 'COMPUTE_STOPPED' &&
           p.state === 'STOPPED' &&
           s.snapshotId &&
           s.lockExpiresAt &&

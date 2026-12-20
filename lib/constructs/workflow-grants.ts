@@ -229,6 +229,7 @@ export function handlerRole(scope: Stack, props: Environment, store: Storage, ha
         'autoscaling:DescribeScalingActivities',
         'autoscaling:DescribeLifecycleHooks',
         'ec2:DescribeInstances',
+        ...(props.egress && isWorkflow(handler) ? ['ec2:DescribeVolumes'] : []),
         'ec2:DescribeLaunchTemplateVersions',
         ...(['refreshCollectors', 'recoverWalVolume'].includes(handler)
           ? ['ec2:DescribeSecurityGroups']

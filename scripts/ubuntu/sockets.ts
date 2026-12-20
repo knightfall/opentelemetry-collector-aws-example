@@ -29,6 +29,7 @@ import {
   type Session,
 } from './ipc.js';
 import { record } from './records.js';
+import { replayOrigin, requireQueueGeneration } from './replay-scope.js';
 import { armSchema, SenderJournal, senderWrite, type Generation } from './sender.js';
 import {
   atomic,
@@ -172,10 +173,25 @@ async function registration(
       permit.revision === item.revision &&
       permit.graphDigest === item.graphDigest &&
       permit.challenge === item.challenge &&
+      isDeepStrictEqual(item.routes, permit.routes) &&
+      Number.isSafeInteger(permit.routeGeneration) &&
+      permit.routeGeneration > 0 &&
+      permit.routeGeneration === item.routeGeneration &&
+      permit.baselineRef === item.baselineRef &&
       (slot.state !== 'STARTING' || permit.expiresAt > now()) &&
       (slot.state !== 'RUNNING' || permit.invocationId === id),
     'STALE_SESSION',
   );
+  if (cloud.cfg.role === 'ebs-ingress' || cloud.cfg.role === 'wal-replay') {
+    requireQueueGeneration(item.queueGeneration, permit.queueGeneration);
+    requireProof(
+      item.mount?.writable &&
+        item.mount.bootId === permit.bootId &&
+        item.mount.volumeId === permit.volumeId &&
+        item.mount.filesystemUuid === permit.filesystemUuid,
+      'JOURNAL_MOUNT',
+    );
+  }
   if (cloud.cfg.role !== 'wal-replay') return { binding, actual, permit };
   requireProof(
     r &&
@@ -189,6 +205,7 @@ async function registration(
       r.startId === startId &&
       r.revision === permit.revision &&
       r.manifestDigest === item.manifestDigest &&
+      isDeepStrictEqual(item.replayOrigin, replayOrigin(r)) &&
       r.replayConfig?.sha256 === permit.graphDigest &&
       r.inspectionDigest &&
       r.inspectionDigest === permit.baselineRef &&
@@ -197,17 +214,12 @@ async function registration(
       r.credentialDigest === recoveryCredentialDigest(r) &&
       r.credentialDigest === permit.credentialDigest &&
       r.credentialDigest === item.credentialDigest &&
-      item.mount?.writable &&
-      item.mount.bootId === permit.bootId &&
-      item.mount.volumeId === permit.volumeId &&
       r.replayVolumeId === permit.volumeId &&
-      r.filesystemUuid === item.mount.filesystemUuid &&
       r.filesystemUuid === permit.filesystemUuid &&
       [r.sourceVolumeId, r.inspectionVolumeId, r.replayVolumeId].every(
         (id) => typeof id === 'string' && /^vol-[a-f0-9]{17}$/.test(id),
       ) &&
       new Set([r.sourceVolumeId, r.inspectionVolumeId, r.replayVolumeId]).size === 3 &&
-      isDeepStrictEqual(item.routes, permit.routes) &&
       Array.isArray(item.replayQueues) &&
       isDeepStrictEqual(item.replayQueues, r.queues),
     'REPLAY_SESSION',

@@ -139,6 +139,8 @@ describe('collector-lock', () => {
         ),
       },
       { Settings: [...build.Settings, { Key: 'GOOS', Value: 'windows' }] },
+      { Settings: [...build.Settings, { Key: '-tags', Value: 'reconcile' }] },
+      { Settings: [...build.Settings, { Key: '-tags', Value: 'other,reconcile' }] },
     ])
       expect(() => verifyReaderBuild(reader, { ...build, ...drift }, sums)).toThrow();
   });

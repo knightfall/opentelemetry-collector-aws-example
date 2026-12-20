@@ -11,7 +11,13 @@ import {
 } from 'node:fs';
 import { z } from 'zod';
 import { requireProof } from './authority.js';
-import { filesystemUuid, type MountReceipt, type Recovery, type Wal } from './contract.js';
+import {
+  filesystemUuid,
+  matchesSourceWriter,
+  type MountReceipt,
+  type Recovery,
+  type Wal,
+} from './contract.js';
 import {
   atomic,
   bootId,
@@ -128,6 +134,7 @@ export function verifyClone(
 export function verifySource(source: Wal & { protectedBy?: string }, r: Recovery) {
   requireProof(
     source.volumeId === r.sourceVolumeId &&
+      matchesSourceWriter(source, r) &&
       source.owner &&
       source.owner !== r.instanceId &&
       source.protectedBy === r.operationId &&

@@ -411,6 +411,12 @@ it.each(['normal', 'lost', 'lost-completion', 'broker'])(
   async (fault) => {
     const t = await setup(fault, fault === 'broker' ? 'msk' : 'ebs');
     expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'DISPOSED' });
+    expect(compute.inspectInstance).toHaveBeenCalledWith(
+      expect.anything(),
+      id,
+      expect.anything(),
+      'detached',
+    );
     expect(t.mutations).toEqual([{ InstanceId: id, ShouldDecrementDesiredCapacity: false }]);
     expect(t.effects.filter((x) => x === 'CONTINUE')).toHaveLength(1);
     expect(t.effects).toContain('rejected-replay');

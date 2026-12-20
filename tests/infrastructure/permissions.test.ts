@@ -77,7 +77,9 @@ describe.each(['ebs', 'msk'] as const)('%s least privilege', (mode) => {
         ]),
       );
       expect(actions(id).includes('ec2:DescribeVolumesModifications')).toBe(mode === 'ebs');
-      expect(actions(id).includes('ec2:DescribeVolumes')).toBe(mode === 'ebs');
+      expect(grants(id, 'ec2:DescribeVolumes')).toMatchObject([
+        { Condition: { StringEquals: { 'aws:RequestedRegion': 'ap-southeast-2' } } },
+      ]);
       expect(actions(id).includes('sts:AssumeRole')).toBe(mode === 'msk');
       for (const denied of [
         'dynamodb:PutItem',
@@ -104,6 +106,18 @@ describe.each(['ebs', 'msk'] as const)('%s least privilege', (mode) => {
     }
     expect(JSON.stringify(grants('drainCollector', 'ssm:SendCommand'))).not.toContain('GrowWal');
     expect(actions('drainCollector')).not.toContain('ec2:ModifyVolume');
+    for (const role of [
+      'deployConfiguration',
+      'refreshCollectors',
+      'updateCollectors',
+      'drainCollector',
+    ])
+      expect(grants(role, 'ec2:DescribeVolumes')).toMatchObject([
+        { Condition: { StringEquals: { 'aws:RequestedRegion': 'ap-southeast-2' } } },
+      ]);
+    if (mode === 'msk')
+      for (const role of ['configureInventory', 'reconciler'])
+        expect(actions(role)).not.toContain('ec2:DescribeVolumes');
     const docs = documents('example');
     for (const role of ['deployConfiguration', 'updateCollectors', 'refreshCollectors']) {
       expect(actions(role)).toEqual(

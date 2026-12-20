@@ -38,7 +38,8 @@ with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
                 raise SystemExit("Invalid fixture path")
             with bundle.extractfile(item) as src, open(item.name, "xb") as dest:
                 shutil.copyfileobj(src, dest)
-    Path("host.json").write_text(json.dumps({"role": "ebs-ingress", "deploymentId": "example"}))
+    role = "wal-replay" if (iso/"phase").read_text().strip() == "replayseed" else "ebs-ingress"
+    Path("host.json").write_text(json.dumps({"role": role, "deploymentId": "example"}))
     installer = runpy.run_path("install.py")
     try:
         installer["install"]()
@@ -49,7 +50,9 @@ with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
     verified = installer["verify_assets"]()
     installer["install_packages"](verified)
     for _ in range(2):
-        installer["install_files"]("ebs-ingress")
+        installer["install_files"](role)
+        if Path("/opt/otel/host/otel-reconcile-wal").is_file() != (role == "wal-replay"):
+            raise SystemExit("Unexpected reconciliation helper installation")
     with (iso/"forwarder.mjs").open("rb") as file:
         if hashlib.file_digest(file, "sha256").hexdigest() != lock["forwarderSha256"]:
             raise SystemExit("Incorrect forwarder")

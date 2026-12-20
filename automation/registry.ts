@@ -1,3 +1,5 @@
+import { reconciliationDigest } from '../scripts/ubuntu/wal-reconciliation.js';
+import { reconciliationFor } from './recovery-overlap.js';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   Destination,
@@ -8,13 +10,22 @@ import type {
   StartPermit,
   Unit,
 } from '../scripts/ubuntu/contract.js';
-import { recoveryCredentialDigest } from '../scripts/ubuntu/contract.js';
+import { matchesSourceWriter, recoveryCredentialDigest } from '../scripts/ubuntu/contract.js';
 import { recoveryApprovalKey, type RecoveryApproval } from './recovery-approval.js';
 import type { ReleaseRow } from '../lib/releases/register.js';
+import { registeredPin } from '../lib/releases/wal-lock.js';
 import type { Installed } from './configureInventory.js';
-import type { Source, Worker, Copy } from './recovery-state.js';
+import {
+  matchesOriginalWriter,
+  recoveryEvidenceDigest,
+  writerBindingDigest,
+  type Source,
+  type Worker,
+  type Copy,
+} from './recovery-state.js';
 import type { Selection } from './recovery-evidence.js';
 import {
+  canonical,
   deployment,
   hash,
   operation,
@@ -241,7 +252,9 @@ export async function replayReservation(
   const a = approved.value,
     j = audit.value;
   requireEvidence(
-    a.deploymentId === id &&
+    !a.preserveOnly &&
+      a.deploymentId === id &&
+      hash(canonical(j)) === r.inspectionBinding &&
       a.operationId === operationId &&
       a.approvalId === r.approvalId &&
       a.volumeId === r.sourceVolumeId &&
@@ -250,6 +263,11 @@ export async function replayReservation(
       a.revision === p.revision &&
       a.manifestDigest === r.manifestDigest &&
       a.readerDigest === r.readerDigest &&
+      a.deliveryProofDigest === r.deliveryProofDigest &&
+      isDeepStrictEqual(reconciliationFor(j.selection), r.reconcile) &&
+      (r.reconcile
+        ? r.reconciledDigest === reconciliationDigest(r)
+        : r.reconciledDigest === undefined) &&
       a.authorizationRevision === r.authorizationRevision &&
       a.authorizationDigest === r.authorizationDigest &&
       routes.every((route) => a.routes.some((v) => v === route)) &&
@@ -282,6 +300,7 @@ export async function replayReservation(
       s.recoveryStatus === 'RECOVERING' &&
       s.startId &&
       s.startId === a.startId &&
+      matchesSourceWriter(s, r) &&
       s.releaseDigest === r.manifestDigest &&
       s.lockExpiresAt &&
       s.lockExpiresAt >= r.expiresAt &&
@@ -293,6 +312,35 @@ export async function replayReservation(
       !i.mount &&
       i.journalDigest === r.inspectionDigest,
     'SOURCE_NOT_FENCED',
+  );
+  const [writer, historical, baseline] = await Promise.all([
+    required<StartPermit>(db, startKey(id, s.owner, s.startId)),
+    r.revision === r.authorizationRevision
+      ? authorizer
+      : required<ReleaseRow>(db, releaseKey(id, r.revision)),
+    required<{ writerDigest: string }>(
+      db,
+      operation({ deploymentId: id, operationId }, 'BASELINE'),
+    ),
+  ]);
+  const record = historical.value;
+  const { walRuntime } = record;
+  const pin = registeredPin(walRuntime);
+  requireEvidence(
+    record.deploymentId === id &&
+      record.durability === 'ebs' &&
+      record.candidate.revision === r.revision &&
+      record.candidate.sha256 === r.manifestDigest &&
+      recoveryEvidenceDigest(a, baseline.value) === r.evidenceBinding &&
+      baseline.value.writerDigest === writerBindingDigest(record, writer.value.graphDigest) &&
+      (!walRuntime || walRuntime.reader.sha256 === r.readerDigest) &&
+      writer.value.state === 'STOPPED' &&
+      matchesOriginalWriter(s, writer.value, walRuntime !== undefined, {
+        releaseDigest: r.manifestDigest,
+        binaryDigest: pin.collector.binarySha256,
+        readerDigest: r.readerDigest,
+      }),
+    'WRITER_MISMATCH',
   );
   requireEvidence(
     d.purpose === 'REPLAY' &&
@@ -306,7 +354,7 @@ export async function replayReservation(
       d.mount?.writable &&
       !d.mount.creation &&
       p.volumeGeneration &&
-      d.mount.volumeGeneration === p.volumeGeneration &&
+      d.mount.volumeGeneration === (r.reconcile ? r.replayMountGeneration : p.volumeGeneration) &&
       d.mount.bootId === p.bootId &&
       d.mount.volumeId === p.volumeId &&
       d.mount.filesystemUuid === p.filesystemUuid,
@@ -315,6 +363,9 @@ export async function replayReservation(
   const change = !existing && unit === 'collector';
   return [
     check(source),
+    check(writer),
+    check(baseline),
+    ...(r.revision === r.authorizationRevision ? [] : [check(historical)]),
     check(inventory),
     check(authorizer),
     check(inspection),
@@ -392,7 +443,23 @@ export async function reserveUnit(db: Store, id: string, p: StartPermit, now: nu
     if (unit === 'collector') {
       // The per-start INTERVAL audit remains immutable. A crash of this new
       // writer must never be compared with the previous writer's final digest.
-      const opened = { ...wal, startId, revision: p.revision, disposition: 'OPEN' };
+      const runtime = p.walRuntime;
+      requireEvidence(
+        runtime &&
+          [runtime.releaseDigest, runtime.binaryDigest, runtime.readerDigest].every((digest) =>
+            /^[a-f0-9]{64}$/.test(digest),
+          ),
+        'MISSING_WAL_RUNTIME',
+      );
+      const opened = {
+        ...wal,
+        releaseDigest: runtime.releaseDigest,
+        binaryDigest: runtime.binaryDigest,
+        readerDigest: runtime.readerDigest,
+        startId,
+        revision: p.revision,
+        disposition: 'OPEN',
+      };
       delete opened.journalDigest;
       delete opened.gateDigest;
       delete opened.lastDispositionAt;

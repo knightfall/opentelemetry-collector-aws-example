@@ -79,10 +79,14 @@ The [metric window](../../scripts/ubuntu/monitor.ts) records previously seen ser
 npx --no-install vitest run tests/unit/bootstrap.test.ts tests/unit/collector-lock.test.ts \
   tests/unit/host-credentials.test.ts tests/automation/marker-credentials.test.ts --maxWorkers=1
 node --expose-gc --max-old-space-size=256 --import tsx tests/host/journal-capacity.ts
+go -C scripts/ubuntu/wal-reader test -count=1 -mod=readonly ./...
+go -C scripts/ubuntu/wal-reader test -count=1 -mod=readonly -tags reconcile ./...
 OTELCOL_BINARY="$PWD/dist/release-cache/otelcol-contrib" \
   go -C scripts/ubuntu/wal-reader test -count=1 -mod=readonly -tags integration -v ./...
 OTEL_HOST_PACKAGE="$PWD/dist/host" npm run test:host
 ```
+
+The default Go target builds the read-only reader. Release verification rejects tagged readers. The separate `reconcile` target builds a replay-role-only executable for the [disposable clone procedure](recovery.md#when-the-sink-confirmed-delivery-before-a-crash). Both Go suites run before the guest check. The ingress guest alone cannot qualify the replay host. Require evidence from a real isolated replay job on XFS, including failed jobs and handoffs, before enabling this procedure.
 
 On 2026-12-20 the four-file Vitest command passed all 83 checks. The Go integration case runs the locked binary on loopback with synthetic telemetry and a temporary store. It confirms the three signal queue gauges, checks the idle-to-active transition, interrupts only the fixture child and decodes the resulting stores.
 
@@ -91,6 +95,12 @@ The VM harness needs `qemu-system-x86_64`, `qemu-img`, SeaBIOS and `genisoimage`
 Look for the reported `reports/host/stock.*` or `reports/host/candidate.*` directory. Each run saves its own toolchain, input hashes and bounded fixture diagnostics. Require a fresh `complete.log` and inspect the binding verdict separately. The offline CloudWatch Agent translator can report unavailable metadata. The harness checks that translation succeeds and that only the current volume ID appears.
 
 On 2026-12-20 all six stock boots passed their local checks. The seed repeated the file installation, checked loaded units and unprivileged services, delayed forwarder readiness and exhausted a 1 MiB observer filesystem. The remaining boots created a 512 MiB XFS fixture, inspected a read-only copy from a clean root, grew the mounted filesystem to 1 GiB and tested interrupted enrollment across a reboot. Each of three queues had one pending and one dispatched request, two decoded items and a content digest. Wrong identities, bare root directories, stale receipts and a second format attempt were rejected. The [fixture](../../tests/host/guest.ts) substitutes the Amazon model string only after matching the exact emulated NVMe device. It does not authorize a production Collector start.
+
+The current harness adds two boots to those earlier results. Run `npm run test:host` after changing either reader or the host package. The `seed` and `replayseed` guests start from separate, unprovisioned images. Both repeat installation. Only `wal-replay` may contain the writable helper. The `copy` boot inspects three synthetic bbolt files on a read-only XFS copy. The `reconcile` boot attaches a second copy under a different serial number, passes one dispatched logs ordinal through systemd standard input and verifies the exit status and completion marker. The logs file must change, the metrics and traces files must remain byte-identical and the source image checksum must still match. After closing the writable mount, reopen that copy read-only. Check that the logs queue has one pending item, no outstanding dispatches and the same remaining identity digest the inspection predicted. The growth boot also compares all three files with their original fixture bytes. Require `OTEL_VM_RECONCILED` in the run's `reconcile.log`.
+
+The [guest harness](../../tests/host/guest.ts) supplies synthetic queue metadata and the emulated block device model. It exercises the packaged helper as the unprivileged service account. It cannot verify the AWS volume identity, authorize an operation or qualify a runtime. Keep the [replay checks](recovery.md#verify-the-result) in force.
+
+On 2026-12-20 the eight-boot stock run completed on the pinned Noble image. Both role installations, creation, inspection, reconciliation, growth, interruption and the subsequent hold passed. The guest emitted `OTEL_VM_RECONCILED` and the source checksum matched. The separate `OTEL_VM_BINDREFUSED` result still prevents a production start.
 
 ## Ubuntu port reservation
 

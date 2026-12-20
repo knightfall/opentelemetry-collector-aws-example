@@ -52,7 +52,8 @@ export function hostProfile(
       'ssmmessages:OpenControlChannel',
       'ssmmessages:OpenDataChannel',
       'ec2:DescribeInstances',
-      ...(!store.msk ? ['ec2:DescribeVolumes', 'ec2:DescribeVolumesModifications'] : []),
+      'ec2:DescribeVolumes',
+      ...(!store.msk ? ['ec2:DescribeVolumesModifications'] : []),
     ],
     'Managed node messaging, status reports and instance discovery have no stable resource at launch.',
   );
