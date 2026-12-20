@@ -10,31 +10,26 @@ import {
   type ObjectRef,
 } from '../lib/releases/manifest.js';
 import { checkTemplate } from '../lib/releases/publish.js';
-import { loadWalRelease } from '../lib/releases/register.js';
+import { loadWalRelease, WalReleaseMismatch } from '../lib/releases/register.js';
 import { historicalPin } from '../lib/releases/wal-lock.js';
 import type { HostPolicy, Routes, StartPermit } from '../scripts/ubuntu/contract.js';
-import { releaseFor } from './admission.js';
+import { releaseFor, releaseRecord } from './admission.js';
 import { bounded, config, env } from './aws.js';
 import { inventoryOf, type Installed } from './configureInventory.js';
-import { deployment, hash, operation, requireEvidence } from './contracts.js';
+import { Blocked, deployment, hash, operation, requireEvidence } from './contracts.js';
 import { requireQualified } from './qualification.js';
 import { drainedEvidence } from './recovery-history.js';
 import type { RecoveryApproval } from './recovery-approval.js';
 import { bindDestinations, type Selection } from './recovery-evidence.js';
 import { authorization } from './recovery-source.js';
-import { protection, type Guard, type Protected } from './recovery-storage.js';
+import { matchesOriginalWriter, writerBindingDigest } from './recovery-state.js';
+import { protection, type Guard, type Protected, type Source } from './recovery-storage.js';
 import { routeKey, startKey } from './registry.js';
 import type { Run } from './runtime.js';
 import { finalJournal } from './shutdown.js';
 import { check, put, required } from './store.js';
 
-export async function replayAuthority(
-  w: Run,
-  s: Protected,
-  a: RecoveryApproval,
-  now: number,
-  plan?: { templateId: string; templateVersion: number; generation: number; ami: string },
-) {
+async function replayRegistration(w: Run) {
   const inventory = await inventoryOf(w.db, w.s);
   requireQualified(inventory.policies, false);
   const generation = inventory.fleets.ingress.templateGeneration;
@@ -49,29 +44,33 @@ export async function replayAuthority(
       replay.generation === generation,
     'RECOVERY_CONFIGURATION',
   );
-  const [policy, approved, routes, release, installed] = await Promise.all([
-    required<HostPolicy>(w.db, deployment(w.s.id, 'HOST_POLICY#wal-replay')),
-    authorization(w, now, a),
-    required<Routes>(w.db, routeKey(w.s.id)),
-    releaseFor(w.s, w.db, a.authorizationRevision),
-    required<Installed>(w.db, deployment(w.s.id, 'INVENTORY')),
-  ]);
+  const policy = await required<HostPolicy>(
+    w.db,
+    deployment(w.s.id, 'HOST_POLICY#wal-replay'),
+    'RUNTIME_NOT_APPROVED',
+  );
+  return { inventory, generation, replay, policy };
+}
+
+function approvedRuntime(
+  w: Run,
+  { inventory, policy, replay }: Awaited<ReturnType<typeof replayRegistration>>,
+  s: Pick<Source, 'az' | 'keyArn' | 'binaryDigest'>,
+  a: RecoveryApproval,
+  now: number,
+) {
   const p = policy.value;
   requireEvidence(
-    isDeepStrictEqual(installed.value, inventory) &&
-      (!plan ||
-        (plan.templateId === replay.templateId &&
-          plan.templateVersion === replay.version &&
-          plan.generation === generation &&
-          plan.ami === p.amiId)),
-    'RECOVERY_INVENTORY_CHANGED',
-  );
-  requireEvidence(
     p.role === 'wal-replay' &&
+      p.template?.id === replay.templateId &&
+      p.template.version === replay.version &&
+      p.template.capacity?.volumeKeyArn === s.keyArn &&
+      !p.template.capacity.wal &&
+      p.amiId &&
       p.account === w.s.account &&
       p.deploymentId === w.s.id &&
       p.region === w.s.region &&
-      p.availabilityZones.includes(s.az) &&
+      p.availabilityZones?.includes(s.az) &&
       p.walKeyArn === s.keyArn &&
       p.journal &&
       p.runtimeProof &&
@@ -85,6 +84,85 @@ export async function replayAuthority(
       (!a.routes.includes('main') || p.runtimeProof.verified.includes('first-insert')),
     'RUNTIME_NOT_APPROVED',
   );
+  return { ami: p.amiId, expiresAt: p.runtimeProof.expiresAt, capacity: p.template.capacity };
+}
+
+async function replayRoutes(w: Run, a: RecoveryApproval, now: number) {
+  const [routes, release] = await Promise.all([
+    required<Routes>(w.db, routeKey(w.s.id), 'REPLAY_REVOKED'),
+    releaseRecord(w.s, w.db, a.authorizationRevision),
+  ]);
+  requireEvidence(
+    release.value.candidate.sha256 === a.authorizationDigest &&
+      Number.isSafeInteger(release.value.approvalExpiresAt) &&
+      release.value.approvalExpiresAt > now + 60 &&
+      routes.value.phase === 'OPEN' &&
+      routes.value.routeGeneration === a.routeGeneration &&
+      Array.isArray(routes.value.allowed) &&
+      Array.isArray(release.value.eligible) &&
+      a.routes.every((r) => routes.value.allowed.includes(r) && release.value.eligible.includes(r)),
+    'REPLAY_REVOKED',
+  );
+  return { routes, release };
+}
+
+export async function preflightRegistration(w: Run, s: Source, a: RecoveryApproval, now: number) {
+  requireEvidence(!a.preserveOnly, 'PRESERVATION_ONLY');
+  const registration = await replayRegistration(w);
+  const { generation, replay } = registration;
+  // A parked row can predate the stored digest. Resolve the exact approved
+  // release before taking its WAL lease, and reject conflicting recorded facts.
+  const keyArn = env('WAL_KEY_ARN');
+  requireEvidence(
+    s.revision === a.revision &&
+      (s.releaseDigest === undefined || s.releaseDigest === a.manifestDigest) &&
+      (s.keyArn === undefined || s.keyArn === keyArn),
+    'RUNTIME_NOT_APPROVED',
+  );
+  const { original } = await writerArtifacts(w, s, a, now);
+  const binaryDigest = original.collector.binarySha256;
+  const { ami, capacity } = approvedRuntime(
+    w,
+    registration,
+    { az: s.az, keyArn, binaryDigest },
+    a,
+    now,
+  );
+  await replayRoutes(w, a, now);
+  return {
+    ami,
+    capacity,
+    generation,
+    templateId: replay.templateId,
+    templateVersion: replay.version,
+  };
+}
+
+export async function replayAuthority(
+  w: Run,
+  s: Protected,
+  a: RecoveryApproval,
+  now: number,
+  plan?: { templateId: string; templateVersion: number; generation: number; ami: string },
+) {
+  requireEvidence(!a.preserveOnly, 'PRESERVATION_ONLY');
+  const registration = await replayRegistration(w);
+  const { inventory, generation, replay, policy } = registration;
+  const runtime = approvedRuntime(w, registration, s, a, now);
+  const [approved, { routes, release }, installed] = await Promise.all([
+    authorization(w, now, a),
+    replayRoutes(w, a, now),
+    required<Installed>(w.db, deployment(w.s.id, 'INVENTORY')),
+  ]);
+  requireEvidence(
+    isDeepStrictEqual(installed.value, inventory) &&
+      (!plan ||
+        (plan.templateId === replay.templateId &&
+          plan.templateVersion === replay.version &&
+          plan.generation === generation &&
+          plan.ami === runtime.ami)),
+    'RECOVERY_INVENTORY_CHANGED',
+  );
   requireEvidence(
     a.startId === s.startId &&
       a.volumeId === s.volumeId &&
@@ -93,24 +171,28 @@ export async function replayAuthority(
       s.protectedBy === a.operationId &&
       a.revision === s.revision &&
       a.manifestDigest === s.releaseDigest &&
-      (!s.readerDigest || s.readerDigest === a.readerDigest) &&
-      release.candidate.sha256 === a.authorizationDigest &&
-      release.approvalExpiresAt > now + 60 &&
-      routes.value.phase === 'OPEN' &&
-      routes.value.routeGeneration === a.routeGeneration &&
-      a.routes.every((r) => routes.value.allowed.includes(r) && release.eligible.includes(r)),
+      (!s.readerDigest || s.readerDigest === a.readerDigest),
     'REPLAY_REVOKED',
   );
   return {
-    guards: [check(approved, now + 60), check(policy), check(routes), check(installed)],
+    guards: [
+      check(approved, now + 60),
+      check(policy),
+      check(routes),
+      // Release registration is put-if-absent. Unstamped releases have an
+      // existence check here. ROUTES is the mutable, versioned revocation gate.
+      check(release),
+      check(installed),
+    ],
     expiresAt: Math.min(
       w.deadline,
       a.expiresAt,
-      release.approvalExpiresAt,
-      p.runtimeProof.expiresAt,
+      release.value.approvalExpiresAt,
+      runtime.expiresAt,
       s.lockExpiresAt,
     ),
-    ami: p.amiId,
+    ami: runtime.ami,
+    capacity: runtime.capacity,
     generation,
     templateId: replay.templateId,
     templateVersion: replay.version,
@@ -127,7 +209,10 @@ async function manifest(w: Run, revision: string, digest: string, now: number) {
     row,
     { deploymentId: w.s.id, mode: 'ebs', now: now * 1000 },
     objects(w),
-  );
+  ).catch((error: unknown) => {
+    if (error instanceof WalReleaseMismatch) throw new Blocked('RUNTIME_NOT_APPROVED');
+    throw error;
+  });
   requireEvidence(
     manifest.offlineReader &&
       'extension' in manifest.storage &&
@@ -137,20 +222,38 @@ async function manifest(w: Run, revision: string, digest: string, now: number) {
       isDeepStrictEqual(row.credentialVersions, manifest.credentialVersions),
     'BINDING_CHANGED',
   );
-  return manifest;
+  return { value: manifest, row };
+}
+
+// Initial preflight and every resumed observation must authenticate the same
+// writer. A linked handoff does not reacquire the original claim.
+async function writerArtifacts(w: Run, s: Source, a: RecoveryApproval, now: number) {
+  const [{ value: original, row }, { value: permit }] = await Promise.all([
+    manifest(w, s.revision, a.manifestDigest, now),
+    required<StartPermit>(w.db, startKey(w.s.id, s.owner, s.startId), 'RUNTIME_NOT_APPROVED'),
+  ]);
+  const reader = original.offlineReader;
+  requireEvidence(reader && reader.sha256 === a.readerDigest, 'UNQUALIFIED_READER');
+  const identity = {
+    releaseDigest: a.manifestDigest,
+    binaryDigest: original.collector.binarySha256,
+    readerDigest: reader.sha256,
+  };
+  requireEvidence(
+    a.startId === s.startId &&
+      permit.state === 'STOPPED' &&
+      permit.graphDigest === original.templates.ingress.sha256 &&
+      matchesOriginalWriter(s, permit, row.walRuntime !== undefined, identity),
+    'RUNTIME_NOT_APPROVED',
+  );
+  return { original, reader, permit, writerDigest: writerBindingDigest(row, permit.graphDigest) };
 }
 
 export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApproval) {
   const context = await w.read('verify-historical-reader', async (now) => {
     await replayAuthority(w, s, a, now);
-    const original = await manifest(w, s.revision, a.manifestDigest, now);
-    const reader = original.offlineReader;
-    requireEvidence(
-      reader &&
-        reader.sha256 === a.readerDigest &&
-        original.collector.binarySha256 === s.binaryDigest,
-      'UNQUALIFIED_READER',
-    );
+    const { original, reader, permit, writerDigest } = await writerArtifacts(w, s, a, now);
+    requireEvidence(original.collector.binarySha256 === s.binaryDigest, 'UNQUALIFIED_READER');
     const ref = { key: reader.objectKey, versionId: reader.versionId, sha256: reader.sha256 };
     const pin = historicalPin(original.collector, reader.goVersion, original.storage.layout);
     verifyReaderLock(
@@ -160,24 +263,14 @@ export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApprov
       await objects(w).get(ref),
       pin.goVersion,
     );
-    const permit = (await required<StartPermit>(w.db, startKey(w.s.id, s.owner, s.startId))).value;
     const roles = original.routes.map((r) => r.role);
     requireEvidence(
-      permit.state === 'STOPPED' &&
-        permit.instanceId === s.owner &&
-        permit.unit === 'collector' &&
-        permit.startId === s.startId &&
-        permit.volumeId === s.volumeId &&
-        permit.filesystemUuid === s.uuid &&
-        permit.queueGeneration === s.queueGeneration &&
-        permit.revision === s.revision &&
-        permit.graphDigest === original.templates.ingress.sha256 &&
-        isDeepStrictEqual([...permit.routes].sort(), [...roles].sort()) &&
+      isDeepStrictEqual([...permit.routes].sort(), [...roles].sort()) &&
         a.routes.every((r) => roles.includes(r)),
       'WRITER_MISMATCH',
     );
     const drained = await drainedEvidence(w.db, w.s.id, s, roles);
-    return { permit, roles, drained, reader: ref, graph: original.templates.ingress };
+    return { permit, writerDigest, roles, drained, reader: ref, graph: original.templates.ingress };
   });
   const baseline = await finalJournal(w, context.permit, s.volumeId);
   requireEvidence(
@@ -189,6 +282,7 @@ export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApprov
     const audit = await w.db.get(operation(w.ref, 'BASELINE'));
     const receipt = {
       baseline,
+      writerDigest: context.writerDigest,
       ...(context.drained.length ? { drained: context.drained } : {}),
       snapshotId: s.snapshotId,
       sourceVolumeId: s.volumeId,
@@ -238,7 +332,7 @@ export async function publishReplayGraph(
     'recovery/' + w.s.id + '/' + w.ref.operationId + '/' + copyId + '/collector.yaml';
   const details = await w.read('bind-replay-graph', async (now) => {
     await replayAuthority(w, s, a, now);
-    const [prior, current] = await Promise.all([
+    const [{ value: prior }, { value: current }] = await Promise.all([
       manifest(w, s.revision, a.manifestDigest, now),
       manifest(w, a.authorizationRevision, a.authorizationDigest, now),
     ]);

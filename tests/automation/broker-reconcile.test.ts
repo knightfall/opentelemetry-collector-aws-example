@@ -4,7 +4,9 @@ import { deployment } from '../../automation/contracts.js';
 import { brokerOutcomeKey, reconcileGroup } from '../../automation/broker-reconcile.js';
 import {
   dispatchRecord,
+  eventKey,
   groupKey,
+  handler,
   identity,
   ownerKey,
   pendingOwnership,
@@ -74,7 +76,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   observe.mockReset();
 });
-async function fixture(n = 1) {
+async function fixture(n = 1, pending = true) {
   const db = new MemoryStore();
   const ctx = { s, db, caller, clusterArn };
   await db.seed(deployment(s.id, 'INVENTORY'), {
@@ -111,7 +113,7 @@ async function fixture(n = 1) {
       routeGeneration: 2,
     };
     await db.seed(groupKey(row), row);
-    await submitEvent(ctx, { ...assign, partition }, 99);
+    if (pending) await submitEvent(ctx, { ...assign, partition }, 99);
     sample.partitions.push({
       partition,
       memberId: 'member',
@@ -133,6 +135,114 @@ async function fixture(n = 1) {
   };
   return { db, ctx, sample, sweep, gone, fence };
 }
+
+async function callback() {
+  const t = await fixture(1, false);
+  vi.stubEnv('DEPLOYMENT_ID', s.id);
+  vi.stubEnv('MODE', s.mode);
+  vi.stubEnv('AWS_REGION', s.region);
+  vi.spyOn(aws, 'ledger').mockReturnValue(t.db);
+  const wake = vi.spyOn(aws, 'wake').mockRejectedValue(new Error('private service detail'));
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const invoke = (event: object = assign, role = caller.roleId) =>
+    handler(
+      {
+        httpMethod: 'POST',
+        path: '/dispositions',
+        requestContext: { identity: { caller: role + ':' + caller.instanceId } },
+        isBase64Encoded: false,
+        body: JSON.stringify(event),
+      },
+      {
+        invokedFunctionArn:
+          'arn:aws:lambda:ap-southeast-2:111122223333:function:otel-example-dispositions:live',
+      },
+    );
+  return { ...t, invoke, wake, warn };
+}
+
+it('returns the committed assignment and revocation receipts through a wake outage', async () => {
+  const t = await callback();
+  const pending = { statusCode: 200, body: JSON.stringify({ status: 'pending', epoch: 0 }) };
+  expect(await t.invoke()).toEqual(pending);
+  const committed = await t.db.get(eventKey(assign));
+  expect(committed.value).toMatchObject({ response: { status: 'pending', epoch: 0 } });
+  expect(await t.invoke()).toEqual(pending);
+  expect(await t.db.get(eventKey(assign))).toEqual(committed);
+  expect(t.wake).toHaveBeenCalledTimes(2);
+  expect(t.warn.mock.calls).toEqual([
+    ['ASSIGNMENT_WAKE_UNAVAILABLE'],
+    ['ASSIGNMENT_WAKE_UNAVAILABLE'],
+  ]);
+  await expect(dispatchRecord(t.ctx, claim)).rejects.toThrow('OWNER_FENCED');
+  await t.sweep();
+  expect(await t.invoke()).toEqual({
+    statusCode: 200,
+    body: JSON.stringify({ status: 'granted', epoch: 1 }),
+  });
+  const revoke = { ...assign, operation: 'revoke', eventId: 'withdraw', sequence: 2 };
+  expect(await t.invoke(revoke)).toEqual({
+    statusCode: 200,
+    body: JSON.stringify({ status: 'pending', epoch: 1 }),
+  });
+  await expect(dispatchRecord(t.ctx, claim)).rejects.toThrow('OWNER_FENCED');
+  t.gone();
+  await t.sweep();
+  expect(await t.invoke(revoke)).toEqual({
+    statusCode: 200,
+    body: JSON.stringify({ status: 'sealed', epoch: 1 }),
+  });
+  expect(t.wake).toHaveBeenCalledTimes(3);
+});
+
+it('returns no pending success for an untrusted caller, conflicting ID or unconfirmed write', async () => {
+  const t = await callback();
+  expect(await t.invoke(assign, 'AROA000000000000')).toMatchObject({ statusCode: 403 });
+  vi.spyOn(t.db, 'write').mockRejectedValueOnce(new Error('unconfirmed write'));
+  expect(await t.invoke()).toEqual({
+    statusCode: 503,
+    body: '{"error":"DISPOSITION_UNCONFIRMED"}',
+  });
+  expect((await t.db.get(eventKey(assign))).value).toBeUndefined();
+  await submitEvent(t.ctx, assign, 100);
+  expect(await t.invoke({ ...assign, memberId: 'another' })).toMatchObject({ statusCode: 403 });
+  expect(t.wake).not.toHaveBeenCalled();
+  expect(t.warn).not.toHaveBeenCalled();
+});
+
+it.each([false, true])(
+  'records historical ownership only after a real grant (granted = %s)',
+  async (granted) => {
+    const t = await fixture();
+    if (granted) {
+      await t.sweep();
+      await submitEvent(
+        t.ctx,
+        { ...assign, operation: 'revoke', eventId: 'withdraw', sequence: 2 },
+        100,
+      );
+      await t.sweep();
+      await submitEvent(t.ctx, { ...assign, eventId: 'pending', sequence: 3 }, 100);
+    }
+    t.gone();
+    await t.fence();
+    expect(await t.sweep()).toEqual({ lag: 4, gaps: 0 });
+    expect((await t.db.get(groupKey(position))).value).toMatchObject({
+      lastSealedEpoch: granted ? 1 : 0,
+      hadOwner: granted,
+    });
+  },
+);
+
+it('rejects an epoch zero seal that contradicts a prior owner', async () => {
+  const t = await fixture();
+  const group = await t.db.get<object>(groupKey(position));
+  await t.db.seed(group.key, { ...group.value, hadOwner: true, lastSealedEpoch: 2 });
+  t.gone();
+  await t.fence();
+  expect((await t.sweep()).gaps).toBe(1);
+  expect((await t.db.get(group.key)).value).not.toHaveProperty('lastSealedEpoch');
+});
 
 it('reconciles a lost notification once and requires fresh callback on reassignment to the same member', async () => {
   const { db, sweep, ctx } = await fixture();

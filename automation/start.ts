@@ -23,6 +23,7 @@ import { check, required } from './store.js';
 import {
   grantKey,
   pendingKey,
+  replayReservation,
   reserveUnit,
   routeKey,
   startAuthority,
@@ -342,6 +343,67 @@ export async function attestMarker(w: Run, live: StartPermit, x: HostInspection,
   throw new Blocked('MARKER_TIMEOUT');
 }
 
+async function confirmationGuards(w: Run, role: FleetRole, p: StartPermit, now: number) {
+  const policy = await required<Routes>(w.db, routeKey(w.s.id));
+  requireEvidence(
+    policy.value.routeGeneration === p.routeGeneration &&
+      p.routes.every((r) => policy.value.allowed.includes(r)),
+    'ROUTE_FENCED',
+  );
+  const guards = [check(policy)];
+  if (role === 'replay') {
+    guards.push(...(await replayReservation(w.db, w.s.id, p, policy.value, true)));
+  } else {
+    guards.push(
+      ...(await startAuthority(
+        w.db,
+        w.s.id,
+        p,
+        now,
+        role,
+        w.leases.some((l) => l.resource === 'ROLLOUT'),
+        false,
+      )),
+    );
+    if (!p.rolloutGeneration) {
+      const active = await pointer(w.s, w.db);
+      requireEvidence(active?.release.candidate.revision === p.revision, 'ACTIVE_MISMATCH');
+    }
+    if (w.s.mode === 'msk') {
+      const bound = await required<{ baseline: string; routeGeneration: number }>(
+        w.db,
+        deployment(w.s.id, 'BROKER_BASELINE'),
+      );
+      requireEvidence(
+        bound.value.baseline &&
+          bound.value.baseline === p.baselineRef &&
+          bound.value.routeGeneration === p.routeGeneration,
+        'MISSING_BASELINE',
+      );
+      guards.push(check(bound));
+    } else {
+      const disk = await required<WalRecord>(w.db, deployment(w.s.id, 'WAL#' + p.volumeId));
+      const wal = disk.value;
+      requireEvidence(
+        p.volumeId &&
+          wal.volumeId === p.volumeId &&
+          wal.owner === p.instanceId &&
+          wal.uuid === p.filesystemUuid &&
+          wal.queueGeneration === p.queueGeneration &&
+          !wal.protectedBy &&
+          !wal.sourceVolumeId &&
+          !wal.parked.length &&
+          (p.unit === 'collector'
+            ? wal.disposition === 'OPEN' && wal.startId === p.startId && wal.revision === p.revision
+            : ['CLEAN_EMPTY', 'NEW_EMPTY'].includes(wal.disposition)),
+        'WAL_START',
+      );
+      guards.push(check(disk));
+    }
+  }
+  return guards;
+}
+
 async function confirm(
   w: Run,
   role: FleetRole,
@@ -361,6 +423,7 @@ async function confirm(
         'PROBE_FAILED',
       );
       live.invocationId = u.invocationId;
+      live.pid = u.pid;
       live.processStart = u.processStart;
       sameProcess(live, x);
       if (p.probeId) {
@@ -377,47 +440,42 @@ async function confirm(
         await attestMarker(w, live, x, label);
         live.markerVerdict = 'PASS';
       }
-      await w.change(
+      const changed = await w.change(
         'confirm-' + p.unit,
-        async (now) => {
-          const policy = await required<Routes>(w.db, routeKey(w.s.id));
-          requireEvidence(
-            policy.value.routeGeneration === p.routeGeneration &&
-              p.routes.every((r) => policy.value.allowed.includes(r)),
-            'ROUTE_FENCED',
-          );
-          const guards = [check(policy)];
-          if (role === 'replay') {
-            const rec = await required<Recovery>(
-              w.db,
-              deployment(w.s.id, 'RECOVERY#' + p.instanceId),
-            );
-            requireEvidence(
-              rec.value.authorized &&
-                rec.value.recoveryGeneration === p.recoveryGeneration &&
-                rec.value.expiresAt > now &&
-                (p.unit === 'collector'
-                  ? rec.value.phase === 'OPEN' && rec.value.startId === p.startId
-                  : rec.value.phase === 'REPLAY_READY'),
-              'REPLAY_REVOKED',
-            );
-            guards.push(check(rec));
-          } else
-            guards.push(
-              ...(await startAuthority(
-                w.db,
-                w.s.id,
-                p,
-                now,
-                role,
-                w.leases.some((l) => l.resource === 'ROLLOUT'),
-                false,
-              )),
-            );
-          return [...guards, ...(await transitionUnit(w.db, w.s.id, p, 'STARTING', live))];
-        },
+        async (now) => [
+          ...(await confirmationGuards(w, role, p, now)),
+          ...(await transitionUnit(w.db, w.s.id, p, 'STARTING', live)),
+        ],
         end,
       );
+      if (!changed) {
+        // The previous inspection may itself have been checkpointed. Never
+        // use a past process as evidence that the writer is still running.
+        const latest = await inspect(w, p.instanceId, role, label + '-recheck-' + p.unit, end);
+        sameProcess(live, latest);
+        const observed = latest[p.unit];
+        requireEvidence(
+          observed.ready &&
+            observed.slot?.startId === p.startId &&
+            observed.slot.state === 'RUNNING' &&
+            latest.sampledAt >= x.sampledAt &&
+            latest.sampledAt >= w.at - 15 &&
+            latest.sampledAt <= w.at + 3,
+          'PROCESS_CHANGED',
+        );
+        await w.change(
+          'recheck-confirmation-' + p.unit,
+          async (now) => {
+            const current = await transitionUnit(w.db, w.s.id, p, 'STARTING', live);
+            requireEvidence(
+              current.every((change) => change.after === undefined),
+              'START_FENCED',
+            );
+            return [...(await confirmationGuards(w, role, p, now)), ...current];
+          },
+          end,
+        );
+      }
       return live;
     }
     await w.wait(5, end);

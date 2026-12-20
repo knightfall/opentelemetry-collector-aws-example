@@ -150,7 +150,7 @@ The live path must reject `measurementRef: fixture-only`. Resolve the measuremen
 The steps below update a running deployment. For [first deployment](../architecture/cdk-contract.md#first-deployment-without-a-circular-dependency), stage the reviewed r0041 candidate without a predecessor. Stop after S3 readback until the empty phase installs Automation. Registration is mandatory before activation.
 
 1. Read the active manifest by exact object version. Confirm its release and digest. For an initialized deployment require `expectedRevision`. Validate candidate booleans strictly. Never merge a fast change onto stale defaults.
-2. For this change, set `deployment.strategy=ssm` and `exporters.otlpUrl.enabled=false`. Leave B, the binary and logical destination identities unchanged. Validate all affected role graphs. Treat a new OS, IAM scope, mount, queue identity or backend as an incompatible fast change.
+2. For this change, set `deployment.strategy=ssm` and `exporters.otlpUrl.enabled=false`. Leave B, the binary and logical destination identities unchanged. Validate all affected role graphs. Treat a new OS, IAM scope, mount, queue identity, queue byte limit or backend as an incompatible fast change.
 3. Render role templates and a manifest with only authorized references. Store every artifact at its deployment bucket key with S3 versioning and a SHA-256 of its exact bytes. Include template, renderer, forwarder, schema and package locks. Reject aliases that point to mutable artifacts. Submit the verified versions and digest to the controller's registration handler. It independently validates approval, destination bindings and all referenced objects before creating the immutable ledger item conditionally. The publisher has no direct table writes.
 4. Example manifest excerpt for EBS follows. The Collector distribution and binary hashes are from [Contrib v0.167.0](https://github.com/open-telemetry/opentelemetry-collector-releases/releases/tag/v0.167.0). The template version, template digest and all `offlineReader` fields are synthetic. A literal fixture hash cannot substitute for recomputing an artifact digest.
 
@@ -180,7 +180,7 @@ The steps below update a running deployment. For [first deployment](../architect
       "sha256": "0303030303030303030303030303030303030303030303030303030303030303"
     }
   },
-  "storage": {"extension": "file_storage/wal", "layout": 1},
+  "storage": {"extension": "file_storage/wal", "layout": 1, "queueBytesPerSignal": 36238786560},
   "offlineReader": {
     "version": "0.1.0-example",
     "goVersion": "go1.26.1",

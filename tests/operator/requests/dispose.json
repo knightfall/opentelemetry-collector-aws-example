@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "kind": "dispose",
+  "deploymentId": "example",
+  "operationId": "dispose-0042",
+  "approvalId": "disposal-0042",
+  "priorAttemptId": "failed-drain-0042",
+  "instanceId": "i-0123456789abcdef0",
+  "role": "ingress"
+}

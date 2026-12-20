@@ -31,6 +31,7 @@ type Snapshot = {
   metrics: Omit<DrainFacts, 'activeConnections'>;
   continuous: boolean;
   firstAt: number;
+  idleReceiver?: boolean;
 };
 function generation(unit: UnitInspection) {
   return hash(
@@ -76,14 +77,33 @@ export async function inspect(cloud: HostCloud): Promise<HostInspection> {
     refused: null,
     queues: [],
   };
-  if (
+  const current =
     snapshot &&
     snapshot.generation === generation(collector) &&
     snapshot.continuous &&
     snapshot.time <= result.sampledAt &&
-    snapshot.time + 5 >= result.sampledAt
-  )
-    Object.assign(drain, snapshot.metrics);
+    snapshot.time + 5 >= result.sampledAt;
+  if (current) Object.assign(drain, snapshot.metrics);
+  const { slot, invocationId } = collector;
+  if (cloud.cfg.role === 'msk-egress' && slot?.state === 'STARTING') {
+    // The controller grants assignments only to RUNNING starts. Its SSM
+    // inspection waits for a baseline, while supervise uses inspectUnit
+    // directly and can take that first scrape with the receiver still paused.
+    collector.ready = !!(
+      collector.ready &&
+      current &&
+      snapshot.idleReceiver &&
+      slot.startId === collector.startId &&
+      invocationId &&
+      sender?.startId === slot.startId &&
+      sender.generation === invocationId &&
+      sender.handshake &&
+      sender.sequence === 1 &&
+      !sender.gap &&
+      !sender.sealed &&
+      safe(() => writerConnected(slot, invocationId))
+    );
+  }
   if (sender) drain.sender = sender;
   result.drain = drain;
   if (collector.startId && collector.invocationId) {
@@ -141,8 +161,7 @@ function deliveryCoverage(cloud: HostCloud, item: Candidate, permit: StartPermit
     ...(verified && paths && !journal?.unresolved && { paths }),
     noAdmissions,
     noAttempts,
-    idleStart:
-      verified && (role === 'msk-egress' || role === 'wal-replay' || (noAdmissions && noAttempts)),
+    idleStart: verified && (role === 'wal-replay' || (noAdmissions && noAttempts)),
     journalGap: needsJournal && (!journal || journal.lost > 0 || journal.unresolved),
     sealed: sender?.sealed === true,
   };
@@ -312,6 +331,17 @@ export async function supervise(cloud: HostCloud) {
         metrics,
         continuous: window.continuous,
         firstAt: window.baseline.firstAt,
+        ...(role === 'msk-egress' && {
+          idleReceiver:
+            permit.state === 'STARTING' &&
+            first.idleStart &&
+            coverage.idleStart &&
+            forwarderMetrics !== undefined &&
+            metrics.accepted === 0 &&
+            metrics.refused === 0 &&
+            metrics.queues.length > 0 &&
+            metrics.queues.every((q) => q.inFlight === 0 && q.failures === 0),
+        }),
       };
       writeState(snapshotPath, snapshot);
       writeState(runRoot + '/baseline.json', {

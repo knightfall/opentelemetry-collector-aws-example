@@ -136,6 +136,8 @@ export async function fetchRelease(
         recovery.expiresAt > now() &&
         recovery.revision === revision &&
         candidate.sha256 === recovery.manifestDigest &&
+        recovery.sourceWriter?.binaryDigest === manifest.collector.binarySha256 &&
+        (!row.walRuntime || recovery.sourceWriter.readerDigest === recovery.readerDigest) &&
         manifest.offlineReader?.sha256 === recovery.readerDigest,
       'HISTORICAL_RELEASE',
     );

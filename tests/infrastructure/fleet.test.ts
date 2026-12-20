@@ -62,6 +62,20 @@ describe.each(['ebs', 'msk'] as const)('%s protected fleets', (mode) => {
     template.allResourcesProperties('AWS::EC2::LaunchTemplate', {
       LaunchTemplateData: {
         ImageId: props.host.amiId,
+        BlockDeviceMappings: Match.arrayWith([
+          Match.objectLike({
+            DeviceName: '/dev/sda1',
+            Ebs: {
+              VolumeType: 'gp3',
+              Encrypted: true,
+              DeleteOnTermination: true,
+              VolumeSize: 32,
+              Iops: 3000,
+              Throughput: 125,
+              KmsKeyId: Match.anyValue(),
+            },
+          }),
+        ]),
         IamInstanceProfile: { Arn: Match.anyValue() },
         MetadataOptions: {
           HttpEndpoint: 'enabled',

@@ -1,9 +1,19 @@
+import { approveDisposal, inspectDisposalApproval } from './disposal-approval.js';
 import type { LambdaIdentity } from './aws.js';
 import { approveRecovery, inspectRecoveryApproval } from './recovery-approval.js';
 import { releaseRuntime } from '../lib/releases/aws.js';
 
 // Only the reviewer can invoke this alias. This role can write APPROVAL, never RELEASE or DEPLOY.
 export async function handler(event: unknown, context: LambdaIdentity) {
+  if (
+    event &&
+    typeof event === 'object' &&
+    'kind' in event &&
+    event.kind === 'inspectDisposalApproval'
+  )
+    return inspectDisposalApproval(event, context);
+  if (event && typeof event === 'object' && 'kind' in event && event.kind === 'dispose')
+    return approveDisposal(event, context);
   if (
     event &&
     typeof event === 'object' &&

@@ -10,6 +10,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { bounded, config, ledger, type Scope } from './aws.js';
 import type { HostPolicy } from '../scripts/ubuntu/contract.js';
 import { matchesNetwork } from '../scripts/ubuntu/network.js';
+import {
+  approvedCapacity,
+  matchesHostCapacity,
+  readHostVolumes,
+  type CapacityCheck,
+} from '../scripts/ubuntu/host-capacity.js';
 import { required } from './store.js';
 import { groupName } from './admission.js';
 import { deployment, instanceId, volumeId, requireEvidence, type Role } from './contracts.js';
@@ -30,6 +36,7 @@ export type InstanceView = {
   amiId: string;
   root: string;
   wal?: string;
+  maxWalGiB?: number;
   state: string;
   launchedAt: number;
 };
@@ -91,7 +98,12 @@ export function instanceView(
     ...(data?.VolumeId ? { wal: data.VolumeId } : {}),
   };
 }
-export async function inspectInstance(s: Scope, id: string, role: Role | 'replay') {
+export async function inspectInstance(
+  s: Scope,
+  id: string,
+  role: Role | 'replay',
+  check: CapacityCheck = 'attached',
+) {
   requireEvidence(instanceId.safeParse(id).success, 'INVALID_INSTANCE');
   const { Reservations: reservations, NextToken } = await compute(s).send(
     new DescribeInstancesCommand({ InstanceIds: [id] }),
@@ -122,7 +134,12 @@ export async function inspectInstance(s: Scope, id: string, role: Role | 'replay
       matchesNetwork(node, policy.network),
     'HOST_NETWORK_DRIFT',
   );
-  return view;
+  const volumes = await readHostVolumes(node, (VolumeIds) =>
+    compute(s).send(new DescribeVolumesCommand({ VolumeIds }), bounded()),
+  );
+  requireEvidence(matchesHostCapacity(node, policy, volumes, check), 'HOST_CAPACITY_DRIFT');
+  const wal = approvedCapacity(node, policy)?.wal;
+  return { ...view, ...(wal ? { maxWalGiB: wal.maxWalGiB } : {}) };
 }
 export async function describeVolume(s: Scope, id: string): Promise<Volume> {
   requireEvidence(s.mode === 'ebs' && volumeId.safeParse(id).success, 'INVALID_VOLUME');
@@ -159,5 +176,31 @@ export function exactAttachment(v: Volume, node: InstanceView, keyArn: string) {
     a.DeleteOnTermination === false &&
     a.State === 'attached' &&
     isDeepStrictEqual(a.Device, '/dev/sdf'),
+  );
+}
+
+// Terminated machines may have lost their root-device mappings. Require a
+// positive state and immutable ownership tags even after membership disappears.
+export async function confirmedMachine(
+  s: Scope,
+  id: string,
+  role: Role,
+  state: 'running' | 'terminated',
+) {
+  const page = await compute(s).send(
+    new DescribeInstancesCommand({ InstanceIds: [id] }),
+    bounded(),
+  );
+  const reservation = page.Reservations?.[0],
+    node = reservation?.Instances?.[0];
+  return (
+    !page.NextToken &&
+    page.Reservations?.length === 1 &&
+    reservation?.OwnerId === s.account &&
+    reservation.Instances?.length === 1 &&
+    node?.InstanceId === id &&
+    node.State?.Name === state &&
+    tag(node.Tags, 'DeploymentId') === s.id &&
+    tag(node.Tags, 'Fleet') === role
   );
 }

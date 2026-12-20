@@ -7,6 +7,7 @@ import { diskBinding, type WalRecord } from '../../automation/growth.js';
 import { hookKey, initialHook } from '../../automation/hooks.js';
 import { reconcileWal, walServices, type WalApi } from '../../automation/monitor-wal.js';
 import { disk, id, key, op, s, services } from './fixtures.js';
+import { knownWorker } from './recovery-fixture.js';
 
 const mount = {
   volumeId: disk,
@@ -58,6 +59,7 @@ async function fixture() {
     deletes: [],
   };
   const api: WalApi = {
+    recoveryPage: async () => ({ Reservations: [] }),
     alarms: {
       topic: 'arn:aws:sns:ap-southeast-2:111122223333:operations',
       async dimensions(w) {
@@ -76,8 +78,8 @@ async function fixture() {
         names.forEach((name) => alarms.delete(name));
       },
     },
-    async size() {
-      return 343;
+    async capacity() {
+      return { size: 343, maxWalGiB: 700 };
     },
     async pressure(w) {
       const identity = canonical([diskBinding(w).identity, await api.alarms.dimensions(w)]);
@@ -175,9 +177,16 @@ it('replaces alarms only when the mapping generation advances', async () => {
   expect(alarms.size).toBe(6);
   expect([...alarms.keys()].every((name) => name.includes('-g5-'))).toBe(true);
 });
+it('reports an old template limit before dispatching growth under a larger fleet ceiling', async () => {
+  const { api, dispatch, calls } = await fixture();
+  api.ceiling = 1200;
+  api.capacity = async () => ({ size: 515, maxWalGiB: 700 });
+  expect((await reconcileWal(s, dispatch, api)).WalGrowthCapped).toBe(1);
+  expect(calls).toHaveLength(0);
+});
 it('reports a cap even with no pressure and observes an old in-flight change without dispatch', async () => {
   const { db, api, dispatch, calls } = await fixture();
-  api.size = async () => 515;
+  api.capacity = async () => ({ size: 515, maxWalGiB: 700 });
   expect((await reconcileWal(s, dispatch, api)).WalGrowthCapped).toBe(1);
   await db.seed(walKey, { ...wal, growth: { operationId: 'original', phase: 'REQUESTED' } });
   api.monitorChange = async () => {
@@ -524,9 +533,13 @@ it.each([
   'keeps a billable %s recovery visible until separately dispositioned',
   async (result, unresolved) => {
     const { db, dispatch, api } = await fixture();
-    const worker = 'i-1234567890abcdef1';
-    await db.seed(key('RECOVERY#' + worker), {
-      instanceId: worker,
+    const { launch, instance } = knownWorker();
+    api.recoveryPage = async () => ({
+      Reservations: [{ OwnerId: s.account, Instances: [instance] }],
+    });
+    await db.seed(key('RECOVERY_LAUNCH#' + launch.operationId), launch);
+    await db.seed(key('RECOVERY#' + launch.instanceId), {
+      ...launch,
       phase: 'HELD',
       result,
       heldAt: 900,

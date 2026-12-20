@@ -7,6 +7,7 @@ import {
   verifyInventory,
   verifyReplayExit,
   verifyRecoveryMount,
+  verifyCopyGeometry,
   replayDrained,
 } from '../../automation/recovery-evidence.js';
 import { performanceFor, lockExpiry, verifyCopy } from '../../automation/recovery-storage.js';
@@ -38,6 +39,11 @@ const projection: Recovery = {
   revision: 'r0041',
   manifestDigest: hash('manifest'),
   readerDigest: hash('reader'),
+  sourceWriter: {
+    instanceId: 'i-99999999999999999',
+    startId: 'writer',
+    binaryDigest: hash('binary'),
+  },
   sourceVolumeId: source,
   snapshotId: snapshot,
   filesystemUuid: uuid,
@@ -445,6 +451,38 @@ it('checks exact replay clone, generation, boot, UUID, permissions and journaled
     { writable: false },
   ])
     expect(() => check({ ...m, ...change })).toThrow();
+});
+
+it('checks interrupted XFS geometry on the copy and preserves the old size until proven extended', () => {
+  const bytes = 2 ** 30;
+  const growth = {
+    phase: 'USABLE' as const,
+    size: 343,
+    target: 515,
+    startedAt: 10,
+    changedAt: 15,
+    mappingGeneration: 2,
+    originalBytes: 342 * bytes,
+    operationId: 'earlier-grow',
+  };
+  const mount = { deviceBytes: 515 * bytes, filesystemBytes: 343 * bytes };
+  const extended = { ...growth, phase: 'EXTENDED' as const, geometryBytes: 515 * bytes };
+  expect(() => verifyCopyGeometry(mount, 515, growth)).not.toThrow();
+  expect(() => verifyCopyGeometry(mount, 515, extended)).toThrow();
+  expect(() =>
+    verifyCopyGeometry({ ...mount, filesystemBytes: 515 * bytes }, 515, extended),
+  ).not.toThrow();
+  for (const filesystemBytes of [undefined, 0, 200 * bytes, 401 * bytes, 516 * bytes])
+    expect(() =>
+      verifyCopyGeometry(
+        {
+          deviceBytes: mount.deviceBytes,
+          ...(filesystemBytes === undefined ? {} : { filesystemBytes }),
+        },
+        515,
+        growth,
+      ),
+    ).toThrow();
 });
 
 it('preserves provisioned size, IOPS and throughput without exceeding the cap', () => {

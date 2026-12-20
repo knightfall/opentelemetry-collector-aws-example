@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { HostInspection, StartPermit } from '../scripts/ubuntu/contract.js';
 import {
   Blocked,
@@ -10,6 +11,7 @@ import {
   type WorkflowInput,
 } from './contracts.js';
 import { diskBinding, type WalRecord } from './growth.js';
+import { reference } from './dispatch.js';
 import { proofFor, type Lock } from './leases.js';
 import type { Run } from './runtime.js';
 import { verifyOpen, walKey } from './shutdown.js';
@@ -81,6 +83,39 @@ export async function dequeue(w: Run, wal: WalRecord) {
   sameSource(slot.value, wal);
   requireEvidence(slot.value.growthOperationId === w.ref.operationId, 'GROWTH_FENCED');
   return [remove(slot)];
+}
+
+// A lost host cannot measure XFS on the original disk. Only the source
+// custodian can retire this reservation, atomically with snapshot protection.
+export async function preservedGrowth(w: Run, wal: WalRecord, sealed: boolean) {
+  const slot = await w.db.get<Queue>(growthKey(w.s.id, wal.volumeId));
+  const q = slot.value;
+  if (!q) return [check(slot)];
+  requireEvidence(
+    wal.growth &&
+      q.growthOperationId === wal.growth.operationId &&
+      q.instanceId === wal.owner &&
+      q.volumeId === wal.volumeId &&
+      q.mappingGeneration === wal.mappingGeneration &&
+      q.startId === wal.startId,
+    'GROWTH_SOURCE_CHANGED',
+  );
+  const owner = await required<OperationRow>(
+    w.db,
+    operationKey({ deploymentId: w.s.id, operationId: q.growthOperationId }),
+  );
+  const o = owner.value;
+  requireEvidence(
+    o.operationId === q.growthOperationId &&
+      o.deploymentId === w.s.id &&
+      (o.phase === 'BLOCKED' || o.phase === 'FAILED') &&
+      o.request.kind === 'grow' &&
+      o.request.volumeId === wal.volumeId &&
+      o.request.instanceId === wal.owner &&
+      o.request.mappingGeneration === wal.mappingGeneration,
+    'ACTIVE_GROWTH',
+  );
+  return [check(owner), sealed ? remove(slot) : check(slot)];
 }
 export async function yieldToGrowth(w: Run) {
   if (w.s.mode !== 'ebs') return;
@@ -237,17 +272,32 @@ export async function serveGrowth(w: Run, p: StartPermit, x: HostInspection, dea
   return true;
 }
 
-export async function verifyDelegation(w: Run, input: Extension, wal: WalRecord) {
+export async function delegationProof(
+  w: Pick<Run, 's' | 'db' | 'row' | 'leases' | 'deadline'>,
+  input: Extension,
+  wal: WalRecord,
+) {
   const parent = w.row.parent;
-  const host = w.lease('HOST#' + input.instanceId);
+  const host = w.leases.find((l) => l.resource === 'HOST#' + input.instanceId);
   requireEvidence(
     parent &&
-      w.leases.length >= 1 &&
-      !w.leases.some((l) => l.resource.startsWith('WAL#')) &&
+      w.s.mode === 'ebs' &&
+      w.row.workflow === 'expandWalVolume' &&
+      w.row.workId !== 'root' &&
+      w.row.deploymentId === w.s.id &&
+      parent.deploymentId === w.s.id &&
+      parent.operationId === w.row.operationId &&
+      parent.attempt === w.row.attempt &&
+      host &&
+      w.leases.every(
+        (l) =>
+          l.deploymentId === w.s.id &&
+          l.operationId === parent.operationId &&
+          l.attempt === parent.attempt &&
+          (l === host || l.resource === 'ROLLOUT'),
+      ) &&
       host.generation === input.hostGeneration &&
-      host.operationId === parent.operationId &&
-      host.attempt === parent.attempt &&
-      w.deadline <= input.through,
+      w.deadline === input.through,
     'NO_GROWTH_DELEGATION',
   );
   const [slot, prior, owner] = await Promise.all([
@@ -263,18 +313,35 @@ export async function verifyDelegation(w: Run, input: Extension, wal: WalRecord)
     g = wal.growth;
   requireEvidence(
     p.phase === 'RUNNING' &&
+      isDeepStrictEqual(reference(p, p.workId, p.attempt), parent) &&
+      p.deadline >= input.through &&
       p.workflow === 'drainCollector' &&
       p.input.kind === 'drain' &&
       p.input.role === 'ingress' &&
       p.input.instanceId === input.instanceId &&
+      (p.input.hookAttempt
+        ? p.input.hookAttempt === parent.operationId &&
+          p.workId === 'root' &&
+          !p.parent &&
+          w.leases.length === 1 &&
+          host.workId === parent.workId
+        : p.parent &&
+          p.input.targetRevision &&
+          w.leases.length === 2 &&
+          isDeepStrictEqual(p.parentLeases, w.leases) &&
+          host.workId === p.parent.workId) &&
+      owner.value.operationId === input.growthOperationId &&
+      owner.value.deploymentId === w.s.id &&
       owner.value.phase === 'RUNNING' &&
-      w.deadline <= owner.value.deadline &&
       input.through <= owner.value.deadline &&
       owner.value.request.kind === 'grow' &&
       owner.value.request.volumeId === input.volumeId &&
       owner.value.request.instanceId === input.instanceId &&
       owner.value.request.mappingGeneration === input.mappingGeneration &&
       slot.value.growthOperationId === input.growthOperationId &&
+      wal.owner === input.instanceId &&
+      wal.volumeId === input.volumeId &&
+      wal.mappingGeneration === input.mappingGeneration &&
       wal.startId === input.startId &&
       g?.operationId === input.growthOperationId &&
       g.mappingGeneration === input.mappingGeneration &&
@@ -282,5 +349,9 @@ export async function verifyDelegation(w: Run, input: Extension, wal: WalRecord)
       g.target === input.target,
     'UNAUTHORIZED_EXTENSION',
   );
-  return g;
+  return { plan: g, slot, prior, owner };
+}
+
+export async function verifyDelegation(w: Run, input: Extension, wal: WalRecord) {
+  return (await delegationProof(w, input, wal)).plan;
 }

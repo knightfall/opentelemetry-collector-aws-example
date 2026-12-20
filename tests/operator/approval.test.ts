@@ -185,3 +185,68 @@ it('restricts lookup to the original reviewer and refuses stale or mismatched re
   await expect(execute(args, () => query)).rejects.toThrow();
   expect(invoke).toHaveBeenCalledTimes(5);
 });
+it('can verify a lost disposal review reply without writing or authorizing recovery', async () => {
+  const evidence = {
+    schemaVersion: 1,
+    kind: 'dispose',
+    deploymentId: 'example',
+    account: proof.account,
+    region: proof.region,
+    mode: 'ebs',
+    approvalId: 'review-disposal',
+    operationId: 'disposal-one',
+    priorAttemptId: 'failed-one',
+    role: 'ingress',
+    instanceId: 'i-0123456789abcdef0',
+    startId: proof.startId,
+    volumeId: proof.volumeId,
+    issuedAt: now - 120,
+    expiresAt: now + 900,
+    desiredCapacity: 3,
+    groupArn:
+      'arn:aws:autoscaling:ap-southeast-2:111122223333:autoScalingGroup:11111111-1111-4111-8111-111111111111:autoScalingGroupName/otel-example-ingress',
+    evidenceDigest: 'a'.repeat(64),
+  };
+  const body = Buffer.from(JSON.stringify(evidence));
+  const pinned = {
+    key: 'approvals/disposal/review-disposal.json',
+    versionId: 'synthetic-version',
+    sha256: hash(body),
+  };
+  const change = { ...request, kind: 'dispose', approvalId: evidence.approvalId, document: pinned };
+  const check = { ...change, kind: 'inspectDisposalApproval' };
+  spy(S3Client.prototype).mockResolvedValue({
+    Body: { transformToByteArray: async () => body },
+    VersionId: pinned.versionId,
+    ContentLength: body.length,
+    ServerSideEncryption: 'aws:kms',
+  });
+  const item = {
+    ...evidence,
+    document: pinned,
+    pk: 'APPROVAL#example',
+    sk: 'DISPOSAL#review-disposal',
+    _stamp: 'synthetic',
+  };
+  const db = spy(DynamoDBDocumentClient.prototype).mockResolvedValue({ Item: item });
+  const result = await handler(check, context);
+  expect(result).toEqual({
+    approvalId: evidence.approvalId,
+    operationId: evidence.operationId,
+    expiresAt: evidence.expiresAt,
+    binding: hash(canonical(check)),
+  });
+  expect(db.mock.calls.every(([m]) => m instanceof GetCommand)).toBe(true);
+  db.mockResolvedValueOnce({ Item: { ...item, operationId: 'different' } });
+  await expect(handler(check, context)).rejects.toThrow('APPROVAL_UNVERIFIED');
+  const { lookupApproval } = await import('../../tools/operator/changes.js');
+  const invoke = vi.fn(async () => result);
+  await expect(
+    lookupApproval(
+      { account: evidence.account, region: evidence.region, deploymentId: evidence.deploymentId },
+      change,
+      invoke,
+    ),
+  ).resolves.toEqual(result);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith(context.invokedFunctionArn, check);
+});

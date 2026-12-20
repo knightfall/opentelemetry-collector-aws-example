@@ -8,7 +8,7 @@ import { Blocked, canonical, deployment, hash, requireEvidence, type Role } from
 import { targets } from './drain.js';
 import { enrollVolume, preparedHost, publishEnrollment, type Enrollment } from './enrollment.js';
 import { registerHost } from './grants.js';
-import { completeHook } from './hooks.js';
+import { preserveHook, completeHook } from './hooks.js';
 import { requireQualified } from './qualification.js';
 import {
   currentUnit,
@@ -98,7 +98,7 @@ async function resolveLaunch(w: Run, id: string, role: Role) {
       pointer(w.s, w.db),
       w.db.get<Rollout>(pendingKey(w.s.id)),
       group(w.s, role),
-      inspectInstance(w.s, id, role),
+      inspectInstance(w.s, id, role, 'launch'),
       w.db.get(deployment(w.s.id, 'BLOCK')),
     ]);
     requireQualified(installed.policies);
@@ -124,7 +124,14 @@ async function resolveLaunch(w: Run, id: string, role: Role) {
         : null,
       pending.value,
     );
-    return { choice, node, generation: policy.value.routeGeneration, buffer: installed.buffer };
+    // A concurrent launch on the approved predecessor must enroll the disk
+    // from that numbered template, even when the candidate has a larger WAL.
+    const prior = installed.policies.find((p) => p.role === 'ebs-ingress')?.previousTemplate;
+    const buffer =
+      installed.buffer.durability === 'ebs' && prior?.version === node.templateVersion
+        ? { ...installed.buffer, ...prior.capacity.wal }
+        : installed.buffer;
+    return { choice, node, generation: policy.value.routeGeneration, buffer };
   });
 }
 async function waitForGrant(w: Run, e: Enrollment, role: Role, op?: string) {
@@ -207,7 +214,7 @@ export async function launch(w: Run) {
     'INVALID_LAUNCH',
   );
   const { instanceId: id, role } = input;
-  let completed = false;
+  let deciding = false;
   try {
     const deadline = w.at + 600;
     await w.lock('HOST#' + id, 'launch');
@@ -231,17 +238,16 @@ export async function launch(w: Run) {
     if (role === 'egress') await readyGroups(w, p, deadline);
     requireEvidence(w.at < deadline, 'LAUNCH_TIMEOUT');
     await registerHost(w, p, role);
+    deciding = true;
     await completeHook(
       w,
       'LOCAL_READY',
       hash(canonical([id, p.startId, p.bootId, p.revision, p.routeGeneration])),
     );
-    completed = true;
     await confirmedServing(w, p, role, w.at + 600);
     return w.success('REGISTERED', p.revision);
   } catch (e) {
-    if (!completed && e instanceof Blocked)
-      await completeHook(w, 'PRESERVE', hash(canonical([w.ref, e.code])));
+    if (!deciding && e instanceof Blocked) await preserveHook(w, hash(canonical([w.ref, e.code])));
     throw e;
   }
 }

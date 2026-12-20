@@ -14,7 +14,7 @@ import {
   type RegistrationRequest,
   type ReleaseManifest,
 } from './manifest.js';
-import { checkTemplate, type ObjectStore } from './publish.js';
+import { checkTemplate, walQueueLimit, type ObjectStore } from './publish.js';
 import { registeredPin, type WalRuntime } from './wal-lock.js';
 
 const template = z.strictObject({
@@ -57,6 +57,7 @@ export type ReleaseRow = {
   eligible: Role[];
   destinations: ReleaseManifest['destinations'];
   compatibility: string;
+  queueBytesPerSignal?: number;
   credentialVersions: ReleaseManifest['credentialVersions'];
   credentialRefs: ReleaseManifest['credentialRefs'];
   strategy: Approval['strategy'];
@@ -100,6 +101,10 @@ function checkApproval(
   return approved;
 }
 
+// Service errors must reach the caller unchanged. Only deterministic validation
+// failures are grounds for recording a rejected recovery preflight.
+export class WalReleaseMismatch extends Error {}
+
 async function readRelease(
   request: RegistrationRequest,
   context: RegistrationContext,
@@ -115,19 +120,24 @@ async function readRelease(
     sha256: candidate.sha256,
   };
   const bytes = await store.get(ref);
-  verifyObject(ref, bytes);
-  const m = parseManifest(bytes, use);
-  if (
-    m.revision !== candidate.revision ||
-    m.deploymentId !== deploymentId ||
-    m.predecessor !== expectedRevision ||
-    m.durability !== context.mode ||
-    m.collector.name !== lock.name ||
-    m.collector.archiveSha256 !== lock.archiveSha256 ||
-    m.collector.binarySha256 !== lock.binarySha256
-  )
-    throw new Error('Incompatible manifest');
-  return m;
+  try {
+    verifyObject(ref, bytes);
+    const m = parseManifest(bytes, use);
+    if (
+      m.revision !== candidate.revision ||
+      m.deploymentId !== deploymentId ||
+      m.predecessor !== expectedRevision ||
+      m.durability !== context.mode ||
+      m.collector.name !== lock.name ||
+      m.collector.archiveSha256 !== lock.archiveSha256 ||
+      m.collector.binarySha256 !== lock.binarySha256
+    )
+      throw new Error('Incompatible manifest');
+    return m;
+  } catch (error) {
+    if (use === 'retained') throw new WalReleaseMismatch('Incompatible WAL manifest');
+    throw error;
+  }
 }
 
 export function loadRelease(
@@ -147,9 +157,15 @@ export async function loadWalRelease(
   context: RegistrationContext,
   store: Pick<ObjectStore, 'get'>,
 ) {
-  if (row.durability !== 'ebs' || context.mode !== 'ebs') throw new Error('Expected EBS release');
+  if (row.durability !== 'ebs' || context.mode !== 'ebs')
+    throw new WalReleaseMismatch('Expected EBS release');
   const { candidate, deploymentId, expectedRevision, walRuntime } = row;
-  const pin = registeredPin(walRuntime);
+  let pin;
+  try {
+    pin = registeredPin(walRuntime);
+  } catch {
+    throw new WalReleaseMismatch('Unknown WAL runtime');
+  }
   const m = await readRelease(
     { schemaVersion: 1, candidate, deploymentId, expectedRevision },
     context,
@@ -162,7 +178,7 @@ export async function loadWalRelease(
     m.storage.layout !== pin.layout ||
     (walRuntime && !isDeepStrictEqual(walRuntime.reader, m.offlineReader))
   )
-    throw new Error('WAL reader mismatch');
+    throw new WalReleaseMismatch('WAL reader mismatch');
   return m;
 }
 
@@ -203,6 +219,10 @@ export async function registerRelease(
       : {}),
     eligible: (['main', 'a', 'b'] as const).filter((role) => manifest.eligible[role]),
     compatibility: manifest.compatibility,
+    ...('extension' in manifest.storage &&
+      manifest.storage.queueBytesPerSignal !== undefined && {
+        queueBytesPerSignal: manifest.storage.queueBytesPerSignal,
+      }),
     destinations: manifest.destinations,
     credentialVersions: manifest.credentialVersions,
     credentialRefs: manifest.credentialRefs,
@@ -225,7 +245,9 @@ export async function registerRelease(
       predecessor.candidate.revision !== expectedRevision ||
       predecessor.durability !== manifest.durability ||
       predecessor.deploymentId !== deploymentId ||
-      (approval.strategy === 'ssm' && predecessor.compatibility !== row.compatibility) ||
+      (approval.strategy === 'ssm' &&
+        (predecessor.compatibility !== row.compatibility ||
+          predecessor.queueBytesPerSignal !== row.queueBytesPerSignal)) ||
       (['main', 'a', 'b'] as const).some(
         (id) =>
           predecessor.destinations[id] &&
@@ -242,7 +264,11 @@ export async function registerRelease(
   for (const ref of artifactRefs(manifest)) {
     const bytes = await store.get(ref);
     verifyObject(ref, bytes);
-    if (templates.has(ref.key)) checkTemplate({ bytes, sha256: ref.sha256 });
+    if (templates.has(ref.key)) {
+      const graph = checkTemplate({ bytes, sha256: ref.sha256 });
+      if (manifest.durability === 'ebs' && walQueueLimit(graph) !== row.queueBytesPerSignal)
+        throw new Error('Incompatible WAL queue cap');
+    }
     if (manifest.offlineReader?.objectKey === ref.key) {
       verifyReaderLock(manifest.offlineReader, candidate.revision, manifest.storage.layout, bytes);
     }

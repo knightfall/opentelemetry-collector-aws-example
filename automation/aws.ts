@@ -1,7 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
-import { LambdaClient, InvokeCommand, GetDurableExecutionCommand } from '@aws-sdk/client-lambda';
+import {
+  LambdaClient,
+  InvokeCommand,
+  GetDurableExecutionCommand,
+  ListDurableExecutionsByFunctionCommand,
+} from '@aws-sdk/client-lambda';
 import type { Handler } from '../lib/constructs/functions.js';
 import { MAX_MSK_OBSERVATION_BYTES } from '../lib/msk-groups.js';
 import { strictJson } from '../lib/releases/manifest.js';
@@ -102,6 +107,43 @@ export function dispatcher(s: Scope, db: Store = ledger(s)): Dispatch {
       return result.DurableExecutionArn;
     },
   };
+}
+
+// Lookup is only a hint. A missing result cannot establish that Invoke failed,
+// and every candidate needs an independent GetDurableExecution before use.
+export async function findNamedExecution(s: Scope, target: Target): Promise<string | undefined> {
+  const markers = new Set<string>();
+  let marker: string | undefined;
+  let found: string | undefined;
+  for (let page = 0; page < 5; page++) {
+    const result = await lambda(s).send(
+      new ListDurableExecutionsByFunctionCommand({
+        FunctionName: target.functionArn.replace(/:live$/, ''),
+        DurableExecutionName: target.executionName,
+        MaxItems: 2,
+        ...(marker ? { Marker: marker } : {}),
+      }),
+      bounded(),
+    );
+    requireEvidence(Array.isArray(result.DurableExecutions), 'EXECUTION_INCOMPLETE');
+    for (const item of result.DurableExecutions) {
+      const arn = item.DurableExecutionArn;
+      requireEvidence(
+        !found &&
+          arn &&
+          matchesExecution(target, arn) &&
+          item.DurableExecutionName === target.executionName &&
+          (item.FunctionArn === arn.split('/')[0] || item.FunctionArn === target.functionArn),
+        'EXECUTION_IDENTITY',
+      );
+      found = arn;
+    }
+    marker = result.NextMarker;
+    if (marker === undefined) return found;
+    requireEvidence(marker && !markers.has(marker), 'EXECUTION_INCOMPLETE');
+    markers.add(marker);
+  }
+  throw new Blocked('EXECUTION_INCOMPLETE');
 }
 
 export async function serviceStatus(s: Scope, arn: string, target?: Target) {

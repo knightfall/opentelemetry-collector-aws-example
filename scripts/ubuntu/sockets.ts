@@ -107,7 +107,7 @@ export function journalFailed(startId: string, invocationId: string) {
     (row.gap || (!!row.journal && (row.journal.lost > 0 || row.journal.unresolved)))
   );
 }
-export function writerConnected(permit: StartPermit, invocationId: string) {
+export function writerConnected(permit: Pick<StartPermit, 'startId'>, invocationId: string) {
   const row = readState<Channel>(dataPath);
   if (
     !row ||

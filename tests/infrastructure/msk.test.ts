@@ -1,7 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { App } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { expect, it } from 'vitest';
 import { syntheticEnvironment } from './synthetic.js';
+import { mskEvidence } from '../../examples/capacity.js';
+import { calculateCapacity, GiB } from '../../lib/configuration/capacity.js';
+import { resolveConfig } from '../../lib/configuration/resolve.js';
 import { createCollectorStacks } from '../../lib/stacks/index.js';
 import { validateTopicReadback } from '../../lib/constructs/msk.js';
 import type { Environment } from '../../lib/types.js';
@@ -99,6 +103,30 @@ it.each(['create', 'import'] as const)(
     });
   },
 );
+
+it('caps the disabled interval at the synthesized broker retention less the recovery reserve', () => {
+  const s = resolveConfig(
+    readFileSync(new URL('../../examples/msk.yaml', import.meta.url), 'utf8'),
+  );
+  const props = syntheticEnvironment('msk');
+  if (s.durability !== 'msk' || !props.egress) throw new Error('Expected MSK');
+  s.msk.retentionHours = 400;
+  s.msk.maxBrokerGiB = 5000;
+  const e = { ...mskEvidence, offsetRetentionHours: 400, partitionRetentionBytes: 200 * GiB };
+  const plan = calculateCapacity(s, e);
+  if (!('maxDisabledSeconds' in plan)) throw new Error('Expected MSK capacity');
+  const template = storage({ ...props, buffer: plan.buffer });
+  const [config] = Object.values(template.findResources('AWS::MSK::Configuration')) as {
+    Properties: { ServerProperties: string };
+  }[];
+  const minutes = Number(
+    /^offsets\.retention\.minutes=(\d+)$/m.exec(config!.Properties.ServerProperties)?.[1],
+  );
+  expect(minutes).toBe(10080);
+  const reserve = e.detectionSeconds + e.repairSeconds + plan.catchUpSeconds + e.marginSeconds;
+  expect(plan.maxDisabledSeconds + reserve).toBe(minutes * 60);
+  expect(plan.buffer.retentionMs).toBe(400 * 3600_000);
+});
 
 it('refuses an unobservable MSK egress fleet even with surplus partitions', () => {
   const props = syntheticEnvironment('msk');

@@ -63,6 +63,7 @@ The [issue index](README.md#issue-index) links each task to GitHub. Each task in
 
 - [ ] Build the parent release controller with first activation, pre-fence surge reservation, a pending revision, protected promotion and predecessor read-back. Fence disabled consumers and replay before changing ingress. Define scale-out resolution for refresh, SSM, rollback and mixed states.
 - [ ] Inject a launch around promotion, stale inputs and a lost parameter write response. Only one owner can promote. Divergent hosts keep the release visibly incomplete.
+- [ ] Test removal of one unhealthy optional route in both strategies. Require independent attribution, storage or offset preservation and healthy continuing routes. Verify a persistent candidate-only alarm can permit an explicitly approved return and a concurrent incident blocks it.
 
 ## T28
 

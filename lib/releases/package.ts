@@ -23,6 +23,7 @@ import {
   type ReleaseOverrides,
 } from '../configuration/context.js';
 import { calculateCapacity } from '../configuration/capacity.js';
+import type { BufferPlan } from '../types.js';
 import { verifyBrokerSeeds } from '../configuration/project.js';
 import { resolveConfig, releaseOverridesSchema } from '../configuration/resolve.js';
 import { digest, identifier, validate, type Settings } from '../configuration/schema.js';
@@ -167,6 +168,7 @@ async function checkActive(
   ref: ManifestRef,
   prior: Settings,
   lock: CollectorLock,
+  candidate: BufferPlan,
   strategy: Settings['deployment']['strategy'],
 ) {
   const object = { key: ref.manifestKey, versionId: ref.versionId, sha256: ref.sha256 };
@@ -186,12 +188,19 @@ async function checkActive(
     active.durability !== prior.durability ||
     active.revision !== ref.revision ||
     !matchesCollector(active.collector, previous) ||
-    active.compatibility !== compatibilityFor(prior, previous) ||
+    active.compatibility !== compatibilityFor(prior, previous, active.storage) ||
     active.eligible.a !== a ||
     active.eligible.b !== b ||
     !isDeepStrictEqual(resolveBindings(active), bindingsFor(prior, a, b))
   )
     throw new Error('Conflicting active inventory');
+  if (
+    strategy === 'ssm' &&
+    candidate.durability === 'ebs' &&
+    (!('extension' in active.storage) ||
+      active.storage.queueBytesPerSignal !== candidate.queueBytesPerSignal)
+  )
+    throw new Error('SSM requires an unchanged, verified WAL queue cap');
 }
 
 type Switches = {
@@ -312,7 +321,7 @@ export async function stagePackage(
   };
   const store = await destination(settings);
   if (plan.active && prior)
-    await checkActive(store, plan.active, prior, lock, settings.deployment.strategy);
+    await checkActive(store, plan.active, prior, lock, buffer, settings.deployment.strategy);
   if (live && brokerSeeds && maxSeedAgeMs)
     verifyBrokerSeeds(brokerSeeds, settings.env, Date.now(), maxSeedAgeMs);
   const candidate = await stageRelease(files, store, lock);

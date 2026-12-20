@@ -16,20 +16,23 @@ import {
 } from './contracts.js';
 import { accept, type Dispatch } from './dispatch.js';
 import type { Pressure } from './evaluatePressure.js';
-import { modification, verifyDisk } from './expandWalVolume.js';
+import { modification, verifiedCapacity } from './expandWalVolume.js';
 import { changeState, diskBinding, type WalRecord } from './growth.js';
 import { hookKey, type Hook } from './hooks.js';
 import { diskPressure } from './metrics.js';
 import { alarmServices, bindAlarms, retireAlarms, type AlarmApi } from './monitor-alarms.js';
 import { visit } from './monitor-guard.js';
-import { recoveryInventory } from './monitor-recovery.js';
+import { recoveryInventory, type RecoveryPage } from './monitor-recovery.js';
+import { validateExtensionRetry } from './monitor-extension.js';
+import type { WorkServices } from './monitor-work.js';
 import { check, put, required, type Present, type Store } from './store.js';
 import { verifiedWriterExit } from './writer-exit.js';
 
 type Disk = Present<WalRecord>;
 export type WalApi = {
   alarms: AlarmApi;
-  size: (w: WalRecord) => Promise<number>;
+  recoveryPage?: RecoveryPage;
+  capacity: (w: WalRecord) => ReturnType<typeof verifiedCapacity>;
   pressure: (w: WalRecord) => Promise<Pressure>;
   departed: (w: WalRecord) => Promise<boolean>;
   detached: (w: WalRecord) => Promise<boolean>;
@@ -249,7 +252,8 @@ async function inspect(s: Scope, db: Store, api: WalApi, row: Disk, observeTrans
   // journal read. Keep monitoring only within the original stop window.
   if (!slot) await verifiedWriterExit(db, s.id, w, p, api.now());
   const writer = slot ? { ...slotRow, value: slot } : undefined;
-  const size = await api.size(w);
+  const { size, maxWalGiB } = await api.capacity(w);
+  const ceiling = Math.min(maxWalGiB, api.ceiling);
   const { dimensions } = await bindAlarms(s, db, api.alarms, row);
   const pressure = await api.pressure(w);
   const current = api.now();
@@ -261,11 +265,18 @@ async function inspect(s: Scope, db: Store, api: WalApi, row: Disk, observeTrans
       (await db.get(row.key)).stamp === row.stamp,
     'STALE_MAPPING',
   );
-  return { size, pressure, writer, permit };
+  return { size, ceiling, pressure, writer, permit };
 }
 
-export async function validateStorageRetry(s: Scope, db: Store, api: WalApi, work: WorkRow) {
+export async function validateStorageRetry(
+  s: Scope,
+  db: Store,
+  api: WalApi,
+  work: WorkRow,
+  status: WorkServices['status'],
+) {
   const i = work.input;
+  if (i.kind === 'extend') return validateExtensionRetry(s, db, api, work, i, status);
   requireEvidence(s.mode === 'ebs' && (i.kind === 'grow' || i.kind === 'preserve'), 'WRONG_MODE');
   const row = await required<WalRecord>(db, location(s, i.volumeId));
   const w = row.value;
@@ -289,9 +300,9 @@ export async function validateStorageRetry(s: Scope, db: Store, api: WalApi, wor
       slot.value.generation === w.mappingGeneration,
     'STALE_CLAIM',
   );
-  const { size, pressure } = await inspect(s, db, api, row);
+  const { size, ceiling, pressure } = await inspect(s, db, api, row);
   requireEvidence(
-    pressure.trigger && size === slot.value.size && Math.ceil(size * 1.5) <= api.ceiling,
+    pressure.trigger && size === slot.value.size && Math.ceil(size * 1.5) <= ceiling,
     'PRESSURE_CHANGED',
   );
 }
@@ -311,7 +322,7 @@ export async function reconcileWal(s: Scope, d: Dispatch, api: WalApi, only?: Al
     BlockedRecoveries: 0,
     WalLockExpiring: 0,
     ParkedVolumes: 0,
-    ...(!only ? await recoveryInventory(s, d.db, api.now()) : {}),
+    ...(!only ? await recoveryInventory(s, d.db, api.now(), api.recoveryPage) : {}),
   };
   const db = d.db;
   const rows = only
@@ -400,7 +411,7 @@ export async function reconcileWal(s: Scope, d: Dispatch, api: WalApi, only?: Al
       return;
     }
     try {
-      const { size, pressure, writer, permit } = await inspect(s, db, api, row, true);
+      const { size, ceiling, pressure, writer, permit } = await inspect(s, db, api, row, true);
       if (w.growth && w.growth.phase !== 'COMPLETED') {
         try {
           await api.monitorChange(w);
@@ -409,7 +420,7 @@ export async function reconcileWal(s: Scope, d: Dispatch, api: WalApi, only?: Al
         }
         return;
       }
-      if (Math.ceil(size * 1.5) > api.ceiling) {
+      if (Math.ceil(size * 1.5) > ceiling) {
         report.WalGrowthCapped++;
         return;
       }
@@ -470,7 +481,7 @@ export function walServices(s: Scope, now: () => number): WalApi {
     alarms: alarmServices(s),
     now,
     ceiling: Number(env('MAX_WAL_GIB')),
-    size: (w) => verifyDisk(s, w),
+    capacity: (w) => verifiedCapacity(s, w),
     pressure: (w) => diskPressure(s, w, now()),
     detached,
     async departed(w) {
@@ -528,7 +539,8 @@ export function walServices(s: Scope, now: () => number): WalApi {
         return;
       }
       requireEvidence(m.StartTime && Number.isFinite(m.StartTime.getTime()), 'GROWTH_STALLED');
-      changeState(m, w.volumeId, intent.size, intent.target, intent.startedAt);
+      const state = changeState(m, w.volumeId, intent.size, intent.target, intent.startedAt);
+      requireEvidence(intent.phase === 'REQUESTED' || state !== 'waiting', 'GROWTH_STALLED');
     },
   };
 }

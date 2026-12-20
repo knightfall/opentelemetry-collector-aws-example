@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { arrangeCapacity, checkReservation, saveReservation } from './capacity.js';
-import { canonical, hash, operation, requireEvidence, type Role } from './contracts.js';
-import { convergence } from './convergence.js';
+import { Blocked, canonical, hash, operation, requireEvidence, type Role } from './contracts.js';
+import { convergence, verifyMember } from './convergence.js';
 import { approvedTemplate, type Deployment } from './deployment-state.js';
 import { advance, sealed, withRole } from './fences.js';
 import {
@@ -32,6 +32,7 @@ export async function inspectFleets(
   release: Release,
   label: string,
   emptyMinimum = false,
+  retiring?: 'a' | 'b',
 ) {
   const results: string[] = [];
   for (const f of d.fleets) {
@@ -61,10 +62,17 @@ export async function inspectFleets(
         f.desired || config.desired,
         approvedTemplate(release, role),
         emptyMinimum ? 0 : config.min,
+        retiring,
       ),
     );
   }
-  if (w.s.mode === 'msk') await proveDelivery(w, release.eligible);
+  // Membership and committed-offset bounds remain mandatory even when a
+  // corroborated retiring route cannot advance. Withdrawal proves closure.
+  if (w.s.mode === 'msk')
+    await proveDelivery(
+      w,
+      release.eligible.filter((r) => r !== retiring),
+    );
   return hash(canonical(results));
 }
 async function reserveSpares(
@@ -156,7 +164,12 @@ async function switched(w: Run, f: FleetState, workId: string, revision: string)
     return ids;
   });
 }
-export async function reserveReturn(w: Run, d: Deployment, state: ForwardState) {
+export async function reserveReturn(
+  w: Run,
+  d: Deployment,
+  state: ForwardState,
+  retiring?: 'a' | 'b',
+) {
   const { current, candidate } = d.target;
   requireEvidence(
     current && candidate.rollbackRevision === current.candidate.revision,
@@ -175,6 +188,7 @@ export async function reserveReturn(w: Run, d: Deployment, state: ForwardState) 
         f.desired,
         approvedTemplate(candidate, f.role),
         f.min,
+        retiring,
       );
       if (d.request.strategy === 'ssm') await reserveSpares(w, view, candidate, to, true);
       else await saveReservation(w, baseReservation(view, from, to, w.at), true);
@@ -183,6 +197,15 @@ export async function reserveReturn(w: Run, d: Deployment, state: ForwardState) 
       checkReservation(old, view);
       const changed =
         state.partial?.role === f.role ? await switched(w, f, state.partial.workId, from) : [];
+      if (retiring && changed.length && w.s.mode === 'ebs') {
+        const plan = await planFor(w, candidate, f.role);
+        for (const member of f.members.slice(0, changed.length)) {
+          const label = 'before-reverse-' + member.id;
+          await w.lock('HOST#' + member.id, label);
+          await verifyMember(w, member, f.role, plan, label, [], retiring);
+          await w.unlock();
+        }
+      }
       await saveReservation(w, { ...old, previous: from, revision: to, changed }, true);
     } else requireEvidence(isDeepStrictEqual(view, f), 'UNEXPECTED_REPLACEMENT');
   }
@@ -208,10 +231,30 @@ export async function changeFleet(
   const label = (reverse ? 'restore-' : 'deploy-') + role;
   const phase = bootstrap ? 'BOOTSTRAPPING' : native ? 'REFRESHING' : 'UPDATING';
   const count = bootstrap ? target.inventory.fleets[role]!.desired : 1;
+  await releaseHealth(w, !bootstrap);
   await advance(w, label + '-arm', (p) =>
     withRole(p, phase, role, revision, tmpl, count, role === 'egress' ? variant : undefined),
   );
-  await releaseHealth(w, !bootstrap);
+  try {
+    await releaseHealth(w, !bootstrap);
+  } catch (error) {
+    // No child was dispatched. Revoke only our empty grant generation.
+    // A concurrent grant, controller fence or outstanding action still blocks.
+    if (error instanceof Blocked)
+      await advance(w, label + '-disarm', (p) => {
+        requireEvidence(
+          p.overrideEnabled &&
+            p.phase === phase &&
+            p.role === role &&
+            p.targetRevision === revision &&
+            p.targetTemplate === tmpl.id &&
+            p.targetVersion === tmpl.version,
+          'OVERRIDE_CHANGED',
+        );
+        return sealed(p, 'COMPENSATING');
+      });
+    throw error;
+  }
   if (bootstrap) {
     requireEvidence(
       !reverse && isDeepStrictEqual(f, await stableFleet(w, role)),
