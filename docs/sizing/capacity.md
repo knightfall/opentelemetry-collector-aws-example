@@ -20,6 +20,10 @@ For each signal and potential destination, estimate backlog on the busiest survi
 4. For the maximum disk check, multiply that uniform limit by the number of possible queues, apply the physical multiplier and add the same fixed, separate parked and temporary reservations. Active starting data already fits inside the limits. Never count it twice. Budget offline sources, snapshots and clones separately. Reject if the initial size or this worst-case footprint exceeds the operator's maximum. Warn if no first growth step fits.
 5. Use the measured per-volume ingest and replay I/O to select gp3 performance independently of capacity. Confirm instance EBS throughput and concurrent write and recovery load.
 
+The optional `deployedQueueBytes` input assesses the existing writer. It cannot set a new package limit. For each queue divide its remaining bytes by its measured growth rate. For the same host supply `deployedAvailableBytes` as usable physical space after current occupancy and remaining reservations. Divide by the total physical growth rate. Under `existing`, a missing observation leaves that runway unknown. Reject any supplied bound that falls short of the outage target. Confirm both measurements independently before relying on a deployed writer.
+
+For a new plan, `minimumRunwaySeconds` uses the shorter of the projected logical and initial physical windows. The physical budget excludes the starting occupancy, reserves, parked bytes and temporary space once. Verify the effective limit in the [release manifest](../specifications/release-example.md#release-and-manifest) and on every rendered exporter. Changing the shared limit requires a reviewed replacement release.
+
 ### Worked example
 
 Suppose the fleet accepts 1 MiB/s of measured queue payload split equally across three signals. After an AZ failure one host handles 60% of each signal. Three destinations could all be unavailable. Assume empty live queues, no parked data, identical encoding factors, 1.30 physical overhead and 8 GiB of fixed reserves, with online compaction disabled.

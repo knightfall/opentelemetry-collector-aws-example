@@ -1,6 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { resolveConfig } from '../../lib/configuration/resolve.js';
+import { renderEbs } from '../../collector/render/ebs.js';
+import { ebsEvidence } from '../../examples/capacity.js';
+import { calculateCapacity } from '../../lib/configuration/capacity.js';
 import { COLLECTOR_LOCK, READER_TOOLCHAIN } from '../../lib/releases/collector-lock.js';
 import {
   parseManifest,
@@ -30,7 +33,11 @@ const fixtures = (mode: 'ebs' | 'msk' = 'ebs') => {
     readFileSync(new URL('../../examples/' + mode + '.yaml', import.meta.url), 'utf8'),
     { context: { otlpUrlEnabled: 'false' } },
   );
-  const template = file('service: {pipelines: {traces: {}, metrics: {}, logs: {}}}');
+  const template = file(
+    mode === 'ebs'
+      ? renderEbs(settings, calculateCapacity(settings, ebsEvidence).buffer)
+      : 'service: {pipelines: {traces: {}, metrics: {}, logs: {}}}',
+  );
   const artifacts = {
     archive: { bytes: binary, sha256: lock.archiveSha256 },
     renderer: file('renderer-v1'),
@@ -126,6 +133,21 @@ it('rejects corrupt input before upload and mismatched readback', async () => {
   await expect(stageRelease(unsafe, store, lock)).rejects.toThrow(/template/);
 });
 
+it('refuses inconsistent exporter sizes and a uniform cap below the headroom floor before staging', async () => {
+  const { store, plan, writes } = fixtures();
+  const graph = Buffer.from(plan.templates.ingress.bytes).toString();
+  for (const altered of [
+    graph.replace('36238786560', '36238786561'),
+    graph.replaceAll('36238786560', '18119393280'),
+    graph.replace('sizer: bytes', 'sizer: items'),
+  ]) {
+    await expect(
+      stageRelease({ ...plan, templates: { ingress: file(altered) } }, store, lock),
+    ).rejects.toThrow(/queue cap/);
+  }
+  expect(writes).toEqual([]);
+});
+
 it('requires independent approval, verifies each object, and returns the same receipt after promotion', async () => {
   const { store, plan, objects } = fixtures();
   const candidate = await stageRelease(plan, store, lock);
@@ -147,6 +169,7 @@ it('requires independent approval, verifies each object, and returns the same re
     strategy: 'ssm',
   };
   let row: ReleaseRow | undefined;
+  let predecessorLimit = 36238786560;
   let active: string | null = 'r0041';
   const db: RegistrationStore = {
     getRelease: async (rev) =>
@@ -159,6 +182,7 @@ it('requires independent approval, verifies each object, and returns the same re
             durability: 'ebs',
             eligible: ['main', 'a', 'b'],
             compatibility: manifest.compatibility,
+            queueBytesPerSignal: predecessorLimit,
             destinations: manifest.destinations,
             credentialVersions: manifest.credentialVersions,
             credentialRefs: manifest.credentialRefs,
@@ -184,6 +208,9 @@ it('requires independent approval, verifies each object, and returns the same re
   active = 'r0040';
   await expect(register()).rejects.toThrow(/predecessor/);
   active = 'r0041';
+  predecessorLimit--;
+  await expect(register()).rejects.toThrow(/predecessor/);
+  predecessorLimit++;
   await expect(
     registerRelease(request, env, store, { ...db, getApproval: async () => null }, lock),
   ).rejects.toThrow(/approval/);
@@ -195,7 +222,11 @@ it('requires independent approval, verifies each object, and returns the same re
   objects.set(key, original);
   const receipt = await register();
   expect(receipt.ledgerKey).toEqual({ pk: 'RELEASE#example', sk: 'REV#r0042' });
-  expect(row).toMatchObject({ eligible: ['main', 'b'], candidate });
+  expect(row).toMatchObject({
+    eligible: ['main', 'b'],
+    candidate,
+    queueBytesPerSignal: 36238786560,
+  });
   active = 'r0042';
   expect(await register()).toEqual(receipt);
   const other = await stageRelease(

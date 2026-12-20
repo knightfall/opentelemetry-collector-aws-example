@@ -2,6 +2,7 @@ import { routeProjection } from './eligibility.js';
 import { parseDocument } from 'yaml';
 import { z } from 'zod';
 import { validateSettings } from '../configuration/resolve.js';
+import { requireQueueLimit } from '../configuration/wal-queues.js';
 import { digest, identifier, validate, type Settings } from '../configuration/schema.js';
 import { COLLECTOR_LOCK, verifyReaderLock, type CollectorLock } from './collector-lock.js';
 import {
@@ -133,9 +134,29 @@ export function checkTemplate(file: Artifact) {
       }
     };
     visit(template);
+    return template;
   } catch {
     throw new Error('Unsafe or invalid Collector template');
   }
+}
+
+// Derive the effective cap from the immutable graph, including every enabled
+// destination. A manifest field alone cannot establish what was rendered.
+export function walQueueLimit(template: unknown) {
+  const queue = z.object({
+    sending_queue: z.object({
+      enabled: z.literal(true),
+      storage: z.literal('file_storage/wal'),
+      sizer: z.literal('bytes'),
+      queue_size: z.int().min(4194304),
+    }),
+  });
+  const parsed = z.object({ exporters: z.record(z.string(), queue) }).safeParse(template);
+  const exporters = parsed.success && parsed.data.exporters;
+  const bytes = exporters && exporters['clickhouse/main']?.sending_queue.queue_size;
+  if (!bytes || !Object.values(exporters).every((e) => e.sending_queue.queue_size === bytes))
+    throw new Error('Invalid WAL template queue cap');
+  return bytes;
 }
 
 export async function putVerified(
@@ -153,7 +174,11 @@ export async function putVerified(
   return ref;
 }
 
-export function compatibilityFor(s: Settings, lock: CollectorLock): string {
+export function compatibilityFor(
+  s: Settings,
+  lock: CollectorLock,
+  storage: ReleaseManifest['storage'],
+): string {
   // Independent of switches, strategy and credential versions. Platform, storage and grants stay bound.
   const { listener, exporters, deployment, ...base } = s;
   const { clickhouse, otlpUrl, otlpHeaders } = exporters;
@@ -161,6 +186,7 @@ export function compatibilityFor(s: Settings, lock: CollectorLock): string {
     Buffer.from(
       JSON.stringify({
         ...base,
+        ...('extension' in storage && { queueBytesPerSignal: storage.queueBytesPerSignal }),
         lock,
         listener: { ...listener, tlsSecretVersionId: undefined },
         deployment: { ...deployment, strategy: undefined },
@@ -202,7 +228,17 @@ export async function stageRelease(
   checkDependencies(artifacts.packageLock);
   if (artifacts.archive.sha256 !== lock.archiveSha256)
     throw new Error('Incompatible Collector digest');
-  checkTemplate(templates.ingress);
+  const ingressGraph = checkTemplate(templates.ingress);
+  const storage: ReleaseManifest['storage'] =
+    s.durability === 'ebs'
+      ? {
+          extension: 'file_storage/wal',
+          layout: 1,
+          queueBytesPerSignal: walQueueLimit(ingressGraph),
+        }
+      : { topicPrefix: s.deploymentId, partitions: s.msk.partitionsPerSignal, layout: 1 };
+  if (s.durability === 'ebs' && 'extension' in storage)
+    requireQueueLimit(s, storage.queueBytesPerSignal!);
   if (
     Object.keys(templates.egress ?? {}).length !== expected.length ||
     (s.durability === 'ebs') !== !!reader
@@ -284,11 +320,8 @@ export async function stageRelease(
     artifacts: uploaded,
     trustBundles: trust,
     listenerTrustBundleRef: s.listener.trustBundleRef,
-    compatibility: compatibilityFor(s, lock),
-    storage:
-      s.durability === 'ebs'
-        ? { extension: 'file_storage/wal', layout: 1 }
-        : { topicPrefix: s.deploymentId, partitions: s.msk.partitionsPerSignal, layout: 1 },
+    compatibility: compatibilityFor(s, lock, storage),
+    storage,
     ...(offlineReader && { offlineReader }),
   };
   const bytes = Buffer.from(JSON.stringify(manifest));

@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { signals, type Settings } from '../../lib/configuration/schema.js';
 import { validateSettings } from '../../lib/configuration/resolve.js';
+import { requireQueueLimit } from '../../lib/configuration/wal-queues.js';
 import type { BufferPlan } from '../../lib/types.js';
 import { asYaml, parseGraph } from './graph.js';
 import {
@@ -26,15 +27,12 @@ export function renderEbs(input: Settings, buffer: BufferPlan): string {
   const s = validateSettings(input);
   if (s.durability !== 'ebs' || buffer.durability !== 'ebs') throw new Error('Expected EBS');
   const queue = buffer.queueBytesPerSignal;
+  requireQueueLimit(s, queue);
   if (
-    !Number.isSafeInteger(queue) ||
     !Number.isSafeInteger(buffer.walGiB) ||
     buffer.walGiB <= 0 ||
     s.wal.maxGiB !== buffer.maxWalGiB ||
-    buffer.walGiB > buffer.maxWalGiB ||
-    (queue * s.routes.length * signals.length * s.wal.physicalMultiplier) / 2 ** 30 +
-      s.wal.reserveGiB >
-      buffer.maxWalGiB
+    buffer.walGiB > buffer.maxWalGiB
   ) {
     throw new Error('Unsafe WAL queue cap');
   }
