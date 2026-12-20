@@ -4,6 +4,7 @@
   "notices": false,
   "lookups": false,
   "context": {
-    "@aws-cdk/core:defaultCrossStackReferences": "strong"
+    "@aws-cdk/core:defaultCrossStackReferences": "strong",
+    "@aws-cdk/core:validateAgainstDefaultRules": true
   }
 }

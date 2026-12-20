@@ -1,6 +1,6 @@
 # Collector operator runbooks
 
-These procedures specify the operator experience for T19, T23–T30, T40 and T42–T48. They assume the implementation has passed the relevant [acceptance scenarios](../testing/scenarios.md) in the intended environment. Workflow names identify planned capabilities. The inspection examples use AWS CLI v2 and do not change resources.
+These procedures specify the operator experience for T19, T23–T30, T40 and T42–T48. They assume the implementation has passed the relevant [acceptance scenarios](../testing/scenarios.md) in the intended environment. The [operator CLI guide](../implementation/operations.md) covers the executable offline checks and approval boundaries. The inspection examples use AWS CLI v2 and do not change resources.
 
 ## Start here
 

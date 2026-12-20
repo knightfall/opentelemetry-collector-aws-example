@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "deploymentId": "example",
+  "kind": "recover",
+  "operationId": "recover-1",
+  "approvalId": "review-1",
+  "volumeId": "vol-0123456789abcdef0"
+}

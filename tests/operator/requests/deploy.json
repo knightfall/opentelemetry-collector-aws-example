@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "deploymentId": "example",
+  "operationId": "deploy-r0043-1",
+  "strategy": "ssm",
+  "expectedRevision": "r0042",
+  "revision": "r0043"
+}

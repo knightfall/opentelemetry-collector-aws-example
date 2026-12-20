@@ -44,7 +44,7 @@ services:
   ebs:
     <<: *local
     profiles: [ebs]
-    command: [tests/integration/wal.test.ts]
+    command: [tests/integration/wal.test.ts, tests/resilience/rollouts.test.ts]
   msk:
     <<: *local
     profiles: [msk]

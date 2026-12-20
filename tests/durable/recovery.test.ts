@@ -1,0 +1,805 @@
+import { LocalDurableTestRunner } from '@aws/durable-execution-sdk-js-testing';
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
+import {
+  CreateSnapshotCommand,
+  DescribeInstancesCommand,
+  DescribeSnapshotsCommand,
+  DescribeLockedSnapshotsCommand,
+  LockSnapshotCommand,
+  type Tag,
+  type Volume,
+  EC2Client,
+  AttachVolumeCommand,
+  DetachVolumeCommand,
+  CreateVolumeCommand,
+  CreateTagsCommand,
+  RebootInstancesCommand,
+  DescribeVolumesCommand,
+} from '@aws-sdk/client-ec2';
+import { STSClient, AssumeRoleCommand } from '@aws-sdk/client-sts';
+import { createChild } from '../../automation/dispatch.js';
+import { execute, type Flow } from '../../automation/runtime.js';
+import { Blocked } from '../../automation/contracts.js';
+import * as drain from '../../automation/drain.js';
+import * as metrics from '../../automation/metrics.js';
+import * as quotas from '../../automation/quotas.js';
+import * as starts from '../../automation/start.js';
+import * as commands from '../../automation/ssm.js';
+import { harness, example } from './harness.js';
+import { MemoryStore } from '../automation/memory.js';
+import { recoveryApprovalKey } from '../../automation/recovery-approval.js';
+import { recover } from '../../automation/recoverWalVolume.js';
+import { deployment, hash, releaseKey, type WorkflowInput } from '../../automation/contracts.js';
+import { preserveId } from '../../automation/monitor-wal.js';
+import * as disks from '../../automation/compute.js';
+import * as admission from '../../automation/admission.js';
+import { COLLECTOR_LOCK } from '../../lib/releases/collector-lock.js';
+import type { WalRecord } from '../../automation/growth.js';
+
+// The controller uses the SDK's promise overload, never its callback overload.
+const sdkSend = (client: object) =>
+  vi.spyOn(client as { send(command: { input: unknown }): Promise<unknown> }, 'send');
+beforeAll(() => LocalDurableTestRunner.setupTestEnvironment({ skipTime: true }));
+afterAll(() => LocalDurableTestRunner.teardownTestEnvironment());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
+const volumeId = 'vol-1234567890abcdef0',
+  instanceId = 'i-0123456789abcdef0';
+const snapshotId = 'snap-1234567890abcdef0',
+  az = 'ap-southeast-2a';
+const bootId = '12345678-0123-4567-89ab-cdef01234567',
+  uuid = '89abcdef-0123-4567-89ab-cdef01234567';
+const writer = 'writer',
+  revision = 'r0041',
+  protection = 'termination';
+const wal: WalRecord = {
+  volumeId,
+  owner: instanceId,
+  az,
+  uuid,
+  createdAt: 100,
+  attachedAt: 110,
+  unmountedAt: 350,
+  protectedBy: protection,
+  startId: writer,
+  disposition: 'PARKED',
+  mappingGeneration: 1,
+  queueGeneration: 1,
+  revision,
+  parked: ['a'],
+  lastDispositionAt: 320,
+  gateDigest: hash('gate'),
+  journalDigest: hash('receipts'),
+};
+const preserve = { kind: 'preserve' as const, volumeId, instanceId };
+const request = { kind: 'recover' as const, volumeId, approvalId: 'approval' };
+const proof = {
+  ...request,
+  schemaVersion: 1,
+  deploymentId: example.id,
+  operationId: 'test-operation',
+  account: example.account,
+  region: example.region,
+  startId: writer,
+  revision,
+  manifestDigest: hash('manifest'),
+  readerDigest: hash('reader'),
+  authorizationRevision: 'r0043',
+  authorizationDigest: hash('new'),
+  routeGeneration: 8,
+  routes: ['a'],
+  writerFence: 'ORDERLY',
+  issuedAt: 1699999990,
+  expiresAt: 1700005000,
+  evidenceDigest: wal.journalDigest,
+  document: { key: 'approvals/recovery/approval.json', versionId: 'v1', sha256: hash('proof') },
+};
+async function setup(input: WorkflowInput = preserve, flow: Flow = recover) {
+  const db = new MemoryStore();
+  const op = input.kind === 'preserve' ? preserveId(example, wal) : 'test-operation';
+  const t = await harness('recoverWalVolume', input, flow, example, db, op);
+  await t.seed('WAL#' + volumeId, wal);
+  await t.seed('INVENTORY', {
+    ...example,
+    buffer: { durability: 'ebs', walGiB: 343, maxWalGiB: 700, iops: 6000, throughputMiBps: 250 },
+    policy: { costCeilingRef: 'cost' },
+    policies: [{ role: 'ebs-ingress' }, { role: 'wal-replay' }],
+  });
+  await t.seed('START#' + instanceId + '#' + writer, {
+    state: 'STOPPED',
+    instanceId,
+    startId: writer,
+    bootId,
+    revision,
+    volumeId,
+    filesystemUuid: uuid,
+    unit: 'collector',
+    routes: ['main', 'a'],
+    queueGeneration: 1,
+    invocationId: 'a'.repeat(32),
+    processStart: '1234',
+  });
+  await t.seed('DRAIN#' + instanceId + '#' + protection, {
+    instanceId,
+    operationId: protection,
+    role: 'ingress',
+    startId: writer,
+    revision,
+    at: 360,
+    volumeId,
+    gateDigest: wal.gateDigest,
+    journalDigest: wal.journalDigest,
+    disposition: 'PARKED',
+  });
+  await t.seed('HOOK#' + instanceId + '#terminate', {
+    deploymentId: example.id,
+    role: 'ingress',
+    instanceId,
+    transition: 'terminate',
+    attemptId: protection,
+    phase: 'ACKNOWLEDGED',
+    decision: 'CONTINUE',
+    verified: true,
+    completedAt: 400,
+  });
+  await t.seed('ROUTES', {
+    routeGeneration: 8,
+    phase: 'OPEN',
+    allowed: ['main', 'a'],
+    ingress: ['main', 'a'],
+  });
+  await db.seed(releaseKey(example.id, revision), {
+    deploymentId: example.id,
+    durability: 'ebs',
+    eligible: ['main', 'a'],
+    candidate: {
+      revision,
+      manifestKey: 'releases/' + revision + '/manifest.json',
+      versionId: 'v1',
+      sha256: proof.manifestDigest,
+    },
+    destinations: { main: 'main-one', a: 'tenant-one' },
+  });
+  vi.stubEnv('WAL_KEY_ARN', 'kms');
+  vi.stubEnv('MAX_WAL_GIB', '700');
+  vi.stubEnv('SNAPSHOT_RETENTION_DAYS', '90');
+  vi.spyOn(admission, 'group').mockResolvedValue({ Instances: [] } as unknown as Awaited<
+    ReturnType<typeof admission.group>
+  >);
+  const v: Volume = {
+    VolumeId: volumeId,
+    Size: 515,
+    Iops: 9000,
+    Throughput: 300,
+    State: 'available',
+    Encrypted: true,
+    VolumeType: 'gp3',
+    KmsKeyId: 'kms',
+    AvailabilityZone: az,
+    MultiAttachEnabled: false,
+    Attachments: [],
+    Tags: [
+      { Key: 'DeploymentId', Value: example.id },
+      { Key: 'Fleet', Value: 'ingress' },
+      { Key: 'StorageRole', Value: 'wal' },
+      { Key: 'AllowWalGrowth', Value: 'true' },
+    ],
+  };
+  vi.spyOn(disks, 'describeVolume').mockImplementation(async () => v);
+  let tags: Tag[] | undefined;
+  let locked = false;
+  const behavior = { ambiguous: false, cooling: false, ownerState: 'stopped' };
+  const expires = t.now() + 90 * 86400;
+  const copies: Volume[] = [];
+  const send = sdkSend(disks.compute(example)).mockImplementation(async (cmd) => {
+    if (cmd instanceof DescribeVolumesCommand) return { Volumes: copies };
+    if (cmd instanceof DescribeInstancesCommand && cmd.input.InstanceIds?.[0] === instanceId) {
+      return {
+        Reservations: [
+          {
+            OwnerId: example.account,
+            Instances: [
+              {
+                InstanceId: instanceId,
+                State: { Name: behavior.ownerState },
+                Placement: { AvailabilityZone: az },
+                Tags: [
+                  { Key: 'DeploymentId', Value: example.id },
+                  { Key: 'Fleet', Value: 'ingress' },
+                ],
+                RootDeviceName: '/dev/sda1',
+                BlockDeviceMappings: [
+                  {
+                    DeviceName: '/dev/sdf',
+                    Ebs: { VolumeId: volumeId, DeleteOnTermination: false },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+    }
+    if (cmd instanceof CreateSnapshotCommand) {
+      t.effects.push('snapshot');
+      tags = cmd.input.TagSpecifications?.[0]?.Tags;
+      throw Object.assign(new Error('dropped'), { name: 'TimeoutError' });
+    }
+    if (cmd instanceof DescribeSnapshotsCommand) {
+      const snapshot = {
+        SnapshotId: snapshotId,
+        VolumeId: volumeId,
+        OwnerId: example.account,
+        Encrypted: true,
+        State: 'completed',
+        KmsKeyId: 'kms',
+        VolumeSize: 515,
+        StartTime: new Date(t.now() * 1000),
+        Tags: tags,
+      };
+      return {
+        Snapshots: !tags
+          ? []
+          : behavior.ambiguous
+            ? [snapshot, { ...snapshot, SnapshotId: 'snap-00000000000000001' }]
+            : [snapshot],
+      };
+    }
+    if (cmd instanceof LockSnapshotCommand) {
+      t.effects.push('lock');
+      locked = true;
+      throw Object.assign(new Error('dropped'), { name: 'TimeoutError' });
+    }
+    if (cmd instanceof DescribeLockedSnapshotsCommand)
+      return {
+        Snapshots: !locked
+          ? []
+          : [
+              {
+                SnapshotId: snapshotId,
+                OwnerId: example.account,
+                LockState: behavior.cooling ? 'compliance-cooloff' : 'compliance',
+                LockExpiresOn: new Date(expires * 1000),
+              },
+            ],
+      };
+    throw new Error('Unexpected RPC');
+  });
+  return {
+    ...t,
+    v,
+    behavior,
+    expires,
+    send,
+    copies,
+    proof: async () => {
+      const { kind: _kind, ...approved } = proof;
+      await db.seed(recoveryApprovalKey(example.id, 'approval'), approved);
+    },
+  };
+}
+it('adopts lost snapshot and compliance lock responses, leaves the source parked and never launches a writer', async () => {
+  const t = await setup();
+  expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'PRESERVED' });
+  expect(t.effects).toEqual(['snapshot', 'lock']);
+  expect((await t.db.get(deployment(example.id, 'WAL#' + volumeId))).value).toMatchObject({
+    disposition: 'PARKED',
+    snapshotId,
+    lockExpiresAt: t.expires,
+    owner: instanceId,
+    uuid,
+    binaryDigest: COLLECTOR_LOCK.binarySha256,
+  });
+  const request = t.send.mock.calls.find(([c]) => c instanceof LockSnapshotCommand)?.[0];
+  expect(request?.input).toEqual({
+    SnapshotId: snapshotId,
+    LockDuration: 90,
+    LockMode: 'compliance',
+  });
+}, 30000);
+
+it.each(['ambiguous', 'cooling'] as const)(
+  'holds the source on %s preservation evidence',
+  async (fault) => {
+    const t = await setup();
+    t.behavior[fault] = true;
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+    expect(t.effects).toEqual(fault === 'ambiguous' ? ['snapshot'] : ['snapshot', 'lock']);
+    expect(
+      (await t.db.get<WalRecord>(deployment(example.id, 'WAL#' + volumeId))).value?.lockExpiresAt,
+    ).toBeUndefined();
+  },
+  30000,
+);
+it.each(['attachment', 'owner', 'hook', 'slot', 'zone'] as const)(
+  'refuses preservation on %s drift',
+  async (fault) => {
+    const t = await setup();
+    if (fault === 'attachment') t.v.Attachments = [{ InstanceId: instanceId }];
+    if (fault === 'owner')
+      await t.seed('WAL#' + volumeId, { ...wal, owner: 'i-11111111111111111' });
+    if (fault === 'hook') await t.seed('HOOK#' + instanceId + '#terminate', { verified: false });
+    if (fault === 'slot') await t.seed('SLOT#' + instanceId + '#collector', { startId: 'new' });
+    if (fault === 'zone') t.v.AvailabilityZone = 'wrong';
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+    expect(t.effects).toEqual([]);
+  },
+  30000,
+);
+it('rejects missing or expired approval before touching EC2', async () => {
+  const t = await setup(request);
+  expect(await t.invoke()).toMatchObject({
+    status: 'BLOCKED',
+    reasonCode: 'RECOVERY_NOT_APPROVED',
+  });
+  expect(t.send).not.toHaveBeenCalled();
+});
+it('rejects replacement outside the pending rollout and delegated host generation', async () => {
+  const t = await setup({
+    kind: 'replace-standby',
+    instanceId,
+    bootId,
+    volumeId,
+    revision: 'r0042',
+  });
+  expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+  expect(t.send).not.toHaveBeenCalled();
+});
+
+const replacement = {
+  kind: 'replace-standby' as const,
+  instanceId,
+  bootId,
+  volumeId,
+  revision: 'r0042',
+  drainWorkId: 'drain-ssm',
+};
+const replacementId = 'vol-2234567890abcdef0';
+const childFlow: Flow = async (parent) => {
+  await parent.lock('ROLLOUT', 'rollout');
+  await parent.lock('HOST#' + instanceId, 'host');
+  const child = await parent.read('dispatch', (now) =>
+    createChild(
+      { ...parent.s, db: parent.db, start: async () => 'execution-child' },
+      parent.ref,
+      [...parent.leases],
+      'disk-replacement',
+      'recoverWalVolume',
+      replacement,
+      now,
+    ),
+  );
+  const outcome = await execute(
+    parent.h,
+    parent.s,
+    parent.db,
+    child.ref,
+    'recoverWalVolume',
+    child.executionArn,
+    recover,
+  );
+  return { ...outcome, workId: parent.ref.workId };
+};
+async function replacementCase() {
+  const t = await setup(replacement, childFlow);
+  const op = t.ref.operationId;
+  await t.seed('WAL#' + volumeId, { ...wal, protectedBy: op });
+  await t.seed('PENDING', {
+    operationId: op,
+    generation: 1,
+    role: 'ingress',
+    strategy: 'ssm',
+    grantsState: 'OPEN',
+    overrideEnabled: true,
+    revision: 'r0042',
+    targetRevision: 'r0042',
+    targetTemplate: 'lt-123',
+    targetVersion: 1,
+    granted: [],
+  });
+  await t.seed('ENROLL#' + instanceId, {
+    instanceId,
+    volumeId,
+    role: 'ebs-ingress',
+    phase: 'REGISTERED',
+    hostGeneration: 1,
+    bootId,
+    starts: { collector: writer },
+  });
+  await t.seed('DRAIN#' + instanceId + '#' + op + '#drain-ssm', {
+    instanceId,
+    operationId: op,
+    role: 'ingress',
+    startId: writer,
+    revision,
+    at: 360,
+    volumeId,
+    gateDigest: wal.gateDigest,
+    journalDigest: wal.journalDigest,
+    disposition: 'PARKED',
+  });
+  const hook = await t.db.get(deployment(example.id, 'HOOK#' + instanceId + '#terminate'));
+  await t.db.write([{ before: hook, after: null }]);
+  vi.mocked(admission.group).mockResolvedValue({
+    Instances: [{ InstanceId: instanceId, AvailabilityZone: az, LifecycleState: 'Standby' }],
+  } as Awaited<ReturnType<typeof admission.group>>);
+  vi.spyOn(drain, 'targets').mockResolvedValue(true);
+  vi.spyOn(quotas, 'limits').mockResolvedValue({
+    storageQuotaGiB: 10000,
+    modificationQuotaGiB: 10000,
+  });
+  vi.spyOn(quotas, 'storageUsage').mockResolvedValue(5000);
+  const newBoot = '87654321-0123-4567-89ab-cdef01234567';
+  let attached: string | undefined = volumeId;
+  let rebooted = false;
+  const attach = (id: string) => ({
+    VolumeId: id,
+    InstanceId: instanceId,
+    AttachTime: new Date(t.now() * 1000),
+    State: 'attached' as const,
+    Device: '/dev/sdf',
+    DeleteOnTermination: false,
+  });
+  t.v.State = 'in-use';
+  t.v.Attachments = [attach(volumeId)];
+  vi.mocked(disks.describeVolume).mockImplementation(async (_s, id) =>
+    id === volumeId ? t.v : t.copies[0]!,
+  );
+  vi.spyOn(disks, 'inspectInstance').mockImplementation(async () => ({
+    id: instanceId,
+    state: 'running',
+    fleet: 'ingress',
+    subnet: 'subnet',
+    amiId: 'ami',
+    az,
+    root: 'vol-00000000000000000',
+    templateId: 'lt-123',
+    templateVersion: 1,
+    launchedAt: 20,
+    ...(attached ? { wal: attached } : {}),
+  }));
+  vi.stubEnv('REPLACEMENT_ROLE_ARN', 'arn:aws:iam::111122223333:role/replacement');
+  vi.stubEnv('ENROLLMENT_ROLE_ARN', 'arn:aws:iam::111122223333:role/enrollment');
+  const sessions: string[] = [];
+  sdkSend(STSClient.prototype).mockImplementation(async (cmd) => {
+    if (!(cmd instanceof AssumeRoleCommand) || !cmd.input.Policy) throw new Error();
+    sessions.push(cmd.input.RoleArn!.split('/')[1]!);
+    return {
+      Credentials: { AccessKeyId: 'fixture', SecretAccessKey: 'fixture', SessionToken: 'fixture' },
+    };
+  });
+  sdkSend(EC2Client.prototype).mockImplementation(async (cmd) => {
+    if (cmd instanceof DetachVolumeCommand && cmd.input.VolumeId === volumeId && !cmd.input.Force) {
+      t.effects.push('detach');
+      t.v.State = 'available';
+      t.v.Attachments = [];
+      attached = undefined;
+    } else if (cmd instanceof CreateVolumeCommand && !cmd.input.SnapshotId) {
+      t.effects.push('new');
+      const i = cmd.input;
+      t.copies.push({
+        VolumeId: replacementId,
+        State: 'available',
+        Attachments: [],
+        Encrypted: i.Encrypted,
+        KmsKeyId: i.KmsKeyId,
+        VolumeType: i.VolumeType,
+        Size: i.Size,
+        Iops: i.Iops,
+        Throughput: i.Throughput,
+        AvailabilityZone: i.AvailabilityZone,
+        CreateTime: new Date(t.now() * 1000),
+        Tags: i.TagSpecifications?.[0]?.Tags,
+      });
+    } else if (
+      cmd instanceof AttachVolumeCommand &&
+      cmd.input.VolumeId === replacementId &&
+      !attached
+    ) {
+      t.effects.push('attach');
+      attached = replacementId;
+      t.copies[0]!.State = 'in-use';
+      t.copies[0]!.Attachments = [attach(replacementId)];
+    } else if (cmd instanceof CreateTagsCommand && cmd.input.Resources?.[0] === replacementId) {
+      t.effects.push('enroll');
+      const v = t.copies[0]!;
+      v.Tags = [...v.Tags!.filter((t) => t.Key !== 'StorageRole'), ...cmd.input.Tags!];
+    } else if (cmd instanceof RebootInstancesCommand && cmd.input.InstanceIds?.[0] === instanceId) {
+      t.effects.push('reboot');
+      rebooted = true;
+    } else if (cmd instanceof CreateSnapshotCommand || cmd instanceof LockSnapshotCommand) {
+      return disks.compute(example).send(cmd as CreateSnapshotCommand);
+    } else throw new Error('Unknown scoped API');
+    throw Object.assign(new Error('response dropped after effect'), { name: 'TimeoutError' });
+  });
+  vi.spyOn(starts, 'startPlan').mockResolvedValue({
+    revision: 'r0042',
+    graphDigest: hash('graph'),
+    routes: ['main'],
+    schema: hash('schema'),
+  });
+  vi.spyOn(commands, 'online').mockResolvedValue(true);
+  const stopped = { state: 'STOPPED' as const, slot: null, queuedJob: false, listeners: [] };
+  vi.spyOn(commands, 'inspect').mockImplementation(async () => ({
+    sampledAt: t.now(),
+    bootId: rebooted ? newBoot : bootId,
+    collector: {
+      ...stopped,
+      challenge: hash('challenge'),
+      graphDigest: hash('graph'),
+      routes: ['main'],
+      stagedRevision: 'r0042',
+    },
+    forwarder: stopped,
+    mount: !rebooted
+      ? null
+      : {
+          volumeId: replacementId,
+          volumeGeneration: 1,
+          filesystemUuid: '12345678-0123-4567-89ab-cdef01234444',
+          bootId: newBoot,
+          serial: replacementId.replace('-', ''),
+          device: '/dev/nvme2n1',
+          majorMinor: '259:2',
+          mode: 0o700,
+          uid: 981,
+          gid: 981,
+          mountId: 99,
+          writable: true,
+          creation: 'COMPLETE',
+          actionId: op,
+        },
+  }));
+  vi.spyOn(metrics, 'readDiskSeries').mockImplementation(async (_s, _w, d) => {
+    if (d.device?.startsWith('/dev/')) throw new Blocked('MISSING_DISK_SERIES');
+    return {
+      trigger: false,
+      reason: 'NONE',
+      severity: 'OK',
+      runway: null,
+      trend: 'unknown',
+      bytesPerSecond: 0,
+      latest: {
+        identity: 'fixture',
+        usedPercent: 1,
+        free: 510 * 2 ** 30,
+        total: 514 * 2 ** 30,
+        time: t.now(),
+      },
+    };
+  });
+  return { ...t, sessions };
+}
+
+it('replaces a grown WAL in delegated Standby exactly once, preserving performance and proof without starting any service', async () => {
+  const t = await replacementCase();
+  const outcome = await t.invoke();
+  expect(outcome, JSON.stringify([outcome, t.effects])).toMatchObject({
+    status: 'SUCCEEDED',
+    phase: 'NEW_EMPTY',
+    observedRevision: 'r0042',
+  });
+  expect(t.effects).toEqual(['detach', 'snapshot', 'lock', 'new', 'attach', 'enroll', 'reboot']);
+  expect(t.sessions).toEqual([
+    'replacement',
+    'replacement',
+    'replacement',
+    'replacement',
+    'replacement',
+    'enrollment',
+    'replacement',
+  ]);
+  expect(t.copies[0]).toMatchObject({ Size: 515, Iops: 9000, Throughput: 300 });
+  expect((await t.db.get(deployment(example.id, 'WAL#' + replacementId))).value).toMatchObject({
+    disposition: 'NEW_EMPTY',
+    mount: { creation: 'COMPLETE' },
+  });
+  expect((await t.db.get(deployment(example.id, 'ENROLL#' + instanceId))).value).toMatchObject({
+    phase: 'PREPARED',
+    previousBootId: bootId,
+    volumeId: replacementId,
+  });
+  expect(
+    (await t.db.get(deployment(example.id, 'SLOT#' + instanceId + '#collector'))).value,
+  ).toBeUndefined();
+}, 30000);
+
+it('retains an approved, locked predecessor under the stock Collector hold before launching a worker', async () => {
+  const t = await setup(request);
+  await t.proof();
+  await t.seed('WAL#' + volumeId, {
+    ...wal,
+    snapshotId,
+    lockExpiresAt: t.expires,
+    preservationId: protection,
+    writerFence: 'ORDERLY',
+  });
+  await t.seed('EXIT#' + instanceId + '#' + writer, {
+    startId: writer,
+    gateDigest: wal.gateDigest,
+    digest: hash('exit'),
+  });
+  t.send.mockImplementation(async (cmd) => {
+    if (cmd instanceof DescribeLockedSnapshotsCommand)
+      return {
+        Snapshots: [
+          {
+            SnapshotId: snapshotId,
+            OwnerId: example.account,
+            LockState: 'compliance',
+            LockExpiresOn: new Date(t.expires * 1000),
+          },
+        ],
+      };
+    if (cmd instanceof DescribeSnapshotsCommand)
+      return {
+        Snapshots: [
+          {
+            SnapshotId: snapshotId,
+            VolumeId: volumeId,
+            OwnerId: example.account,
+            VolumeSize: 515,
+            Encrypted: true,
+            State: 'completed',
+            KmsKeyId: 'kms',
+            Tags: [
+              { Key: 'DeploymentId', Value: example.id },
+              { Key: 'StorageRole', Value: 'snapshot' },
+              { Key: 'OperationId', Value: protection },
+              { Key: 'SourceVolumeId', Value: volumeId },
+            ],
+          },
+        ],
+      };
+    throw new Error('No mutation allowed');
+  });
+  expect(await t.invoke()).toMatchObject({
+    status: 'BLOCKED',
+    reasonCode: 'COLLECTOR_NOT_QUALIFIED',
+  });
+  expect(
+    t.send.mock.calls.every(
+      ([cmd]) =>
+        cmd instanceof DescribeSnapshotsCommand || cmd instanceof DescribeLockedSnapshotsCommand,
+    ),
+  ).toBe(true);
+}, 30000);
+
+async function crash() {
+  const t = await setup(request);
+  const { kind: _kind, ...approved } = proof;
+  await t.db.seed(recoveryApprovalKey(example.id, request.approvalId), {
+    ...approved,
+    writerFence: 'COMPUTE_STOPPED',
+  });
+  const open = {
+    volumeId,
+    owner: instanceId,
+    az,
+    uuid,
+    createdAt: 100,
+    attachedAt: 110,
+    startId: writer,
+    revision,
+    queueGeneration: 1,
+    mappingGeneration: 1,
+    disposition: 'OPEN',
+    parked: [],
+    mount: {
+      bootId,
+      volumeId,
+      filesystemUuid: uuid,
+      volumeGeneration: 1,
+      serial: volumeId.replace('-', ''),
+      device: '/dev/nvme1n1',
+      majorMinor: '259:1',
+      mountId: 7,
+      uid: 981,
+      gid: 981,
+      mode: 0o700,
+      writable: true,
+    },
+  };
+  await t.seed('WAL#' + volumeId, open);
+  const slot = { instanceId, startId: writer, state: 'RUNNING', unit: 'collector' };
+  await t.seed('SLOT#' + instanceId + '#collector', slot);
+  await t.seed('START#' + instanceId + '#' + writer, {
+    ...slot,
+    bootId,
+    volumeId,
+    revision,
+    filesystemUuid: uuid,
+    queueGeneration: 1,
+    routes: ['main', 'a'],
+    invocationId: 'a'.repeat(32),
+    processStart: '1234',
+  });
+  t.v.State = 'in-use';
+  t.v.Attachments = [
+    {
+      InstanceId: instanceId,
+      VolumeId: volumeId,
+      Device: '/dev/sdf',
+      State: 'attached',
+      DeleteOnTermination: false,
+    },
+  ];
+  vi.spyOn(drain, 'targets').mockResolvedValue(true);
+  vi.stubEnv('REPLACEMENT_ROLE_ARN', 'arn:aws:iam::111122223333:role/replacement');
+  sdkSend(STSClient.prototype).mockImplementation(async (cmd) => {
+    if (
+      !(cmd instanceof AssumeRoleCommand) ||
+      !cmd.input.Policy?.includes(volumeId) ||
+      !cmd.input.Policy.includes(instanceId)
+    )
+      throw new Error('Unscoped session');
+    return {
+      Credentials: { AccessKeyId: 'fixture', SecretAccessKey: 'fixture', SessionToken: 'fixture' },
+    };
+  });
+  sdkSend(EC2Client.prototype).mockImplementation(async (cmd) => {
+    if (
+      !(cmd instanceof DetachVolumeCommand) ||
+      cmd.input.Force ||
+      cmd.input.VolumeId !== volumeId ||
+      cmd.input.InstanceId !== instanceId
+    )
+      throw new Error('Wrong detachment');
+    t.effects.push('detach');
+    t.v.Attachments = [];
+    t.v.State = 'available';
+    throw new Error('lost detach response');
+  });
+  return { ...t, open };
+}
+
+it('fences a stopped writer before ordinary detachment and retains its crash image even when the binary is unqualified', async () => {
+  const t = await crash();
+  const result = await t.invoke();
+  expect(result).toMatchObject({ status: 'BLOCKED', reasonCode: 'COLLECTOR_NOT_QUALIFIED' });
+  expect(t.effects).toEqual(['detach', 'snapshot', 'lock']);
+  expect(
+    (await t.db.get(deployment(example.id, 'SLOT#' + instanceId + '#collector'))).value,
+  ).toBeUndefined();
+  expect(
+    (await t.db.get(deployment(example.id, 'START#' + instanceId + '#' + writer))).value,
+  ).toMatchObject({
+    state: 'STOPPED',
+    exitEvidence: 'COMPUTE_STOPPED',
+    fencedBy: t.ref.operationId,
+  });
+  expect((await t.db.get(deployment(example.id, 'WAL#' + volumeId))).value).toMatchObject({
+    disposition: 'RETAINED',
+    writerFence: 'COMPUTE_STOPPED',
+    snapshotId,
+    recoveryStatus: 'QUARANTINED',
+  });
+}, 30000);
+it.each([
+  'running',
+  'targets',
+  'competing-operation',
+  'slot',
+  'wrong-mount',
+  'delete-on-termination',
+])(
+  'leaves the source attached on uncertain writer evidence (%s)',
+  async (fault) => {
+    const t = await crash();
+    if (fault === 'running') t.behavior.ownerState = 'running';
+    if (fault === 'targets') vi.mocked(drain.targets).mockResolvedValue(false);
+    if (fault === 'competing-operation')
+      await t.seed('WAL#' + volumeId, { ...t.open, protectedBy: 'another-operation' });
+    if (fault === 'slot') await t.seed('SLOT#' + instanceId + '#collector', { startId: 'other' });
+    if (fault === 'wrong-mount')
+      await t.seed('WAL#' + volumeId, { ...t.open, mount: { ...t.open.mount, bootId: uuid } });
+    if (fault === 'delete-on-termination') t.v.Attachments![0]!.DeleteOnTermination = true;
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+    expect(t.v.State).toBe('in-use');
+    expect(t.effects).toEqual([]);
+  },
+  30000,
+);
