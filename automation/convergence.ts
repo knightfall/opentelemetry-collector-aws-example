@@ -30,7 +30,7 @@ import { protectedRecord, type Source } from './recovery-storage.js';
 import { grantKey, currentUnit, type GrantRecord } from './registry.js';
 import { releaseHealth } from './release-health.js';
 import type { Run } from './runtime.js';
-import { verifyOpen, walKey } from './shutdown.js';
+import { preservationReady, verifyOpen, walKey } from './shutdown.js';
 import { inspect } from './ssm.js';
 import type { StartPlan } from './start.js';
 import { required } from './store.js';
@@ -103,6 +103,7 @@ export async function verifyMember(
   plan: StartPlan,
   label: string,
   retiring: readonly import('../scripts/ubuntu/contract.js').Destination[] = [],
+  removal?: 'a' | 'b',
 ) {
   const id = member.id;
   const x = await inspect(w, id, role, label);
@@ -128,8 +129,10 @@ export async function verifyMember(
       'HOST_IDENTITY',
     );
     servingProcess(role, p, f, x, plan);
-    if (p.volumeId)
+    if (p.volumeId) {
       verifyOpen(p, (await required<WalRecord>(w.db, walKey(w.s.id, p.volumeId))).value, x);
+      if (removal) await preservationReady(w, p, x, removal, now);
+    } else requireEvidence(!removal || w.s.mode !== 'ebs', 'PRESERVATION_UNVERIFIED');
     if (role === 'ingress') requireEvidence(await targets(w.s, id, true), 'LISTENER_UNHEALTHY');
     return p;
   });
@@ -392,6 +395,7 @@ export async function convergence(
   desired: number,
   template: { id: string; version: number },
   minimum: number,
+  removal?: 'a' | 'b',
 ) {
   const fleet = await stableFleet(w, role);
   requireEvidence(
@@ -404,7 +408,7 @@ export async function convergence(
   const starts: object[] = [];
   for (const member of fleet.members) {
     await w.lock('HOST#' + member.id, label + '-' + member.id);
-    const p = await verifyMember(w, member, role, plan, label + '-' + member.id);
+    const p = await verifyMember(w, member, role, plan, label + '-' + member.id, [], removal);
     starts.push([p.instanceId, p.startId, p.bootId, p.revision, p.graphDigest, p.volumeId ?? null]);
     await w.unlock();
   }

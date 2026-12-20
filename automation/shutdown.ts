@@ -160,17 +160,13 @@ export function confirmProgress(
   );
 }
 
-// Only the independent journal can attest that outstanding calls remain
-// recoverable from persistent storage. This evidence never certifies exit.
-export async function protectPark(
+async function parkCoverage(
   w: Run,
   p: StartPermit,
   x: HostInspection,
-  gate: StopGate,
-  deadline: number,
-  previousThrough?: string,
-): Promise<StopGate | MovingCoverage> {
-  if (!gate.parked.length && !previousThrough) return gate;
+  gateDigest: string,
+  now: number,
+) {
   requireEvidence(p.volumeId && p.queueGeneration && x.drain, 'NO_QUEUE_IDENTITY');
   const query: CoverageRequest = {
     schemaVersion: 1,
@@ -182,17 +178,92 @@ export async function protectPark(
     queueGeneration: p.queueGeneration,
     startId: p.startId,
     sampledAt: x.sampledAt,
-    gateDigest: gate.gateDigest,
+    gateDigest,
   };
+  requireEvidence(x.sampledAt >= now - 15 && x.sampledAt <= now + 3, 'STALE_DRAIN');
+  const result = validateCoverage(query, await invokeControl(w.s, 'readJournal', query));
+  requireEvidence(
+    result.observedAt >= now - 15 && result.observedAt <= now + 5,
+    'PARK_COVERAGE_GAP',
+  );
+  return result;
+}
+
+// Serving traffic may still move between the two reads. Require complete,
+// durable dispatch coverage now. The later stop gate independently matches
+// the quiescent window and seals the writer before any disk is retired.
+export async function preservationReady(
+  w: Run,
+  p: StartPermit,
+  x: HostInspection,
+  route: 'a' | 'b',
+  now: number,
+) {
+  const d = x.drain;
+  const paths = new Set(
+    p.routes.flatMap((r) => ['logs', 'traces', 'metrics'].map((signal) => r + '/' + signal)),
+  );
+  requireEvidence(
+    w.s.mode === 'ebs' &&
+      p.routes.includes(route) &&
+      p.routes.includes('main') &&
+      x.admission &&
+      x.mount?.freeBytes &&
+      x.mount.freeBytes > 0 &&
+      d &&
+      d.uptime !== null &&
+      d.accepted !== null &&
+      d.refused !== null &&
+      d.queues.length === paths.size &&
+      d.queues.every(
+        (q) =>
+          paths.has(q.destination + '/' + q.signal) &&
+          q.inFlight !== null &&
+          q.failures !== null &&
+          q.pendingBytes !== null &&
+          q.capacityBytes !== null &&
+          q.pendingBytes >= 0 &&
+          q.pendingBytes < q.capacityBytes &&
+          (q.destination === route || q.pendingBytes < 0.85 * q.capacityBytes),
+      ) &&
+      new Set(d.queues.map((q) => q.destination + '/' + q.signal)).size === paths.size,
+    'PRESERVATION_UNVERIFIED',
+  );
+  const digest = hash(canonical(['preflight', p.instanceId, p.startId, p.revision, route, x]));
+  const coverage = await parkCoverage(w, p, x, digest, now);
+  requireEvidence(
+    coverage.queues.length === paths.size &&
+      coverage.queues.every((q) => {
+        const local = d.queues.find(
+          (row) => row.destination === q.route && row.signal === q.signal,
+        );
+        return (
+          local &&
+          BigInt(q.persistedItems) >= BigInt(q.dispatchedCalls) &&
+          (q.route !== route ||
+            (!local.inFlight && !local.pendingBytes) ||
+            BigInt(q.persistedItems) > 0n)
+        );
+      }),
+    'PARK_COVERAGE_GAP',
+  );
+}
+
+// Only the independent journal can attest that outstanding calls remain
+// recoverable from persistent storage. This evidence never certifies exit.
+export async function protectPark(
+  w: Run,
+  p: StartPermit,
+  x: HostInspection,
+  gate: StopGate,
+  deadline: number,
+  previousThrough?: string,
+): Promise<StopGate | MovingCoverage> {
+  if (!gate.parked.length && !previousThrough) return gate;
   const result = await w.read(
     'attest-parked-work',
     async (now) => {
-      requireEvidence(x.sampledAt >= now - 15, 'STALE_DRAIN');
-      const result = validateCoverage(query, await invokeControl(w.s, 'readJournal', query));
-      requireEvidence(
-        result.observedAt >= now - 15 && result.observedAt <= now + 5,
-        'PARK_COVERAGE_GAP',
-      );
+      const result = await parkCoverage(w, p, x, gate.gateDigest, now);
       requireEvidence(
         !previousThrough || BigInt(result.through) >= BigInt(previousThrough),
         'JOURNAL_REGRESSION',
@@ -206,7 +277,7 @@ export async function protectPark(
     observedAt: result.observedAt,
     digest: result.digest,
     through: result.through,
-    windowDigest: query.gateDigest,
+    windowDigest: gate.gateDigest,
   };
   return { ...gate, coverage: proof, gateDigest: hash(canonical(proof)) };
 }

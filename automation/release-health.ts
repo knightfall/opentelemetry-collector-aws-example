@@ -3,6 +3,9 @@ import { bounded, env, type Scope } from './aws.js';
 import { requireEvidence } from './contracts.js';
 import { gate } from './fences.js';
 import { monitor } from './metrics.js';
+import { approvedRemoval } from './release-clearance.js';
+import { proveRemoval, type Removal } from './release-evidence.js';
+import type { Rollout } from './registry.js';
 import type { Run } from './runtime.js';
 export function releaseAlarms(s: Scope, serving: boolean) {
   const common = [
@@ -26,17 +29,22 @@ export function releaseAlarms(s: Scope, serving: boolean) {
       'ListenerCapacity4317',
       'ListenerCapacity4318',
     );
-  if (s.mode === 'msk') common.push('BrokerObservation', 'OfflinePartitions');
+  if (s.mode === 'msk')
+    common.push(
+      'BrokerObservation',
+      'OfflinePartitions',
+      ...(serving ? ['BrokerRetentionAtRisk', 'BrokerRetentionUnknown'] : []),
+    );
   else
     common.push(
       'JournalGaps',
       'BlockedRecoveries',
       'Queues85',
-      ...(serving ? ['QueueCoverage'] : []),
+      ...(serving ? ['QueueCoverage', 'WalAlarmGaps', 'WalGrowthStalled', 'WalLockExpiring'] : []),
     );
   return common.map((name) => 'otel-' + s.id + '-' + name);
 }
-export function proveAlarms(s: Scope, alarms: MetricAlarm[], expected: string[], topic: string) {
+function inventory(s: Scope, alarms: MetricAlarm[], expected: string[], topic: string) {
   const prefix = 'arn:' + s.partition + ':cloudwatch:' + s.region + ':' + s.account + ':alarm:';
   requireEvidence(
     expected.length > 0 &&
@@ -54,23 +62,40 @@ export function proveAlarms(s: Scope, alarms: MetricAlarm[], expected: string[],
       ),
     'RELEASE_ALARMS_UNKNOWN',
   );
+}
+export function proveAlarms(s: Scope, alarms: MetricAlarm[], expected: string[], topic: string) {
+  inventory(s, alarms, expected, topic);
   requireEvidence(
     alarms.every((a) => a.StateValue === 'OK'),
     'RELEASE_ALARM',
   );
 }
-export async function healthy(s: Scope, serving: boolean) {
+async function readAlarms(s: Scope, serving: boolean) {
   const AlarmNames = releaseAlarms(s, serving);
   const alarms = await monitor(s).send(
     new DescribeAlarmsCommand({ AlarmNames, AlarmTypes: ['MetricAlarm'] }),
     bounded(),
   );
   requireEvidence(!alarms.NextToken && alarms.MetricAlarms, 'ALARMS_INCOMPLETE');
-  proveAlarms(s, alarms.MetricAlarms, AlarmNames, env('ALARM_TOPIC_ARN'));
+  inventory(s, alarms.MetricAlarms, AlarmNames, env('ALARM_TOPIC_ARN'));
+  return alarms.MetricAlarms.filter((a) => a.StateValue !== 'OK');
 }
-export async function releaseHealth(w: Run, serving = true) {
-  await w.read('check-release-alarms', async () => {
-    await Promise.all([healthy(w.s, serving), gate(w)]);
-    return true;
+export async function healthy(s: Scope, serving: boolean) {
+  requireEvidence(!(await readAlarms(s, serving)).length, 'RELEASE_ALARM');
+}
+export async function releaseHealth(
+  w: Run,
+  serving = true,
+  proposed?: Rollout,
+): Promise<Removal['route'] | void> {
+  const retiring = await w.read('check-release-alarms', async (now) => {
+    const [active, p] = await Promise.all([
+      readAlarms(w.s, serving),
+      proposed ?? gate(w).then(({ p }) => p),
+    ]);
+    if (!active.length) return null;
+    requireEvidence(serving, 'RELEASE_ALARM');
+    return proveRemoval(w.s, active, await approvedRemoval(w, p, now), now);
   });
+  if (retiring) return retiring;
 }

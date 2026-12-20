@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { arrangeCapacity, checkReservation, saveReservation } from './capacity.js';
 import { Blocked, canonical, hash, operation, requireEvidence, type Role } from './contracts.js';
-import { convergence } from './convergence.js';
+import { convergence, verifyMember } from './convergence.js';
 import { approvedTemplate, type Deployment } from './deployment-state.js';
 import { advance, sealed, withRole } from './fences.js';
 import {
@@ -32,6 +32,7 @@ export async function inspectFleets(
   release: Release,
   label: string,
   emptyMinimum = false,
+  retiring?: 'a' | 'b',
 ) {
   const results: string[] = [];
   for (const f of d.fleets) {
@@ -47,10 +48,17 @@ export async function inspectFleets(
         f.desired || config.desired,
         approvedTemplate(release, role),
         emptyMinimum ? 0 : config.min,
+        retiring,
       ),
     );
   }
-  if (w.s.mode === 'msk') await proveDelivery(w, release.eligible);
+  // Membership and committed-offset bounds remain mandatory even when a
+  // corroborated retiring route cannot advance. Withdrawal proves closure.
+  if (w.s.mode === 'msk')
+    await proveDelivery(
+      w,
+      release.eligible.filter((r) => r !== retiring),
+    );
   return hash(canonical(results));
 }
 async function reserveSpares(
@@ -142,7 +150,12 @@ async function switched(w: Run, f: FleetState, workId: string, revision: string)
     return ids;
   });
 }
-export async function reserveReturn(w: Run, d: Deployment, state: ForwardState) {
+export async function reserveReturn(
+  w: Run,
+  d: Deployment,
+  state: ForwardState,
+  retiring?: 'a' | 'b',
+) {
   const { current, candidate } = d.target;
   requireEvidence(
     current && candidate.rollbackRevision === current.candidate.revision,
@@ -161,6 +174,7 @@ export async function reserveReturn(w: Run, d: Deployment, state: ForwardState) 
         f.desired,
         approvedTemplate(candidate, f.role),
         f.min,
+        retiring,
       );
       if (d.request.strategy === 'ssm') await reserveSpares(w, view, candidate, to, true);
       else await saveReservation(w, baseReservation(view, from, to, w.at), true);
@@ -169,6 +183,15 @@ export async function reserveReturn(w: Run, d: Deployment, state: ForwardState) 
       checkReservation(old, view);
       const changed =
         state.partial?.role === f.role ? await switched(w, f, state.partial.workId, from) : [];
+      if (retiring && changed.length && w.s.mode === 'ebs') {
+        const plan = await planFor(w, candidate, f.role);
+        for (const member of f.members.slice(0, changed.length)) {
+          const label = 'before-reverse-' + member.id;
+          await w.lock('HOST#' + member.id, label);
+          await verifyMember(w, member, f.role, plan, label, [], retiring);
+          await w.unlock();
+        }
+      }
       await saveReservation(w, { ...old, previous: from, revision: to, changed }, true);
     } else requireEvidence(isDeepStrictEqual(view, f), 'UNEXPECTED_REPLACEMENT');
   }

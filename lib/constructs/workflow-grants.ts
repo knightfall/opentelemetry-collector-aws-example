@@ -285,7 +285,7 @@ export function handlerRole(scope: Stack, props: Environment, store: Storage, ha
       grants.invoke([
         'refreshCollectors',
         'updateCollectors',
-        ...(props.egress ? ['initializeOffsets', 'observeKafka'] : []),
+        ...(props.egress ? ['initializeOffsets', 'observeKafka'] : ['readJournal']),
       ]);
       inspectExecutions(grants, ['refreshCollectors', 'updateCollectors']);
       documentsFor(grants, ['inspect'], fleets);
