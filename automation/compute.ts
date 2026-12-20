@@ -161,3 +161,29 @@ export function exactAttachment(v: Volume, node: InstanceView, keyArn: string) {
     isDeepStrictEqual(a.Device, '/dev/sdf'),
   );
 }
+
+// Terminated machines may have lost their root-device mappings. Require a
+// positive state and immutable ownership tags even after membership disappears.
+export async function confirmedMachine(
+  s: Scope,
+  id: string,
+  role: Role,
+  state: 'running' | 'terminated',
+) {
+  const page = await compute(s).send(
+    new DescribeInstancesCommand({ InstanceIds: [id] }),
+    bounded(),
+  );
+  const reservation = page.Reservations?.[0],
+    node = reservation?.Instances?.[0];
+  return (
+    !page.NextToken &&
+    page.Reservations?.length === 1 &&
+    reservation?.OwnerId === s.account &&
+    reservation.Instances?.length === 1 &&
+    node?.InstanceId === id &&
+    node.State?.Name === state &&
+    tag(node.Tags, 'DeploymentId') === s.id &&
+    tag(node.Tags, 'Fleet') === role
+  );
+}

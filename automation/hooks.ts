@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { invokeControl, type Scope } from './aws.js';
 import {
+  Blocked,
   deployment,
   identifier,
   instanceId,
@@ -8,6 +9,7 @@ import {
   requireEvidence,
   type Role,
 } from './contracts.js';
+import { active } from './leases.js';
 import type { Run } from './runtime.js';
 import { put, required } from './store.js';
 
@@ -19,7 +21,7 @@ const selector = operationSchema
 export const discoverRequest = selector.extend({ kind: z.literal('discover') });
 export const actionRequest = operationSchema
   .pick({ deploymentId: true })
-  .extend({ kind: z.enum(['heartbeat', 'complete']), attemptId: identifier });
+  .extend({ kind: z.enum(['heartbeat', 'complete', 'reconcile']), attemptId: identifier });
 export type HookSelector = z.infer<typeof selector>;
 export type WatchInventory = { ids: string[]; observedAt: number; states?: Record<string, string> };
 export type Hook = HookSelector & {
@@ -182,24 +184,93 @@ export async function completeHook(w: Run, gate: Decision['gate'], digest: strin
     );
     if (pending.value) {
       requireEvidence(
-        pending.value.digest === digest && pending.value.decision === decision.decision,
+        pending.value.digest === digest &&
+          pending.value.gate === gate &&
+          pending.value.decision === decision.decision &&
+          pending.value.attemptId === attemptId &&
+          pending.value.instanceId === instance,
         'HOOK_CONFLICT',
       );
       return [];
     }
     return [{ before: h }, put(pending, decision)];
   });
-  await w.write('complete-hook', async () => {
-    const result = await invokeControl(w.s, 'hook', {
-      kind: 'complete',
-      deploymentId: w.s.id,
-      attemptId,
-    });
-    requireEvidence(
-      result && typeof result === 'object' && 'accepted' in result && result.accepted === true,
-      'HOOK_UNKNOWN',
-    );
-    return true;
-  });
+  // Once the decision is durable this worker can only reconcile that exact
+  // attempt. A heartbeat against an already accepted action would also fail.
   w.hookSettled();
+  try {
+    await w.write('complete-hook', async () => {
+      const result = await invokeControl(w.s, 'hook', {
+        kind: 'complete',
+        deploymentId: w.s.id,
+        attemptId,
+      });
+      requireEvidence(
+        result && typeof result === 'object' && 'accepted' in result && result.accepted === true,
+        'HOOK_UNKNOWN',
+      );
+      return true;
+    });
+  } catch (original) {
+    if (!(original instanceof Blocked)) throw original;
+    try {
+      for (let pass = 0; pass < 4; pass++) {
+        const state = await w.read('reconcile-hook', async (now) => {
+          await active(w.db, w.ref, now);
+          const { value: d } = await required<Decision>(w.db, decisionKey(w.s, attemptId));
+          requireEvidence(
+            d.digest === digest &&
+              d.gate === gate &&
+              d.attemptId === attemptId &&
+              d.instanceId === instance &&
+              d.decision === (gate === 'PRESERVE' ? 'ABANDON' : 'CONTINUE'),
+            'HOOK_CONFLICT',
+          );
+          let { value: h } = await required<Hook>(w.db, key);
+          if (h.phase === 'COMPLETING' && h.attemptId === attemptId && h.decision === d.decision) {
+            await invokeControl(w.s, 'hook', {
+              kind: 'reconcile',
+              deploymentId: w.s.id,
+              attemptId,
+            });
+            h = (await required<Hook>(w.db, key)).value;
+          }
+          requireEvidence(
+            h.attemptId === attemptId &&
+              h.instanceId === instance &&
+              h.role === input.role &&
+              h.decision === d.decision &&
+              h.completingAt &&
+              h.completingAt >= d.at,
+            'HOOK_UNCONFIRMED',
+          );
+          if (h.phase === 'COMPLETING') return 'waiting';
+          requireEvidence(
+            h.phase === (d.decision === 'CONTINUE' ? 'ACKNOWLEDGED' : 'ABANDONED') &&
+              h.completedAt &&
+              h.completedAt >= h.completingAt &&
+              h.completedAt - h.completingAt <= 30,
+            'HOOK_UNCONFIRMED',
+          );
+          decisionAllowed(h, d, h.completedAt);
+          return 'confirmed';
+        });
+        if (state === 'confirmed') return;
+        if (pass < 3) await w.wait(5);
+      }
+    } catch (error) {
+      if (!(error instanceof Blocked)) throw error;
+    }
+    throw original;
+  }
+}
+
+export async function preserveHook(w: Run, digest: string) {
+  try {
+    await completeHook(w, 'PRESERVE', digest);
+  } catch (error) {
+    // Keep the worker's original failure. A missing ABANDON acknowledgement
+    // remains visible to the watchdog and the configured hook default is ABANDON.
+    if (!(error instanceof Blocked)) throw error;
+  }
 }

@@ -19,6 +19,7 @@ import {
   StartInstanceRefreshCommand,
   type InstanceRefresh,
 } from '@aws-sdk/client-auto-scaling';
+import { EC2Client } from '@aws-sdk/client-ec2';
 import { documents } from '../../scripts/ssm/documents.js';
 import * as admission from '../../automation/admission.js';
 import * as aws from '../../automation/aws.js';
@@ -27,7 +28,13 @@ import * as fleets from '../../automation/fleet-state.js';
 import { command } from '../../automation/ssm.js';
 import { refreshRequest, startRefresh } from '../../automation/refresh-native.js';
 import { handler as hook } from '../../automation/hook.js';
-import { decisionKey, hookKey, hookNames, initialHook } from '../../automation/hooks.js';
+import {
+  completeHook,
+  decisionKey,
+  hookKey,
+  hookNames,
+  initialHook,
+} from '../../automation/hooks.js';
 import { effectKinds } from '../../automation/effect-kinds.js';
 import { deployment, operationKey, workKey } from '../../automation/contracts.js';
 import { actionKey } from '../../automation/intents.js';
@@ -399,5 +406,88 @@ it.each(['early', 'applied'] as const)(
       completingAt: expect.any(Number),
       decision: 'CONTINUE',
     });
+    const reconcile = () =>
+      hook(
+        { deploymentId: example.id, kind: 'reconcile', attemptId },
+        { invokedFunctionArn: 'fixture' },
+      );
+    expect(await reconcile()).toMatchObject({ accepted: false });
+    if (point === 'applied') {
+      const g = await admission.group(example, selector.role);
+      vi.mocked(admission.group).mockResolvedValue({ ...g, Instances: [] });
+      promiseCommands(AutoScalingClient.prototype).mockResolvedValue({ AutoScalingInstances: [] });
+      const machine = (state: string) => ({
+        Reservations: [
+          {
+            OwnerId: example.account,
+            Instances: [
+              {
+                InstanceId: instanceId,
+                State: { Name: state },
+                Tags: [
+                  { Key: 'DeploymentId', Value: example.id },
+                  { Key: 'Fleet', Value: selector.role },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      promiseCommands(EC2Client.prototype)
+        .mockResolvedValueOnce(machine('running'))
+        .mockResolvedValueOnce(machine('terminated'));
+      expect(await reconcile()).toMatchObject({ accepted: false });
+      expect(await reconcile()).toMatchObject({ accepted: true });
+      expect((await db.get(hookKey(selector))).value).toMatchObject({
+        phase: 'ACKNOWLEDGED',
+        decision: 'CONTINUE',
+      });
+    }
+    expect(issued).toBe(1);
+  },
+);
+
+it.each(['before', 'accepted'] as const)(
+  'reconciles a launch decision without reissuing it (%s)',
+  async (point) => {
+    const hookAttempt = 'test-operation';
+    const t = await harness(
+      'refreshCollectors',
+      { kind: 'launch', instanceId, role: 'ingress', hookAttempt },
+      async (w) => {
+        await completeHook(w, 'LOCAL_READY', 'a'.repeat(64));
+        return w.success('COMPLETED');
+      },
+    );
+    const selector = {
+      deploymentId: example.id,
+      instanceId,
+      role: 'ingress' as const,
+      transition: 'launch' as const,
+    };
+    const h = initialHook(selector, hookAttempt, t.now());
+    await t.db.seed(hookKey(selector), h);
+    let calls = 0;
+    vi.spyOn(aws, 'invokeControl').mockImplementation(async (_s, name, request) => {
+      if (name === 'hook' && 'kind' in request && request.kind === 'complete') {
+        calls++;
+        if (point === 'accepted')
+          await t.db.seed(hookKey(selector), {
+            ...h,
+            decision: 'CONTINUE',
+            phase: 'ACKNOWLEDGED',
+            completingAt: t.now(),
+            completedAt: t.now(),
+          });
+        throw lost();
+      }
+      return { accepted: true };
+    });
+    expect(await t.invoke()).toMatchObject(
+      point === 'accepted'
+        ? { status: 'SUCCEEDED' }
+        : { status: 'BLOCKED', reasonCode: 'MUTATION_UNCERTAIN' },
+    );
+    expect(calls).toBe(1);
   },
 );

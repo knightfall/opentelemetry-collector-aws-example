@@ -203,10 +203,18 @@ async function reconcileHook(
       requireEvidence(ready(response), 'HEARTBEAT_UNKNOWN');
     }
   } else if (h.phase === 'COMPLETING') {
-    // A lost response remains uncertain. Never infer an acknowledgement from fleet size.
+    // The sealed handler may still be recording an acknowledgement. Permit
+    // plausible progress briefly without granting successful departure credit.
+    const advancing =
+      h.decision === 'CONTINUE' &&
+      (launch
+        ? state === 'Pending:Proceed' || state === 'InService'
+        : state === 'Terminating:Proceed' ||
+          state === 'Terminating' ||
+          (!state && !view.members.has(id) && view.machines.get(id) === 'terminated'));
     requireEvidence(
       now < h.deadline &&
-        waited &&
+        (waited || advancing) &&
         h.completingAt &&
         h.completingAt >= h.lastHeartbeat &&
         h.completingAt <= now &&

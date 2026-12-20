@@ -6,7 +6,7 @@ import * as aws from '../../automation/aws.js';
 import * as commands from '../../automation/ssm.js';
 import * as health from '../../automation/drain.js';
 import { drain } from '../../automation/drainCollector.js';
-import { deployment } from '../../automation/contracts.js';
+import { Blocked, deployment } from '../../automation/contracts.js';
 import { initialHook } from '../../automation/hooks.js';
 import { harness } from './harness.js';
 
@@ -455,4 +455,40 @@ it.each(['park', 'uncovered', 'completed', 'regressed'] as const)(
     }
   },
   30000,
+);
+
+it.each(['before', 'accepted', 'contradiction'] as const)(
+  'preserves the original decision after a lost completion reply (%s)',
+  async (point) => {
+    const t = await setup();
+    const invoke = vi.mocked(aws.invokeControl).getMockImplementation()!;
+    const key = deployment(t.s.id, 'HOOK#' + instanceId + '#terminate');
+    let issued = 0;
+    vi.mocked(aws.invokeControl).mockImplementation(async (s, name, request) => {
+      if (name === 'hook' && 'kind' in request && request.kind === 'complete') {
+        issued++;
+        if (point !== 'before') {
+          const h = await t.db.get(key);
+          await t.db.seed(key, {
+            ...(h.value as object),
+            completingAt: t.now(),
+            completedAt: t.now(),
+            decision: point === 'accepted' ? 'CONTINUE' : 'ABANDON',
+            phase: point === 'accepted' ? 'ACKNOWLEDGED' : 'ABANDONED',
+          });
+        }
+        throw new Blocked('HOOK_UNKNOWN');
+      }
+      return invoke(s, name, request);
+    });
+    expect(await t.invoke()).toMatchObject(
+      point === 'accepted'
+        ? { status: 'SUCCEEDED' }
+        : { status: 'BLOCKED', reasonCode: 'HOOK_UNKNOWN' },
+    );
+    expect(issued).toBe(1);
+    expect(
+      (await t.db.get(deployment(t.s.id, 'HOOK_DECISION#test-operation'))).value,
+    ).toMatchObject({ decision: 'CONTINUE', gate: 'DRAINED' });
+  },
 );
