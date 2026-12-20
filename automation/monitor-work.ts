@@ -40,7 +40,7 @@ import {
   type Store,
 } from './store.js';
 import { approval } from './monitor-recovery.js';
-import { blockKey, fence, visit } from './monitor-guard.js';
+import { blockKey, fence, observationSeconds, visit } from './monitor-guard.js';
 
 export type WorkServices = {
   dispatch: Dispatch;
@@ -66,7 +66,6 @@ export const enabledWorkflows = (s: Scope): Workflow[] => [
 ];
 const reviewKey = (w: WorkRow) => operation(w, 'STATUS#' + w.workId + '#' + w.attempt);
 type StatusWindow = { executionArn: string; since?: number };
-const observationSeconds = 120;
 
 // A service read is independent of a committed worker result. Record the
 // first missed read under its own key so retries cannot manufacture progress

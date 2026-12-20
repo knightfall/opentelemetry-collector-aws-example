@@ -7,6 +7,7 @@ export const sweep = operationSchema
   .pick({ deploymentId: true })
   .extend({ kind: z.literal('sweep') });
 export const blockKey = (id: string) => deployment(id, 'BLOCK');
+export const observationSeconds = 120;
 export type Incident = {
   reasonCode: string;
   at: number;

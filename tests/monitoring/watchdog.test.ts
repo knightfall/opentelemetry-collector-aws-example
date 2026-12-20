@@ -103,6 +103,155 @@ it('fences a retained member outside desired capacity after a native refresh rep
   expect(suspensions).toEqual(['ingress']);
   expect((await db.get(key('BLOCK'))).value).toMatchObject({ reasonCode: 'RETAINED_INSTANCE' });
 });
+const throttle = async () => {
+  throw Object.assign(new Error('synthetic'), { name: 'TooManyRequestsException' });
+};
+async function launched(deadline?: number) {
+  const state = fixture();
+  const { ingress, db, dispatch } = state;
+  ingress.states.set(id, 'InService');
+  ingress.machines.set(id, 'running');
+  ingress.members.add(id);
+  ingress.refreshing = true;
+  const hook: Hook = {
+    ...initialHook({ ...selector, transition: 'launch' }, 'attempt', 900),
+    phase: 'ACKNOWLEDGED',
+    decision: 'CONTINUE',
+    lastHeartbeat: 970,
+    completedAt: 993,
+  };
+  await db.seed(hookKey(hook), hook);
+  await db.seed(decisionKey(s, hook.attemptId), {
+    instanceId: id,
+    attemptId: hook.attemptId,
+    decision: 'CONTINUE',
+    gate: 'LOCAL_READY',
+    digest: hash('local'),
+    at: 992,
+  });
+  await db.seed(key('PENDING'), { grantGeneration: 4, grantsState: 'OPEN' });
+  const ref = reference(op(hook.attemptId));
+  await accept(
+    dispatch,
+    ref,
+    'refreshCollectors',
+    { kind: 'launch', instanceId: id, role: 'ingress', hookAttempt: hook.attemptId },
+    900,
+    undefined,
+    deadline,
+  );
+  await complete(db, hook.attemptId);
+  return { ...state, hook, worker: await db.get<WorkRow>(workKey(ref)) };
+}
+
+it('keeps a completed launch unverified through one status throttle without fencing admission', async () => {
+  const { db, aws, hook, worker, suspensions } = await launched();
+  aws.status = throttle;
+  const missed = await watch(s, db, aws, 1000);
+  expect(missed.HookIncidents).toBe(0);
+  expect(missed).toMatchObject({ RetentionCheckSuccess: 0 });
+  expect((await db.get(hookKey(hook))).value).toEqual(hook);
+  expect(await db.get(worker.key)).toEqual(worker);
+  aws.status = async () => 'SUCCEEDED';
+  expect(await watch(s, db, aws, 1060)).toMatchObject({
+    HookIncidents: 0,
+    RetentionCheckSuccess: 1,
+  });
+  expect((await db.get(hookKey(hook))).value).toMatchObject({ verified: true });
+  expect((await db.get(key('BLOCK'))).value).toBeUndefined();
+  expect((await db.get(key('PENDING'))).value).toEqual({ grantGeneration: 4, grantsState: 'OPEN' });
+  expect(suspensions).toEqual([]);
+});
+
+it.each(['window', 'work', 'hook'] as const)(
+  'bounds missed hook status reads by the original %s without extending worker progress',
+  async (limit) => {
+    const { db, aws, hook, worker, suspensions } = await launched(
+      limit === 'work' ? 1010 : undefined,
+    );
+    if (limit === 'hook') await db.seed(hookKey(hook), { ...hook, deadline: 1010 });
+    const end = limit === 'window' ? 1120 : 1010;
+    aws.status = throttle;
+    for (const at of [1000, end - 1, end]) {
+      expect((await watch(s, db, aws, at)).HookIncidents).toBe(at === end ? 1 : 0);
+      expect(await db.get(worker.key)).toEqual(worker);
+    }
+    expect((await db.get(key('BLOCK'))).value).toMatchObject({
+      reasonCode: 'HOOK_OBSERVATION_UNKNOWN',
+      at: end,
+    });
+    expect((await db.get(key('PENDING'))).value).toMatchObject({
+      grantGeneration: 5,
+      grantsState: 'BLOCKED',
+    });
+    expect(suspensions).toEqual(['ingress']);
+    expect((await db.get<Hook>(hookKey(hook))).value?.verified).toBeUndefined();
+  },
+);
+it('ends the hook status streak on a positive read and discards a late throttle after verification', async () => {
+  const { db, aws, hook } = await launched();
+  aws.status = throttle;
+  await watch(s, db, aws, 1000);
+  aws.status = async () => 'RUNNING';
+  await watch(s, db, aws, 1060);
+  aws.status = throttle;
+  await watch(s, db, aws, 1121);
+  expect((await db.get(key('BLOCK'))).value).toBeUndefined();
+  aws.status = async () => {
+    await watch(s, db, { ...aws, status: async () => 'SUCCEEDED' }, 1241);
+    return throttle();
+  };
+  expect((await watch(s, db, aws, 1241)).HookIncidents).toBe(0);
+  expect((await db.get(hookKey(hook))).value).toMatchObject({ verified: true });
+  expect((await db.get(key('BLOCK'))).value).toBeUndefined();
+});
+
+it.each(['identity', 'failure', 'denied', 'blocked-worker', 'decision'] as const)(
+  'immediately fences a confirmed %s during a pending hook status read',
+  async (fault) => {
+    const { db, aws, hook, worker } = await launched();
+    aws.status = throttle;
+    expect((await watch(s, db, aws, 1000)).HookIncidents).toBe(0);
+    if (fault === 'identity')
+      await db.seed(worker.key, {
+        ...worker.value,
+        executionArn: worker.value!.executionArn + '-other',
+      });
+    if (fault === 'failure') aws.status = async () => 'FAILED';
+    if (fault === 'denied')
+      aws.status = async () => {
+        throw Object.assign(new Error('synthetic'), { name: 'AccessDeniedException' });
+      };
+    if (fault === 'blocked-worker') await complete(db, hook.attemptId, 'BLOCKED');
+    if (fault === 'decision')
+      await db.seed(decisionKey(s, hook.attemptId), {
+        attemptId: 'wrong',
+        instanceId: id,
+        decision: 'CONTINUE',
+      });
+    expect((await watch(s, db, aws, 1001)).HookIncidents).toBe(1);
+    expect((await db.get(key('PENDING'))).value).toMatchObject({ grantsState: 'BLOCKED' });
+  },
+);
+
+it('keeps due heartbeats independent of a transient execution read and fences a missed heartbeat', async () => {
+  const { db, dispatch, aws, ingress, actions } = fixture();
+  ingress.states.set(id, 'Terminating:Wait');
+  await db.seed(hookKey(h), h);
+  await accept(
+    dispatch,
+    op('attempt'),
+    'drainCollector',
+    { kind: 'drain', instanceId: id, role: 'ingress', parked: [], hookAttempt: 'attempt' },
+    900,
+  );
+  aws.status = throttle;
+  expect((await watch(s, db, aws, 930)).HookIncidents).toBe(0);
+  expect(actions).toEqual([{ kind: 'heartbeat', attemptId: 'attempt', deploymentId: s.id }]);
+  expect((await watch(s, db, aws, 961)).HookIncidents).toBe(1);
+  expect((await db.get(key('BLOCK'))).value).toMatchObject({ reasonCode: 'HOOK_UNSAFE' });
+});
+
 it('does not clear a prior block or claim success when suspension readback fails', async () => {
   const { db, aws, ingress } = fixture();
   ingress.refreshing = true;

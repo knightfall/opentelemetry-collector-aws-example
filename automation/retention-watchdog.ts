@@ -40,9 +40,15 @@ import {
 import { emit } from './metrics.js';
 import { blockKey, fence, sweep, visit, type Incident } from './monitor-guard.js';
 import { watchServices, type FleetView, type WatchServices } from './monitor-fleet.js';
+import { hookStatus } from './monitor-hook-status.js';
 import { check, put, required, type Change, type Present, type Store } from './store.js';
 
-type Report = { RetainedHosts: number; HeartbeatAgeSeconds: number; HookIncidents: number };
+type Report = {
+  RetainedHosts: number;
+  HeartbeatAgeSeconds: number;
+  HookIncidents: number;
+  RetentionCheckSuccess: number;
+};
 const hex = (v?: string) => /^[0-9a-f]{64}$/.test(v ?? '');
 const ready = (status: unknown) =>
   !!status && typeof status === 'object' && 'accepted' in status && status.accepted === true;
@@ -265,7 +271,12 @@ async function reconcileHook(
     }
   }
   requireEvidence(matchesExecution(w, executionArn), 'HOOK_WORKER_IDENTITY');
-  const status = await aws.status(executionArn, w);
+  const status = await hookStatus(s, db, aws, row, op, worker, executionArn, now);
+  if (typeof status !== 'string') {
+    report.RetentionCheckSuccess = 0;
+    if (status.fenced) report.HookIncidents++;
+    return;
+  }
   if (status === 'RUNNING') {
     requireEvidence(
       (op.value.phase === 'RUNNING' || op.value.phase === 'SUCCEEDED') &&
@@ -446,7 +457,12 @@ async function monitorRole(
 }
 
 export async function watch(s: Scope, db: Store, aws: WatchServices, now: number) {
-  const report: Report = { RetainedHosts: 0, HeartbeatAgeSeconds: 0, HookIncidents: 0 };
+  const report: Report = {
+    RetainedHosts: 0,
+    HeartbeatAgeSeconds: 0,
+    HookIncidents: 0,
+    RetentionCheckSuccess: 1,
+  };
   const hooks = await db.list<Hook>(deployment(s.id, '').pk, 'HOOK#', 4096);
   requireEvidence(
     hooks.every((h) => roles(s).includes(h.value.role)),
@@ -475,7 +491,7 @@ export function handler(event: unknown, context: LambdaIdentity) {
       const report = await stepBudget.run(Date.now() + 50000, () =>
         watch(s, db, watchServices(s), clock()),
       );
-      await emit(s, { ...report, RetentionCheckSuccess: 1 });
+      await emit(s, report);
       return report;
     } catch {
       await Promise.allSettled([
