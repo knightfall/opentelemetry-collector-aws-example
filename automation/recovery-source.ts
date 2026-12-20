@@ -231,10 +231,15 @@ async function verifiedExit(w: Run, s: WalRecord, p: StartPermit, now: number) {
     ...(await closedSlots(w, s.owner)),
   ];
 }
-async function closeCrashSlots(w: Run, s: WalRecord, writer: StartPermit) {
+async function closeCrashSlots(w: Run, s: WalRecord, writer: StartPermit, retired = false) {
   const changes: Change[] = [];
   for (const unit of ['collector', 'forwarder'] as const) {
     const slot = await w.db.get<Slot>(slotKey(w.s.id, s.owner, unit));
+    if (retired && unit === 'collector') {
+      requireEvidence(!slot.value && writer.state === 'STOPPED', 'ACTIVE_SLOT');
+      changes.push(check(slot));
+      continue;
+    }
     if (!slot.value) {
       requireEvidence(unit === 'forwarder', 'MISSING_WRITER_SLOT');
       changes.push(check(slot));
@@ -242,6 +247,27 @@ async function closeCrashSlots(w: Run, s: WalRecord, writer: StartPermit) {
     }
     const start = await required<StartPermit>(w.db, startKey(w.s.id, s.owner, slot.value.startId));
     const p = start.value;
+    if (retired) {
+      // The writer has already exited. Only retire the forwarder that was
+      // registered with this writer on the same boot and queue generation.
+      const enrolled = await required<Enrollment>(w.db, enrollKey(w.s.id, s.owner));
+      const e = enrolled.value;
+      requireEvidence(
+        e.phase === 'REGISTERED' &&
+          e.role === 'ebs-ingress' &&
+          e.instanceId === s.owner &&
+          e.bootId === writer.bootId &&
+          e.volumeId === s.volumeId &&
+          e.revision === s.revision &&
+          e.starts?.collector === writer.startId &&
+          e.starts.forwarder === p.startId &&
+          p.startId !== writer.startId &&
+          p.queueGeneration === s.queueGeneration &&
+          !p.recoveryGeneration,
+        'FOREIGN_FORWARDER',
+      );
+      changes.push(check(enrolled));
+    }
     requireEvidence(
       p.instanceId === s.owner &&
         p.unit === unit &&
@@ -412,8 +438,16 @@ export async function prepareSource(
       'RELEASE_MISMATCH',
     );
     const attached = v.State === 'in-use';
+    const attachment = v.Attachments?.[0];
     requireEvidence(
-      (attached && (crash || i.kind === 'replace-standby')) ||
+      (attached &&
+        (crash || i.kind === 'replace-standby') &&
+        v.Attachments?.length === 1 &&
+        attachment?.VolumeId === s.volumeId &&
+        attachment.InstanceId === s.owner &&
+        attachment.Device === '/dev/sdf' &&
+        attachment.DeleteOnTermination === false &&
+        attachment.State === 'attached') ||
         (!attached &&
           i.kind !== 'replace-standby' &&
           v.State === 'available' &&
@@ -491,6 +525,14 @@ export async function prepareSource(
       );
       changes.push(check(writer));
     } else if (crash) {
+      const unmounted =
+        preservation &&
+        before.disposition === 'PARKED' &&
+        !before.mount &&
+        before.unmountedAt &&
+        before.lastDispositionAt &&
+        before.unmountedAt >= before.lastDispositionAt &&
+        before.unmountedAt <= now;
       requireEvidence(
         ((before.disposition === 'OPEN' && !before.protectedBy) ||
           (preservation &&
@@ -498,20 +540,27 @@ export async function prepareSource(
             before.protectedBy &&
             p.state === 'STOPPED' &&
             before.parked.length &&
-            !before.unmountedAt &&
             hex(before.gateDigest) &&
             before.journalDigest === review?.evidenceDigest)) &&
           !before.snapshotId &&
           !before.preservationId &&
-          before.mount?.volumeId === s.volumeId &&
-          before.mount.filesystemUuid === s.uuid &&
-          before.mount.bootId === p.bootId,
+          (unmounted ||
+            (!before.unmountedAt &&
+              before.mount?.volumeId === s.volumeId &&
+              before.mount.filesystemUuid === s.uuid &&
+              before.mount.bootId === p.bootId)),
         'CRASH_IDENTITY',
       );
       if (preservation && p.state === 'STOPPED') {
-        if (attached) await computeStopped(w, s, true, now);
+        const forwarder = await w.db.get<Slot>(slotKey(w.s.id, s.owner, 'forwarder'));
+        if (attached || forwarder.value)
+          changes.push(...(await computeStopped(w, s, attached, now)));
         else await isolatedOwner(w, s);
-        changes.push(check(writer), ...(await verifiedExit(w, before, p, now)));
+        changes.push(check(writer), ...(await verifiedWriterExit(w.db, w.s.id, before, p, now)));
+        if (forwarder.value) {
+          requireEvidence(before.disposition === 'OPEN', 'ACTIVE_SLOT');
+          changes.push(...(await closeCrashSlots(w, s, p, true)));
+        } else changes.push(...(await closedSlots(w, s.owner)));
       } else {
         changes.push(
           ...(await computeStopped(w, s, attached, now)),

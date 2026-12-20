@@ -10,6 +10,7 @@ import {
   type WorkflowInput,
 } from './contracts.js';
 import { cancelPrepared } from './intents.js';
+import type { Lock } from './leases.js';
 import {
   checkBudget,
   changeState,
@@ -25,7 +26,7 @@ import { diskPressure, emit } from './metrics.js';
 import { limits, storageUsage, changesInProgress } from './quotas.js';
 import { durable, type Run } from './runtime.js';
 import { command, inspect } from './ssm.js';
-import { put, required, type Store } from './store.js';
+import { check, put, required, type Store } from './store.js';
 
 type Grow = Extract<WorkflowInput, { kind: 'grow' }>;
 export async function activeWal(db: Store, s: Scope, input: Grow) {
@@ -493,7 +494,10 @@ export async function expand(w: Run) {
     if (state && (!measuredAt || state.status === 'completed')) {
       const complete = state.status === 'completed';
       await w.change(complete ? 'close-growth' : 'confirm-measurement', async (now) => {
-        const current = await required<WalRecord>(w.db, deployment(w.s.id, key));
+        const current = await required<WalRecord & { preservationId?: string }>(
+          w.db,
+          deployment(w.s.id, key),
+        );
         // Shutdown may have unmounted a measured filesystem while EC2 was still
         // optimizing. Bind completion to the original mapping even in that case.
         requireEvidence(
@@ -504,17 +508,30 @@ export async function expand(w: Run) {
         );
         const g = sameChange(current.value.growth, plan);
         if (g.phase === 'COMPLETED') return [];
+        // A retry after the first measurement committed must not write it
+        // again or recreate its already released queue reservation.
+        if (!complete && g.phase === 'EXTENDED' && g.measuredAt === state.at) return [];
+        // After measurement the reservation is gone. A custodian may already
+        // have read this exact growth record under the WAL lease, or sealed it
+        // and released the lease. Never rewrite either preservation witness.
+        const lock = g.measuredAt
+          ? await w.db.get<Lock>(deployment(w.s.id, 'LOCK#' + key))
+          : undefined;
         requireEvidence(
-          g.phase === 'EXTENDED' && (!g.measuredAt || g.measuredAt === state.at),
+          !current.value.preservationId &&
+            !lock?.value?.owner &&
+            (!measuredAt || measuredAt === g.measuredAt) &&
+            g.phase === 'EXTENDED' &&
+            (!g.measuredAt || g.measuredAt === state.at),
           'GROWTH_FENCED',
         );
-        if (!measuredAt)
+        if (!g.measuredAt)
           requireEvidence(
             diskBinding(current.value).identity === diskBinding(wal).identity,
             'DISK_CHANGED',
           );
         return [
-          ...(measuredAt ? [] : await dequeue(w, current.value)),
+          ...(lock ? [check(lock)] : await dequeue(w, current.value)),
           put(current, {
             ...current.value,
             attachedAt: g.changedAt,

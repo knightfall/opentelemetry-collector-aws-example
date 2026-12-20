@@ -15,13 +15,17 @@ This [T19](../tasks/T19.md) implementation follows the [approved baseline](https
 
 ## Preserve an interrupted source
 
-Use the review and dispatch procedure below with a fresh operation and approval ID. Resolve competing claims and isolate the former owner from its group and both targets. For a parked and unmounted disk with no snapshot, use `ORDERLY` and match the original gate and journal. For an interrupted stop or unmount, use `COMPUTE_STOPPED` and treat the image as crash-consistent. An attached disk requires positive EC2 evidence of a stopped or terminated instance and the exact non-root mapping before ordinary detach.
+Use the review and dispatch procedure below with a fresh operation and approval ID. Resolve competing claims and isolate the former owner from its group and both targets. For a detached, parked and unmounted disk with no snapshot, use `ORDERLY` and match the original gate and journal. For an interrupted stop, unmount or detach, use `COMPUTE_STOPPED` and treat the image as crash-consistent. An attached disk requires positive EC2 evidence of a stopped or terminated instance and the exact non-root mapping before ordinary detach. If unmount completed, verify that it followed final settlement, the mount record is absent and the journal still matches.
 
-For a detached disk whose slot was retired, match the separate `STOP` authorization and `EXIT` receipt to the stopped writer, invocation, boot, revision, gate, volume and queue generation. Require both service slots closed. For a lost owner whose slot is still present, the watchdog can retain a positive `TERMINATED#<instance>` observation after EC2 forgets the instance. Match deployment, account, Region, role, instance and observation time. An absent instance alone proves nothing. A conflicting slot, failed isolation or missing evidence blocks the claim.
+For a retired writer, match the separate `STOP` authorization and `EXIT` receipt to the stopped writer, invocation, boot, revision, gate, volume and queue generation. Both service slots must be closed before detach. If the host stopped between service exits, require positive compute evidence and the exact registered pair of start IDs. The claim can retire that one forwarder atomically, preserving the Collector exit receipt.
+
+For a lost owner whose slot is still present, the watchdog can retain a positive `TERMINATED#<instance>` observation after EC2 forgets the instance. Match deployment, account, Region, role, instance and observation time. An absent instance alone proves nothing. A conflicting slot, failed isolation or missing evidence blocks the claim.
 
 After `PRESERVED`, keep the original and locked image. Replay requires a separate review, a new operation ID and a fresh approval without `preserveOnly`. Match the original evidence digest again. An ambiguous prior snapshot request requires incident reconciliation before any further mutation.
 
 ### Lost host during a resize
+
+If XFS was measured while EC2 was still optimizing, the attachment baseline may equal the recorded extension time. Require that exact match, the original mapping generation and a later measurement. Keep those fields unchanged while the preservation lease is held and after the source is claimed. A delayed completion cannot replace the measurement or recreate a released growth reservation.
 
 Keep the outstanding growth intent, including its original phase. Verify the mapping, volume, prior and target sizes, start time and EC2 status against that intent. The device must be at the exact target and the modification must be optimizing or completed. Check this again before snapshot creation. A live or conflicting maintenance owner blocks the claim. Retire a matching failed reservation only when the locked snapshot is recorded. Preserve the observed modification time with that image so later recovery does not depend on EC2 history retention.
 

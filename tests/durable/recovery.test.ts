@@ -43,6 +43,7 @@ import * as disks from '../../automation/compute.js';
 import * as admission from '../../automation/admission.js';
 import { COLLECTOR_LOCK } from '../../lib/releases/collector-lock.js';
 import type { WalRecord } from '../../automation/growth.js';
+import { expand } from '../../automation/expandWalVolume.js';
 
 // The controller uses the SDK's promise overload, never its callback overload.
 const sdkSend = (client: object) =>
@@ -796,7 +797,9 @@ async function crash() {
   return { ...t, open };
 }
 
-async function interrupted(state: 'open' | 'parked' | 'lost-host' | 'pending-unmount') {
+async function interrupted(
+  state: 'open' | 'parked' | 'lost-host' | 'pending-unmount' | 'pending-detach',
+) {
   const t = await crash();
   const { kind: _kind, ...approved } = proof;
   await t.db.seed(recoveryApprovalKey(example.id, 'approval'), {
@@ -804,8 +807,10 @@ async function interrupted(state: 'open' | 'parked' | 'lost-host' | 'pending-unm
     preserveOnly: true,
     writerFence: state === 'parked' ? 'ORDERLY' : 'COMPUTE_STOPPED',
   });
-  t.v.State = 'available';
-  t.v.Attachments = [];
+  if (state !== 'pending-detach') {
+    t.v.State = 'available';
+    t.v.Attachments = [];
+  }
   await t.seed('HOOK#' + instanceId + '#terminate', { verified: false });
   if (state === 'lost-host') {
     await t.seed('TERMINATED#' + instanceId, {
@@ -819,7 +824,7 @@ async function interrupted(state: 'open' | 'parked' | 'lost-host' | 'pending-unm
     });
     return t;
   }
-  if (state === 'parked') await t.seed('WAL#' + volumeId, wal);
+  if (state === 'parked' || state === 'pending-detach') await t.seed('WAL#' + volumeId, wal);
   if (state === 'pending-unmount') {
     const { unmountedAt: _at, ...pending } = wal;
     await t.seed('WAL#' + volumeId, { ...pending, mount: t.open.mount });
@@ -853,12 +858,14 @@ async function interrupted(state: 'open' | 'parked' | 'lost-host' | 'pending-unm
   return t;
 }
 
-it.each(['open', 'parked', 'lost-host', 'pending-unmount'] as const)(
+it.each(['open', 'parked', 'lost-host', 'pending-unmount', 'pending-detach'] as const)(
   'can separately approve preservation after a confirmed interruption (%s) without replay',
   async (state) => {
     const t = await interrupted(state);
     expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'PRESERVED' });
-    expect(t.effects).toEqual(['snapshot', 'lock']);
+    expect(t.effects).toEqual(
+      state === 'pending-detach' ? ['detach', 'snapshot', 'lock'] : ['snapshot', 'lock'],
+    );
     expect((await t.db.get(deployment(example.id, 'WAL#' + volumeId))).value).toMatchObject({
       disposition: 'PARKED',
       snapshotId,
@@ -868,6 +875,93 @@ it.each(['open', 'parked', 'lost-host', 'pending-unmount'] as const)(
     expect(
       (await t.db.get(deployment(example.id, 'SLOT#' + instanceId + '#collector'))).value,
     ).toBeUndefined();
+  },
+  30000,
+);
+it.each([
+  'ok',
+  'foreign-forwarder',
+  'new-collector',
+  'wrong-generation',
+  'missing-proof',
+  'missing-exit',
+] as const)(
+  'fences the original forwarder after collector retirement only with positive isolated compute evidence (%s)',
+  async (state) => {
+    const t = await interrupted('open');
+    const forwarder = 'old-forwarder';
+    const slot = { unit: 'forwarder', instanceId, state: 'RUNNING', startId: forwarder };
+    await t.seed('SLOT#' + instanceId + '#forwarder', slot);
+    await t.seed('START#' + instanceId + '#' + forwarder, {
+      ...slot,
+      bootId,
+      revision,
+      volumeId,
+      filesystemUuid: uuid,
+      queueGeneration: state === 'wrong-generation' ? 2 : 1,
+    });
+    await t.seed('ENROLL#' + instanceId, {
+      instanceId,
+      bootId,
+      volumeId,
+      revision,
+      role: 'ebs-ingress',
+      phase: 'REGISTERED',
+      starts: {
+        collector: state === 'new-collector' ? 'other' : writer,
+        forwarder: state === 'foreign-forwarder' ? 'new-forwarder' : forwarder,
+      },
+    });
+    if (state !== 'missing-proof')
+      await t.seed('TERMINATED#' + instanceId, {
+        deploymentId: example.id,
+        account: example.account,
+        region: example.region,
+        instanceId,
+        role: 'ingress',
+        state: 'terminated',
+        observedAt: 540,
+      });
+    if (state === 'missing-exit') await t.seed('EXIT#' + instanceId + '#' + writer, {});
+    const outcome = await t.invoke();
+    const key = (sk: string) => deployment(example.id, sk);
+    const remaining = (await t.db.get(key('SLOT#' + instanceId + '#forwarder'))).value;
+    if (state === 'ok') {
+      expect(outcome).toMatchObject({ status: 'SUCCEEDED', phase: 'PRESERVED' });
+      expect(remaining).toBeUndefined();
+      expect((await t.db.get(key('START#' + instanceId + '#' + forwarder))).value).toMatchObject({
+        state: 'STOPPED',
+        exitEvidence: 'COMPUTE_STOPPED',
+        fencedBy: t.ref.operationId,
+      });
+      expect((await t.db.get(key('START#' + instanceId + '#' + writer))).value).not.toHaveProperty(
+        'fencedBy',
+      );
+      expect(t.effects).toEqual(['snapshot', 'lock']);
+    } else {
+      expect(outcome).toMatchObject({ status: 'BLOCKED' });
+      expect(remaining).toEqual(slot);
+      expect(t.effects).toEqual([]);
+    }
+  },
+  30000,
+);
+it.each(['running', 'missing-exit', 'wrong-journal', 'mounted', 'early', 'mapping'] as const)(
+  'holds an interrupted detach on %s',
+  async (fault) => {
+    const t = await interrupted('pending-detach');
+    if (fault === 'running') t.behavior.ownerState = 'running';
+    if (fault === 'missing-exit') await t.seed('EXIT#' + instanceId + '#' + writer, {});
+    if (fault === 'wrong-journal')
+      await t.seed('WAL#' + volumeId, { ...wal, journalDigest: hash('other') });
+    if (fault === 'mounted') await t.seed('WAL#' + volumeId, { ...wal, mount: t.open.mount });
+    if (fault === 'early') await t.seed('WAL#' + volumeId, { ...wal, unmountedAt: 300 });
+    if (fault === 'mapping') t.v.Attachments![0]!.InstanceId = 'i-00000000000000000';
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+    expect((await t.db.get(deployment(example.id, 'WAL#' + volumeId))).value).not.toHaveProperty(
+      'preservationId',
+    );
+    expect(t.effects).toEqual([]);
   },
   30000,
 );
@@ -930,6 +1024,133 @@ async function interruptedGrowth(phase: 'REQUESTED' | 'USABLE' | 'EXTENDED') {
   };
   return { ...t, growth };
 }
+async function measuredGrowth() {
+  const t = await interruptedGrowth('EXTENDED');
+  const growth = { ...t.growth, startedAt: 200, changedAt: 300, measuredAt: 350 };
+  // The first post-XFS measurement advances the CloudWatch baseline, then
+  // dequeues the reservation while EC2 is still optimizing.
+  const measured = { ...t.open, attachedAt: growth.changedAt, growth, modificationTimes: [240] };
+  await t.seed('WAL#' + volumeId, measured);
+  Object.assign(t.behavior.change!, {
+    StartTime: new Date(240000),
+    ModificationState: 'optimizing',
+  });
+  return { ...t, measured };
+}
+it('preserves a measured EXTENDED disk during EC2 optimization after the baseline advanced', async () => {
+  const t = await measuredGrowth();
+  expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'PRESERVED' });
+  expect(t.effects).toEqual(['snapshot', 'lock']);
+  expect(
+    t.send.mock.calls.filter(([cmd]) => cmd instanceof DescribeVolumesModificationsCommand),
+  ).toHaveLength(2);
+  expect((await t.db.get(deployment(example.id, 'WAL#' + volumeId))).value).toMatchObject({
+    attachedAt: 300,
+    growth: t.measured.growth,
+    sourceSize: 515,
+    snapshotId,
+    preservedChangeAt: 240,
+  });
+}, 30000);
+it.each([
+  'other-baseline',
+  'unmeasured',
+  'before-extension',
+  'future-measurement',
+  'wrong-phase',
+  'later-change',
+] as const)(
+  'rejects a measured growth record with %s before preservation',
+  async (fault) => {
+    const t = await measuredGrowth();
+    const record = structuredClone(t.measured);
+    if (fault === 'other-baseline') record.attachedAt++;
+    if (fault === 'unmeasured') Reflect.deleteProperty(record.growth, 'measuredAt');
+    if (fault === 'before-extension') record.growth.measuredAt = 300;
+    if (fault === 'future-measurement') record.growth.measuredAt = t.now() + 60;
+    if (fault === 'wrong-phase') record.growth.phase = 'USABLE';
+    if (fault === 'later-change') t.behavior.change!.StartTime = new Date(380000);
+    await t.seed('WAL#' + volumeId, record);
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+    expect(t.effects).toEqual([]);
+  },
+  30000,
+);
+it.each(['claimed', 'lease-race', 'unmounted'] as const)(
+  'checks preservation before a late optimization write (%s)',
+  async (state) => {
+    const t = await measuredGrowth();
+    const grow = await harness(
+      'expandWalVolume',
+      { kind: 'grow', instanceId, volumeId, mappingGeneration: 1 },
+      expand,
+      example,
+      new MemoryStore(),
+      t.growth.operationId,
+    );
+    const key = 'WAL#' + volumeId;
+    await grow.seed(key, t.measured);
+    const preserved = {
+      ...t.measured,
+      disposition: 'PARKED',
+      preservationId: 'recovery',
+      protectedBy: 'recovery',
+      preservedChangeAt: 240,
+    };
+    t.send.mockImplementation(async (cmd) => {
+      if (!(cmd instanceof DescribeVolumesModificationsCommand))
+        throw new Error('Unexpected EC2 mutation');
+      if (state === 'claimed') await grow.seed(key, preserved);
+      if (state === 'unmounted') {
+        const { mount: _mount, ...parked } = t.measured;
+        await grow.seed(key, {
+          ...parked,
+          disposition: 'PARKED',
+          protectedBy: 'drain',
+          unmountedAt: 360,
+        });
+      }
+      return { VolumesModifications: [{ ...t.behavior.change, ModificationState: 'completed' }] };
+    });
+    // Race a preservation lease against the completion transaction, after the
+    // growth worker has read the original WAL record.
+    let raced = false;
+    const write = grow.db.write.bind(grow.db);
+    vi.spyOn(grow.db, 'write').mockImplementation(async (changes) => {
+      if (
+        state === 'lease-race' &&
+        !raced &&
+        changes.some((change) => change.before.key.sk === key && change.after)
+      ) {
+        raced = true;
+        await grow.seed('LOCK#' + key, {
+          generation: 2,
+          owner: 'recovery',
+          expiresAt: grow.now() + 120,
+        });
+      }
+      return write(changes);
+    });
+    const outcome = await grow.invoke();
+    if (state === 'unmounted') {
+      expect(outcome).toMatchObject({ status: 'SUCCEEDED', phase: 'FILESYSTEM_VERIFIED' });
+      expect((await grow.db.get(deployment(example.id, key))).value).toMatchObject({
+        unmountedAt: 360,
+        growth: { phase: 'COMPLETED', measuredAt: 350 },
+      });
+      return;
+    }
+    expect(outcome).toMatchObject({ status: 'BLOCKED', reasonCode: 'GROWTH_FENCED' });
+    expect(raced).toBe(state === 'lease-race');
+    expect((await grow.db.get(deployment(example.id, key))).value).toEqual(
+      state === 'claimed' ? preserved : t.measured,
+    );
+    expect(
+      (await grow.db.get(deployment(example.id, 'GROWING#' + volumeId))).value,
+    ).toBeUndefined();
+  },
+  30000,
+);
 it.each(['BLOCKED', 'RUNNING'] as const)(
   'settles a %s growth reservation only after safe preservation',
   async (phase) => {

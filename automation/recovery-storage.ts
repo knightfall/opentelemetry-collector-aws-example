@@ -144,6 +144,17 @@ export function verifySourceVolume(w: Run, wal: WalRecord, v: Volume) {
 // the EC2 evidence without manufacturing a successful XFS operation.
 export async function interruptedChangeAt(w: Run, source: Source, size: number, now: number) {
   const g = source.growth;
+  // The first measured extension resets the metric baseline to the XFS
+  // change time. That exact update is not a new attachment generation.
+  const measured =
+    g?.phase === 'EXTENDED' &&
+    g.changedAt !== undefined &&
+    Number.isSafeInteger(g.changedAt) &&
+    g.changedAt >= g.startedAt &&
+    g.measuredAt !== undefined &&
+    Number.isSafeInteger(g.measuredAt) &&
+    g.measuredAt > g.changedAt &&
+    g.measuredAt <= now;
   requireEvidence(
     g &&
       ['REQUESTED', 'USABLE', 'EXTENDED'].includes(g.phase) &&
@@ -154,7 +165,8 @@ export async function interruptedChangeAt(w: Run, source: Source, size: number, 
       size > g.size &&
       g.target === size &&
       Number.isSafeInteger(g.startedAt) &&
-      g.startedAt >= source.attachedAt &&
+      (g.measuredAt === undefined || measured) &&
+      (g.startedAt >= source.attachedAt || (measured && g.changedAt === source.attachedAt)) &&
       g.startedAt <= now &&
       Number.isSafeInteger(g.originalBytes) &&
       g.originalBytes >= g.size * GiB * 0.95 &&
