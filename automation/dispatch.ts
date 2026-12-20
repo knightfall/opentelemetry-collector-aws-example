@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Workflow } from '../lib/types.js';
 import {
   Blocked,
+  canonical,
   hash,
   identifier,
   nameFor,
@@ -39,6 +40,14 @@ function immutableWork({
 export function sameDispatch(first: WorkRow, second: WorkRow) {
   return isDeepStrictEqual(immutableWork(first), immutableWork(second));
 }
+// Keep membership independent of the mutable worker snapshot. A lost worker
+// with no ACTION records must still be visible to a read-only failure review.
+export const childKey = (ref: WorkRef) => operation(ref, 'CHILD#' + ref.attempt + '#' + ref.workId);
+export const childReceipt = (work: WorkRow) => ({
+  workId: work.workId,
+  attempt: work.attempt,
+  fingerprint: hash(canonical(immutableWork(work))),
+});
 export type Dispatch = Account & {
   partition: string;
   db: Store;
@@ -314,20 +323,25 @@ export async function createChild(
     'INVALID_CHILD',
   );
   const ref = reference(parent, workId, parent.attempt);
-  const current = await d.db.get<WorkRow>(workKey(ref));
+  const [current, receipt] = await Promise.all([
+    d.db.get<WorkRow>(workKey(ref)),
+    d.db.get(childKey(ref)),
+  ]);
   const { guards, deadline } = await active(d.db, parent, now);
   const checks = await guardLeases(d.db, leases, now);
   if (current.value) {
     requireEvidence(
       current.value.workflow === workflow &&
+        (!receipt.value || isDeepStrictEqual(receipt.value, childReceipt(current.value))) &&
         isDeepStrictEqual(current.value.parent, parent) &&
         isDeepStrictEqual(current.value.parentLeases, leases) &&
         isDeepStrictEqual(current.value.input, input),
       'CHILD_CONFLICT',
     );
   } else {
+    requireEvidence(!receipt.value, 'CHILD_CONFLICT');
     const work = prepare(d, ref, workflow, input, now, { ref: parent, leases, deadline });
-    await d.db.write([...guards, ...checks, put(current, work)]);
+    await d.db.write([...guards, ...checks, put(current, work), put(receipt, childReceipt(work))]);
   }
   return { ref, executionArn: await startPrepared(d, ref, now) };
 }

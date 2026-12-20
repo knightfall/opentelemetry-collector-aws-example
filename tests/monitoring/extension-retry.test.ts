@@ -13,7 +13,7 @@ import { hookKey, initialHook } from '../../automation/hooks.js';
 import { acquire, reserve } from '../../automation/leases.js';
 import { validateStorageRetry, type WalApi } from '../../automation/monitor-wal.js';
 import { reconcileWork } from '../../automation/monitor-work.js';
-import { required, type Key } from '../../automation/store.js';
+import { remove, required, type Key } from '../../automation/store.js';
 import { disk, id, key, op, s, services, msk } from './fixtures.js';
 
 const growth = op('grow');
@@ -198,6 +198,16 @@ async function delegated(standby = false, ordinary = false) {
   work.validateStorage = (w) => validateStorageRetry(s, db, api, w, work.status);
   return { ...t, api, initial, before, patch, parent, child, window, intent, input, leases };
 }
+
+it('does not recreate a missing delegated worker under a retained child receipt', async () => {
+  const { db, dispatch, child, parent, leases, input, calls, before } = await delegated();
+  await db.write([remove(await db.get(child))]);
+  await expect(
+    createChild(dispatch, parent, leases, 'extend', 'expandWalVolume', input, 1000),
+  ).rejects.toThrow('CHILD_CONFLICT');
+  expect((await db.get(child)).value).toBeUndefined();
+  expect(calls).toHaveLength(before);
+});
 
 it.each([false, true])(
   'retries only the same authorised XFS extension through an incident (standby=%s)',
