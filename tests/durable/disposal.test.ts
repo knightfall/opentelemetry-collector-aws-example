@@ -29,7 +29,7 @@ import { disposalApprovalKey, disposalInput } from '../../automation/disposal-ap
 import { accept, reference } from '../../automation/dispatch.js';
 import { drain } from '../../automation/drainCollector.js';
 import { handler as hook } from '../../automation/hook.js';
-import { hookKey, hookNames, initialHook } from '../../automation/hooks.js';
+import { decisionKey, hookKey, hookNames, initialHook } from '../../automation/hooks.js';
 import { watchServices } from '../../automation/monitor-fleet.js';
 import { watch } from '../../automation/retention-watchdog.js';
 import { fence, incidentKey } from '../../automation/monitor-guard.js';
@@ -464,48 +464,132 @@ it.each(['early', 'replay', 'unsafe-after', 'changed', 'missing-compute'])(
   },
 );
 
-it.each(['verified', 'work-first', 'wrong-receipt', 'changed', 'wrong-disk', 'prior-success'])(
-  'independently checks the new disposal receipt (%s)',
-  async (fault) => {
-    const t = await setup(fault === 'work-first' ? fault : '');
-    const originalBlock = await required(t.db, key('BLOCK'));
-    expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED' });
-    const row = await required<WorkRow>(t.db, workKey(t.ref));
-    const w = row.value;
-    await t.db.seed(row.key, {
-      ...w,
-      executionArn:
-        w.functionArn.replace(/:live$/, ':7') +
-        '/durable-execution/' +
-        w.executionName +
-        '/receipt',
+async function retainedAfterLostReply(t: Awaited<ReturnType<typeof setup>>) {
+  // The drain wrote its receipt and CONTINUE, but the completion invocation
+  // never reached the sealed handler. The service retained the old instance.
+  const now = t.now();
+  const h = {
+    ...initialHook(t.selector, priorAttemptId, now - 2400),
+    lastHeartbeat: now - 1320,
+    firstHeartbeat: now - 2400,
+  };
+  await t.db.seed(hookKey(h), h);
+  await t.db.seed(
+    { pk: 'HOOKTOKEN#' + s.id, sk: 'ATTEMPT#' + priorAttemptId },
+    { ...t.selector, attemptId: priorAttemptId, encrypted: 'old-seal', fingerprint: hash(first) },
+  );
+  const result = {
+    gateDigest: digest,
+    journalDigest: digest,
+    volumeId: disk,
+    disposition: 'PARKED',
+  };
+  const receipt = {
+    ...result,
+    instanceId: id,
+    role: 'ingress',
+    revision: 'r0001',
+    operationId: priorAttemptId,
+    startId,
+    at: now - 1320,
+  };
+  await t.seed('DRAIN#' + id + '#' + priorAttemptId, receipt);
+  const verdict = decisionKey(s, priorAttemptId);
+  await t.db.seed(verdict, {
+    instanceId: id,
+    attemptId: priorAttemptId,
+    decision: 'CONTINUE',
+    gate: 'DRAINED',
+    digest: hash(canonical(result)),
+    at: receipt.at,
+  });
+  const decision = await required(t.db, verdict);
+  const api = watchServices(s);
+  api.inventory = async (role) => ({
+    role,
+    retention: true,
+    refreshing: false,
+    suspended: false,
+    states: new Map([[id, 'Terminating:Retained']]),
+    machines: new Map([[id, 'running']]),
+    members: new Set(),
+  });
+  api.action = async () => {
+    throw new Error('Unexpected completion or heartbeat');
+  };
+  expect(await watch(s, t.db, api, h.deadline - 1)).toMatchObject({ RetainedHosts: 1 });
+  expect((await required(t.db, hookKey(h))).value).toEqual(h);
+  expect(await watch(s, t.db, api, h.deadline)).toMatchObject({ RetainedHosts: 1 });
+  const missed = { ...h, phase: 'MISSED' };
+  expect((await required(t.db, hookKey(h))).value).toEqual(missed);
+  return { decision, missed, receipt };
+}
+
+it.each([
+  'verified',
+  'work-first',
+  'expired-wait',
+  'wrong-receipt',
+  'changed',
+  'wrong-disk',
+  'prior-success',
+])('independently checks the new disposal receipt (%s)', async (fault) => {
+  const t = await setup(
+    fault === 'expired-wait' ? 'global-only' : fault === 'work-first' ? fault : '',
+  );
+  const originalBlock = await required(t.db, key('BLOCK'));
+  const previous = fault === 'expired-wait' ? await retainedAfterLostReply(t) : undefined;
+  expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED' });
+  if (previous) {
+    expect(await required(t.db, previous.decision.key)).toEqual(previous.decision);
+    expect((await required(t.db, key('DRAIN#' + id + '#' + priorAttemptId))).value).toEqual(
+      previous.receipt,
+    );
+    expect((await required(t.db, key('ARCHIVED_HOOK#' + priorAttemptId))).value).toEqual(
+      previous.missed,
+    );
+    expect((await required(t.db, key('OP#' + priorAttemptId))).value).toMatchObject({
+      phase: 'BLOCKED',
     });
-    if (fault === 'prior-success') await t.seed('OP#' + priorAttemptId, { phase: 'SUCCEEDED' });
-    if (fault === 'wrong-receipt')
-      await t.db.seed(incidentKey(s.id, { instanceId: id, reasonCode: 'RETAINED_INSTANCE' }), {
-        instanceId: members[0]!.InstanceId,
-        reasonCode: 'RETAINED_INSTANCE',
-        at: t.now() - 1200,
-      });
-    const api = watchServices(s);
-    api.inventory = async (role) => ({
-      role,
-      retention: true,
-      refreshing: false,
-      suspended: false,
-      desired: fault === 'changed' ? 4 : 3,
-      members: new Set(members.map((m) => m.InstanceId)),
-      states: new Map(members.map((m) => [m.InstanceId, 'InService'])),
-      machines: new Map([[id, 'terminated']]),
+    expect((await required(t.db, decisionKey(s, operationId))).value).toMatchObject({
+      gate: 'DISPOSAL',
+      decision: 'CONTINUE',
     });
-    api.status = async () => 'SUCCEEDED';
-    api.detached = async (volume, owner, az) =>
-      fault !== 'wrong-disk' && volume === disk && owner === id && az === 'a';
-    const report = await watch(s, t.db, api, t.now() + 20);
-    const verified = fault === 'verified' || fault === 'work-first';
-    expect(report.HookIncidents).toBe(verified ? 0 : 1);
-    const h = await required<{ verified?: boolean }>(t.db, hookKey(t.selector));
-    expect(!!h.value.verified).toBe(verified);
-    expect(await required(t.db, key('BLOCK'))).toEqual(originalBlock);
-  },
-);
+    expect(t.effects.filter((x) => x === 'CONTINUE')).toHaveLength(1);
+    expect(t.effects).toContain('rejected-replay');
+  }
+  const row = await required<WorkRow>(t.db, workKey(t.ref));
+  const w = row.value;
+  await t.db.seed(row.key, {
+    ...w,
+    executionArn:
+      w.functionArn.replace(/:live$/, ':7') + '/durable-execution/' + w.executionName + '/receipt',
+  });
+  if (fault === 'prior-success') await t.seed('OP#' + priorAttemptId, { phase: 'SUCCEEDED' });
+  if (fault === 'wrong-receipt')
+    await t.db.seed(incidentKey(s.id, { instanceId: id, reasonCode: 'RETAINED_INSTANCE' }), {
+      instanceId: members[0]!.InstanceId,
+      reasonCode: 'RETAINED_INSTANCE',
+      at: t.now() - 1200,
+    });
+  const api = watchServices(s);
+  api.inventory = async (role) => ({
+    role,
+    retention: true,
+    refreshing: false,
+    suspended: false,
+    desired: fault === 'changed' ? 4 : 3,
+    members: new Set(members.map((m) => m.InstanceId)),
+    states: new Map(members.map((m) => [m.InstanceId, 'InService'])),
+    machines: new Map([[id, 'terminated']]),
+  });
+  api.status = async () => 'SUCCEEDED';
+  api.detached = async (volume, owner, az) =>
+    fault !== 'wrong-disk' && volume === disk && owner === id && az === 'a';
+  const report = await watch(s, t.db, api, t.now() + 20);
+  const verified = fault === 'verified' || fault === 'work-first' || fault === 'expired-wait';
+  expect(report.HookIncidents).toBe(verified ? 0 : 1);
+  const h = await required<{ verified?: boolean }>(t.db, hookKey(t.selector));
+  expect(!!h.value.verified).toBe(verified);
+  expect(await required(t.db, key('BLOCK'))).toEqual(originalBlock);
+});

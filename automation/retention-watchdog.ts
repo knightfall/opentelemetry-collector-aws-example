@@ -249,6 +249,19 @@ async function reconcileHook(
   const waited = state === (launch ? 'Pending:Wait' : 'Terminating:Wait');
   const age = Math.max(h.maxGap, (h.completedAt ?? now) - h.lastHeartbeat);
   report.HeartbeatAgeSeconds = Math.max(report.HeartbeatAgeSeconds, age);
+  // A completion that never reached the sealed handler can leave a durable
+  // verdict beside a WAITING hook. Retention proves this expired wait failed.
+  // Compare the original stamp and leave the decision and worker untouched.
+  if (
+    h.transition === 'terminate' &&
+    h.phase === 'WAITING' &&
+    view.retention &&
+    state === 'Terminating:Retained' &&
+    now >= h.deadline
+  ) {
+    await db.write([put(row, { ...h, phase: 'MISSED' })]);
+    return;
+  }
   requireEvidence(
     age <= 60 &&
       !state?.endsWith(':Retained') &&

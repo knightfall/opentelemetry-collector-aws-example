@@ -334,3 +334,28 @@ it('does not let a successful heartbeat mask a failed drain execution', async ()
     reasonCode: 'UNVERIFIED_HOOK_RESULT',
   });
 });
+
+it.each([
+  'Terminating:Wait',
+  'Terminating:Proceed',
+  'Warmed:Terminating:Retained',
+  'missing',
+  'bad-policy',
+])('does not retire a waiting hook without positive retention (%s)', async (state) => {
+  const { db, ingress, aws, actions, dispatch } = fixture();
+  await db.seed(hookKey(h), h);
+  await accept(
+    dispatch,
+    op(h.attemptId),
+    'drainCollector',
+    { kind: 'drain', instanceId: id, role: 'ingress', parked: [], hookAttempt: h.attemptId },
+    h.startedAt,
+  );
+  await complete(db, h.attemptId, 'BLOCKED');
+  ingress.retention = state !== 'bad-policy';
+  if (state !== 'missing')
+    ingress.states.set(id, state === 'bad-policy' ? 'Terminating:Retained' : state);
+  await watch(s, db, aws, h.deadline + 1);
+  expect((await db.get(hookKey(h))).value).toEqual(h);
+  expect(actions).toHaveLength(0);
+});
