@@ -8,7 +8,7 @@ const dependencies = {
   Storage: ['Networking'],
   Permissions: ['Storage'],
   Collector: ['Networking', 'Permissions', 'Storage'],
-  Monitoring: ['Collector'],
+  Monitoring: ['Collector', 'Networking'],
   Automation: ['Collector', 'Monitoring', 'Networking', 'Permissions', 'Storage'],
 };
 
@@ -23,9 +23,7 @@ function synthesize(props: Environment) {
     const stack = app.node.findChild('Example' + name);
     expect(Object.values(stacks)).toContain(stack);
     const artifact = assembly.getStackByName('Example' + name);
-    expect(Object.keys(artifact.template.Resources ?? {}).length > 0).toBe(
-      ['Networking', 'Storage', 'Permissions', 'Collector'].includes(name),
-    );
+    expect(Object.keys(artifact.template.Resources ?? {}).length > 0).toBe(name !== 'Automation');
     expect(
       artifact.dependencies
         .filter((dep) => dep.id.startsWith('Example') && !dep.id.endsWith('.assets'))

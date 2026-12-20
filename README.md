@@ -29,7 +29,7 @@ npm run cdk:nag
 AWS_EC2_METADATA_DISABLED=true npm run synth:matrix
 ```
 
-The first command that synthesizes the app uses EBS. Networking, Storage, Permissions and Collector now contain resources. Monitoring and Automation remain empty boundaries. Each run writes six templates to `cdk.out/`. The example acknowledges only the empty-template warning (`CloudFormation-Validate::F0001`) on stacks with no resources. Do not deploy these templates. The returned names and ARNs describe planned resources. They do not point to running services.
+The first command that synthesizes the app uses EBS. Networking, Storage, Permissions, Collector and Monitoring now contain resources. Automation remains an empty boundary. Each run writes six templates to `cdk.out/`. The example acknowledges only the empty-template warning (`CloudFormation-Validate::F0001`) on stacks with no resources. Do not deploy these templates. The returned names and ARNs describe planned resources. They do not point to running services.
 
 Run `bash docker/offline.sh` to exercise the offline suites, CDK Nag and the four synthesis profiles in a container with networking disabled. See the [AWS Emulator and MiniStack setup](docs/implementation/emulators.md) for separate loopback-only API checks.
 
@@ -53,6 +53,10 @@ Follow the [host build and VM handoff](docs/implementation/host.md) to verify th
 ## Delivery and fault tests
 
 Run the [local delivery matrix](docs/implementation/delivery.md#delivery-checks) with the locked components. Review [WAL dispatch faults](docs/implementation/wal.md) and [Kafka offsets and retries](docs/implementation/kafka.md) before drawing a durability conclusion. A regression test can pass by reproducing a known data loss.
+
+## Local monitoring and workflow checks
+
+The [monitoring contract](docs/specifications/monitoring.md) describes the pressure, lag, heartbeat and release alarms. Run `npm run test:monitoring`, `npm run test:durable` and `npm run test:timing` to exercise the controllers locally. The [growth walkthrough](docs/tasks/walkthrough.md) follows one lost EC2 reply. Keep the local workflow evidence separate from AWS service qualification.
 
 ## Technical examples
 
