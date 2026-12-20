@@ -1,6 +1,6 @@
 # Architecture decision records
 
-The following records capture the architecture chosen for blueprint v3 and expanded through v3.2. The approved specification is [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6). Each decision has a stable ID. Read the linked contract for implementation detail and the [requirements matrix](../requirements/traceability.md) for affected tasks and tests.
+The following records capture the architecture chosen for blueprint v3 and expanded through v3.3. The approved specification is [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6). Each decision has a stable ID. Read the linked contract for implementation detail and the [requirements matrix](../requirements/traceability.md) for affected tasks and tests.
 
 ## ADR-01
 
@@ -63,3 +63,11 @@ The [selected SDK](https://docs.aws.amazon.com/lambda/latest/dg/durable-step-fun
 **Protect live dispatch and recovery inputs.** The [live dispatch gate](../specifications/durability.md#live-dispatch-gate) also blocks production EBS use until acknowledged items survive transient read and decode faults. Snapshot protection starts too late to cover live deletion. This supersedes the earlier in-place recovery allowance under [ADR-02](#adr-02). The [pinned file queue](https://github.com/open-telemetry/opentelemetry-collector/blob/v0.167.0/exporter/exporterhelper/internal/queue/persistent_queue.go#L369-L416) can remove dispatched keys before reinsertion. On a second crash, an operation may have neither a completed delivery nor a readable item in the working copy. Preserve a fenced original and an encrypted, protected snapshot. Open a fresh isolated clone for each uncertain replay attempt. Stop on unknown metadata, an unproven reader or unresolved delivery evidence. A snapshot preserves bytes and cannot prove successful replay.
 
 For an upgrade or rollback, select the compatible binary, authorized destination and approved credential version before starting. Preserve historical keys, IDs and offsets. Keep an unresolved source quarantined until its disposition is authorized. Include additional capacity, recovery time, KMS and retained snapshot costs. Follow the [recovery runbook](../runbooks/operations.md#recover-a-retained-queue) and require V08, V16 and V20. The change applies to every trigger, including automatic restarts, fast updates and previously disabled routes.
+
+The [recovery contract](../specifications/durability.md#recovery-ownership) compares each queue's item identities and counts against independent evidence. It requires a live coverage receipt before parking work and a subsequent closed interval after stopping the writer. The [sizing calculation](../sizing/capacity.md#ebs-evidence-journal) includes the local outbox, root disk and synchronous stream limits. Model both the busiest host and the whole fleet when exercising the workload.
+
+## ADR-12
+
+**Retain used MSK attempt identifiers.** The [assignment protocol](../automation/protocol.md#guarded-partition-ownership) must distinguish a repeated request for a current attempt from reuse after another attempt has superseded it. Keeping only a mutable offset row loses this history. T22 and T44 therefore create an immutable attempt receipt in the disposition table in the same transaction as each new claim. Scope the key to the source partition, destination group, offset and attempt ID digest. Preserve holds. No record transaction consults a fleet control row.
+
+The [capacity model](../sizing/capacity.md#synchronous-disposition-budget) for T06 and T39 includes a third strongly consistent read and transactional write on claim. Settlement uses two of each. Size retention for the opening balance, all new offset rows and every attempt receipt. V10 and V22 must verify measured cost and throughput.

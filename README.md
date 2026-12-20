@@ -1,6 +1,6 @@
 # OpenTelemetry Collector on AWS
 
-**Implementation in progress · Blueprint v3.2 · [Apache License 2.0](LICENSE)**
+**Implementation in progress · Blueprint v3.3 · [Apache License 2.0](LICENSE)**
 
 This example is for teams running OpenTelemetry Collector Contrib on Ubuntu 24.04 EC2 instances. It specifies two ways to keep accepting telemetry while a destination is unavailable. Both use an internal Network Load Balancer, a three-zone Auto Scaling fleet and AWS CDK in TypeScript.
 
@@ -18,17 +18,26 @@ This example is for teams running OpenTelemetry Collector Contrib on Ubuntu 24.0
 Use Node.js 24 from [.nvmrc](.nvmrc). Install the locked dependencies, then run the build and synthesis without AWS credentials.
 
 ```sh
-npm ci
+npm ci --ignore-scripts --no-audit --no-fund
 npm run typecheck
 npm run build
 npm run test:unit
-AWS_EC2_METADATA_DISABLED=true npm run synth
-AWS_EC2_METADATA_DISABLED=true npm run synth -- -c durability=msk
+npm run cdk:nag
+AWS_EC2_METADATA_DISABLED=true npm run synth:matrix
 ```
 
 The first command that synthesizes the app uses EBS. Each run writes six **empty** stack templates to `cdk.out/`. The example acknowledges only the empty-template warning (`CloudFormation-Validate::F0001`) on stacks with no resources. Do not deploy these templates. The returned names and ARNs describe planned resources. They do not point to running services.
 
 To compose the same boundaries in an existing CDK app, pass your app or stage and [resolved settings](lib/types.ts) to [`createCollectorStacks`](lib/index.ts). Importing the package leaves the caller in charge of app creation and synthesis. The [example entry point](bin/example.ts) uses [synthetic fixtures](bin/fixtures.ts). The [tests](tests/unit/composition.test.ts) cover both network ownership options.
+
+## Preview a release
+
+Use [CDK context](docs/implementation/switches.md) to preview an SSM change on the synthetic MSK profile. This keeps the header exporter enabled and switches the URL exporter off. All examples use synthetic inventory and sizing assumptions. No secret values belong in context.
+
+```sh
+AWS_EC2_METADATA_DISABLED=true npm run synth -- -c network=import -c durability=msk \
+  -c otlpUrlEnabled=false -c otlpHeadersEnabled=true -c strategy=ssm
+```
 
 ## Technical examples
 
@@ -58,7 +67,7 @@ The design targets 24 hours of downstream unavailability at **measured** load. D
 
 Read the [technical review and verification gates](docs/review.md). The critical cases include ClickHouse TLS and schema fidelity, recovery from a second crash, invalid Kafka routing metadata and simultaneous rollout or restart. A release must demonstrate the applicable fault tests before claiming the durability target.
 
-[PR #1](https://github.com/knightfall/opentelemetry-collector-aws-example/pull/1) established [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6) as the approved baseline. Follow the [issue index](docs/tasks/README.md#issue-index) in dependency order. [T01](https://github.com/knightfall/opentelemetry-collector-aws-example/issues/2) covers package setup and stack composition. Resource provisioning, configuration validation and delivery tests belong to later tasks.
+[PR #1](https://github.com/knightfall/opentelemetry-collector-aws-example/pull/1) established [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6) as the approved baseline. Follow the [issue index](docs/tasks/README.md#issue-index) in dependency order. [T01](https://github.com/knightfall/opentelemetry-collector-aws-example/issues/2) covers package setup and stack composition. The [input resolver](lib/configuration/resolve.ts), [capacity model](lib/configuration/capacity.ts) and [CDK Nag checks](lib/compliance/index.ts) run offline. Resource provisioning and delivery tests remain separate tasks.
 
 The [validation record](docs/testing/example-checks.md) covers the blueprint examples. Live AWS tests require separate authorization and cost controls.
 

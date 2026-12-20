@@ -1,0 +1,86 @@
+# Offline only. Synthetic references from docs/specifications/release-example.md.
+schemaVersion: 1
+deploymentId: example
+env: {account: "111122223333", region: ap-southeast-2}
+durability: ebs
+network: {kind: create, cidr: 10.70.0.0/16, nat: none}
+listener:
+  fqdn: otlp.example.invalid
+  zoneId: Z000000000000EXAMPLE
+  allowedCidrs: [10.50.0.0/16]
+  allowedSecurityGroupIds: []
+  trustBundleRef: private-ca-v1
+  tlsSecretVersionId: 11111111-1111-4111-8111-111111111111
+  tlsSecretArn: arn:aws:secretsmanager:ap-southeast-2:111122223333:secret:example/tls-AbCdEf
+compute:
+  operatingSystem: ubuntu-24.04
+  architecture: amd64
+  availabilityZones: 3
+  instanceType: m7i.large
+  min: 3
+  desired: 3
+  max: 6
+deployment:
+  strategy: instance-refresh
+  drainTimeoutSeconds: 900
+  onDrainTimeout: pause-and-preserve
+sizing:
+  requireMeasuredThroughput: true
+  outageHours: 24
+  measuredInputBytesPerSecond: 1048576
+  signalWeights: {traces: 1, metrics: 1, logs: 1}
+  destinationEncodingFactors: {main: 1, a: 1, b: 1}
+  busiestSurvivingHostShare: 0.6
+  measuredDeliveryBytesPerSecondPerSink: 3145728
+  measurementRef: fixture-only
+wal:
+  iops: 3000
+  throughputMiBps: 125
+  physicalMultiplier: 1.30
+  reserveGiB: 8
+  initialUtilizationTarget: 0.60
+  queueHeadroomFactor: 2
+  maxGiB: 700
+evidence:
+  apiId: abcde12345
+  stage: live
+  endpointId: null
+  host: abcde12345.execute-api.ap-southeast-2.amazonaws.com
+  contractVersion: journal-v1
+  limitsRef: journal-measurements-v1
+markerVerifier:
+  viewsRef: ch-v1-marker-views
+  httpsPort: 8443
+  secretArn: arn:aws:secretsmanager:ap-southeast-2:111122223333:secret:example/marker-Ver1Fy
+  versionId: 44444444-4444-4444-8444-444444444444
+exporters:
+  clickhouse:
+    enabled: true
+    destinationId: main-tenant-1
+    endpoint: tcp://clickhouse.example.invalid:9440
+    database: otel
+    schemaVersion: ch-v1
+    schemaGuardRef: native-insert-policy-fixture-v1
+    secretVersionId: 22222222-2222-4222-8222-222222222222
+    secretArn: arn:aws:secretsmanager:ap-southeast-2:111122223333:secret:example/ch-AbCdEf
+  otlpUrl:
+    enabled: true
+    destinationId: a-tenant-1
+    endpointParameter: /otel/example/otlp-url
+    kmsKeyArn: arn:aws:kms:ap-southeast-2:111122223333:key/12345678-1234-4123-8123-123456789abc
+    parameterVersion: 7
+  otlpHeaders:
+    enabled: true
+    destinationId: b-tenant-1
+    endpoint: https://headers.example.invalid
+    headersSecretVersionId: 33333333-3333-4333-8333-333333333333
+    headersSecretArn: arn:aws:secretsmanager:ap-southeast-2:111122223333:secret:example/b-AbCdEf
+routes:
+  - {role: main, destinationId: main-tenant-1, allowedHost: clickhouse.example.invalid, port: 9440, path: private, trust: system, allowedCidrs: [10.60.0.0/24], targetSecurityGroupIds: []}
+  - {role: a, destinationId: a-tenant-1, allowedHost: url.example.invalid, port: 443, path: private, trustBundleRef: private-ca-v1, allowedCidrs: [10.60.1.0/24], targetSecurityGroupIds: []}
+  - {role: b, destinationId: b-tenant-1, allowedHost: headers.example.invalid, port: 443, path: private, trustBundleRef: private-ca-v1, allowedCidrs: [10.60.2.0/24], targetSecurityGroupIds: []}
+operations:
+  alarmsRef: alarm-policy-v1
+  costCeilingRef: cost-policy-v1
+  alarmTopicArn: arn:aws:sns:ap-southeast-2:111122223333:example-ops
+  artifactRetentionDays: 90

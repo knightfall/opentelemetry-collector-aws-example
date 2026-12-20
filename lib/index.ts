@@ -8,3 +8,23 @@ export type {
   ThreeSubnets,
   Workflow,
 } from './types.js';
+export { registerCompliance } from './compliance/index.js';
+export { verifyNetworkInventory, type NetworkInventory } from './constructs/network.js';
+export {
+  configurationJsonSchema,
+  configurationSchema,
+  type Settings,
+} from './configuration/schema.js';
+export {
+  releaseOverridesSchema,
+  resolveConfig,
+  type ResolveOptions,
+} from './configuration/resolve.js';
+export { calculateCapacity, type CapacityEvidence } from './configuration/capacity.js';
+export { projectEnvironment, type DeploymentInventory } from './configuration/project.js';
+export {
+  readReleaseContext,
+  resolveCdkConfig,
+  releasePreview,
+  type ReleaseOverrides,
+} from './configuration/context.js';

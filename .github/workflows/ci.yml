@@ -32,5 +32,6 @@ jobs:
       - run: npm run test:quality
       - run: npm run build
       - run: npm run test:unit
-      - run: npm run synth
-      - run: npm run synth -- -c durability=msk
+      - run: npm run cdk:nag
+      - run: node --import tsx tools/nag-summary.ts
+      - run: npm run synth:matrix

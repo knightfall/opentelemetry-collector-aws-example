@@ -48,7 +48,7 @@ Each R identifier describes a checkable requirement. Follow the task links for d
 
 ## R03
 
-**Measured resilience** — Require measured load and size for a 24-hour retryable outage, sustained catch-up, survivor capacity and enforceable storage ceilings.
+**Measured resilience** — Require measured load and size for a 24-hour retryable outage, sustained catch-up, survivor capacity and enforceable storage ceilings. Include local journal work on the busiest host, combined volume demand and the cost of all disposition and [attempt records](../decisions/README.md#adr-12).
 
 [Contract](../sizing/capacity.md) · [ADR-02](../decisions/README.md#adr-02)
 
@@ -111,7 +111,7 @@ Each R identifier describes a checkable requirement. Follow the task links for d
 
 ## R10
 
-**Persistent EBS** — Use encrypted per-host gp3, independent persistent queues, stable identities and single-owner same-AZ recovery. Retain every uncertain WAL. Fence and snapshot before any uncertain or nonempty reopen, replaying from a verified clone only.
+**Persistent EBS** — Use encrypted per-host gp3, independent persistent queues, stable identities and single-owner same-AZ recovery. Require item-level proof of completeness for every queue and independent coverage before parking work. Retain every uncertain WAL. Fence and snapshot before any uncertain or nonempty reopen, replaying from a verified clone only.
 
 [Contract](../specifications/durability.md) · [ADR-02](../decisions/README.md#adr-02)
 
@@ -120,7 +120,7 @@ Each R identifier describes a checkable requirement. Follow the task links for d
 
 ## R11
 
-**Replicated MSK** — Provision private IAM-authenticated replicated topics only in MSK mode. Require broker acknowledgement, independent group progress and replay-safe offset handling. Verify reassignment and ambiguous producer outcomes under fault.
+**Replicated MSK** — Provision private IAM-authenticated replicated topics only in MSK mode. Require broker acknowledgement, independent group progress and replay-safe offset handling. Retain [immutable attempt receipts](../decisions/README.md#adr-12) and verify reassignment and ambiguous producer outcomes under fault.
 
 [Contract](../specifications/durability.md) · [ADR-02](../decisions/README.md#adr-02)
 

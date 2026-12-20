@@ -11,6 +11,7 @@ export type BufferPlan =
       durability: 'ebs';
       walGiB: number;
       maxWalGiB: number;
+      reserveGiB?: number;
       queueBytesPerSignal: number;
       iops: number;
       throughputMiBps: number;
@@ -45,6 +46,14 @@ export type Workflow =
   | 'recoverWalVolume';
 export type Environment = {
   deploymentId: string;
+  /** Versioned host bootstrap artifact required before the first instance can launch. */
+  bootstrap?: { key: string; versionId: string; sha256: string };
+  /** Optional immutable qualification reference. It cannot override a disqualified build. */
+  qualification?: { key: string; versionId: string; sha256: string };
+  /** Local path to the bundled, immutable Lambda assets, for embedded CDK applications. */
+  functionAssetPath?: string;
+  /** Optional, separately approved GitHub environment restricted to sandbox qualification. */
+  liveCi?: { providerArn: string; repository: string; environment: string };
   env: { account: string; region: string };
   network: Network;
   listener: {

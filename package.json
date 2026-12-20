@@ -17,16 +17,22 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test:unit": "vitest run tests/unit",
+    "test:unit": "vitest run --dir tests/unit --testTimeout=30000 --maxWorkers=2",
     "synth": "cdk synth --strict --no-lookups --quiet",
+    "synth:matrix": "npm run synth && npm run synth -- -c network=import && npm run synth -- -c durability=msk && npm run synth -- -c durability=msk -c network=import",
     "lint": "node tools/lint.mjs && npm run lint:shell",
     "lint:shell": "node --import tsx tools/shellcheck.ts",
     "format:check": "prettier --check .",
-    "test:quality": "vitest run --dir tests/quality --maxWorkers=1"
+    "test:cdk": "vitest run --dir tests/infrastructure --testTimeout=30000 --maxWorkers=2",
+    "test:quality": "vitest run --dir tests/quality --maxWorkers=1",
+    "cdk:nag": "vitest run tests/infrastructure/nag.test.ts"
   },
   "dependencies": {
     "aws-cdk-lib": "2.279.0",
-    "constructs": "10.8.1"
+    "cdk-nag": "3.1.0",
+    "constructs": "10.8.1",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
