@@ -214,6 +214,7 @@ export async function rejectTemplate(
     !claim &&
     [
       'REPLAY_REVOKED',
+      'WAL_CAP',
       'UNREGISTERED_RELEASE',
       'RELEASE_MISMATCH',
       'UNQUALIFIED_READER',

@@ -391,6 +391,11 @@ export async function prepareSource(
           s.growth.phase === 'COMPLETED' ||
           preservation ||
           i.kind === 'preserve' ||
+          (i.kind === 'replace-standby' &&
+            s.growth.phase === 'EXTENDED' &&
+            s.growth.measuredAt !== undefined &&
+            s.lastDispositionAt &&
+            s.growth.measuredAt <= s.lastDispositionAt) ||
           (i.kind === 'recover' && s.snapshotId && s.preservedChangeAt)) &&
         (i.kind === 'recover'
           ? review && review.revision === s.revision && review.startId === s.startId
@@ -467,7 +472,11 @@ export async function prepareSource(
       sourceSize: measured.size,
       ...(change !== undefined ? { preservedChangeAt: change } : {}),
       keyArn: env('WAL_KEY_ARN'),
-      performance: performanceFor(inventory.buffer, v),
+      performance: performanceFor(
+        inventory.buffer,
+        v,
+        preservation || i.kind === 'preserve' ? 'preserve' : 'allocate',
+      ),
       preservationId: s.preservationId ?? w.ref.operationId,
       releaseDigest: release.candidate.sha256,
       binaryDigest: pin.collector.binarySha256,
