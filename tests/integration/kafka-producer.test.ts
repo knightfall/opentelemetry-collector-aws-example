@@ -29,25 +29,29 @@ it('observes r0042 static broker flags, exact size limit and appends across miss
     allowAutoTopicCreation: false,
     maxBytesPerPartition: 8388608,
   });
+  // End the group while all brokers are still alive, including on assertion failures.
+  await using audit = new AsyncDisposableStack();
+  audit.defer(() => reader.disconnect());
   await reader.connect();
-  run.defer(() => reader.disconnect());
   await reader.subscribe({
     topics: signals.map((signal) => 'example.' + signal),
     fromBeginning: true,
   });
   const seen = new Map<string, { topic: string; headers: Record<string, string> }>();
-  await reader.run({
-    autoCommit: false,
-    eachMessage: async ({ message, topic }) => {
-      const headers = Object.fromEntries(
-        Object.entries(message.headers ?? {}).map(([k, v]) => [
-          k,
-          Array.isArray(v) ? 'invalid' : (v?.toString() ?? ''),
-        ]),
-      );
-      for (const id of readIds(message.value!)) seen.set(id, { topic, headers });
-    },
-  });
+  const readFromBeginning = () =>
+    reader.run({
+      autoCommit: false,
+      eachMessage: async ({ message, topic }) => {
+        const headers = Object.fromEntries(
+          Object.entries(message.headers ?? {}).map(([k, v]) => [
+            k,
+            Array.isArray(v) ? 'invalid' : (v?.toString() ?? ''),
+          ]),
+        );
+        for (const id of readIds(message.value!)) seen.set(id, { topic, headers });
+      },
+    });
+  await readFromBeginning();
   const { settings } = settingsFor('msk', '01');
   const ingress = await serve(run, renderMskIngress(settings, ['b-1.example.invalid:9098']), {
     brokers: kafka.testPorts,
@@ -96,6 +100,10 @@ it('observes r0042 static broker flags, exact size limit and appends across miss
   kafka.faults.mode(api.produce, 'pass');
   expect(await traffic.send('logs', '8'.repeat(32), 'grpc')).toBe('accepted');
   expect(seen.has('5'.repeat(32))).toBe(false);
+  // The producer must survive the outage on its own. Avoid a consumer group
+  // rebalance during the fault and verify the retained log after recovery.
+  await reader.disconnect();
+  seen.clear();
   await kafka.stopBroker(3);
   await kafka.waitForReplicas('example.logs', 2);
   const quorum = '9'.repeat(32);
@@ -106,10 +114,13 @@ it('observes r0042 static broker flags, exact size limit and appends across miss
   expect(await traffic.send('logs', lost, 'http-protobuf', { timeout: 2500 })).not.toBe('accepted');
   await Promise.all([kafka.restartBroker(2), kafka.restartBroker(3)]);
   await kafka.waitForReplicas('example.logs', 3);
+  await reader.connect();
+  await readFromBeginning();
   expect(await traffic.send('logs', lost, 'http-protobuf', { timeout: 15000 })).toBe('accepted');
   await eventually(
     () => seen.has(quorum) && seen.has(lost),
     20000,
     'consumption after broker recovery',
   );
+  expect(seen.has('5'.repeat(32))).toBe(false);
 }, 150000);
