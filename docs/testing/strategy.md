@@ -1,6 +1,6 @@
 # Test strategy
 
-This is the acceptance contract for the implementation. The [scenario catalogue](scenarios.md) specifies the checks to build and the evidence each must produce. A scenario starts as **unverified**. This document makes no claim that a test runner, deployment or passing result already exists.
+This is the acceptance contract for the implementation. The [scenario catalogue](scenarios.md) specifies the checks to build and the evidence each must produce. A scenario starts as **unverified**. See the [offline checks](../../README.md#run-the-cdk-example-offline) and [local emulator results](../implementation/emulators.md) for available coverage. An API contract or a synthesized template cannot prove an AWS deployment.
 
 The main question is whether every accepted record that was eligible for a destination can still reach it after a fault. A healthy process, successful deployment or shrinking queue alone cannot answer that question. Record what entered the system, what each destination received and what remains recoverable.
 
