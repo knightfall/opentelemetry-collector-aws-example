@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { arrangeCapacity, checkReservation, saveReservation } from './capacity.js';
-import { canonical, hash, operation, requireEvidence, type Role } from './contracts.js';
+import { Blocked, canonical, hash, operation, requireEvidence, type Role } from './contracts.js';
 import { convergence } from './convergence.js';
 import { approvedTemplate, type Deployment } from './deployment-state.js';
 import { advance, sealed, withRole } from './fences.js';
@@ -194,10 +194,30 @@ export async function changeFleet(
   const label = (reverse ? 'restore-' : 'deploy-') + role;
   const phase = bootstrap ? 'BOOTSTRAPPING' : native ? 'REFRESHING' : 'UPDATING';
   const count = bootstrap ? target.inventory.fleets[role]!.desired : 1;
+  await releaseHealth(w, !bootstrap);
   await advance(w, label + '-arm', (p) =>
     withRole(p, phase, role, revision, tmpl, count, role === 'egress' ? variant : undefined),
   );
-  await releaseHealth(w, !bootstrap);
+  try {
+    await releaseHealth(w, !bootstrap);
+  } catch (error) {
+    // No child was dispatched. Revoke only our empty grant generation.
+    // A concurrent grant, controller fence or outstanding action still blocks.
+    if (error instanceof Blocked)
+      await advance(w, label + '-disarm', (p) => {
+        requireEvidence(
+          p.overrideEnabled &&
+            p.phase === phase &&
+            p.role === role &&
+            p.targetRevision === revision &&
+            p.targetTemplate === tmpl.id &&
+            p.targetVersion === tmpl.version,
+          'OVERRIDE_CHANGED',
+        );
+        return sealed(p, 'COMPENSATING');
+      });
+    throw error;
+  }
   if (bootstrap) {
     requireEvidence(
       !reverse && isDeepStrictEqual(f, await stableFleet(w, role)),

@@ -960,3 +960,114 @@ it.each(['staggered', 'hook', 'template', 'graph', 'attempt', 'zone', 'state', '
     }
   },
 );
+
+it.each(['ssm', 'instance-refresh'] as const)(
+  'disarms the unused ingress override and returns egress after an inter-fleet alarm (%s)',
+  async (strategy) => {
+    const t = await scenario(strategy, 'msk');
+    let alarm = false;
+    if (strategy === 'ssm') {
+      const original = vi.mocked(surge.arrangeCapacity).getMockImplementation()!;
+      vi.mocked(surge.arrangeCapacity).mockImplementation(
+        async (w, f, plan, revision, count, reverse) => {
+          if (f.role !== 'ingress') return original(w, f, plan, revision, count, reverse);
+          const spares = f.members.map((m, i) => ({
+            ...m,
+            id: 'i-' + String(i + 7).padStart(17, '0'),
+          }));
+          const view = {
+            ...f,
+            suspended: ['AZRebalance'],
+            members: [...f.members, ...spares],
+            desired: 6,
+          };
+          t.latest.set('ingress', view);
+          await surge.saveReservation(w, {
+            base: f,
+            previous: plan.revision,
+            revision,
+            spares,
+            activities: ['a', 'b', 'c'],
+            capacity: 6,
+            reservedAt: t.now(),
+            suspendedByUs: true,
+          });
+          return view;
+        },
+      );
+      const invoke = vi.mocked(Run.prototype.child).getMockImplementation()!;
+      vi.mocked(Run.prototype.child).mockImplementation(async function (
+        this: Run,
+        id,
+        name,
+        input,
+        seconds,
+      ) {
+        if (input.kind === 'update' && input.role === 'ingress' && input.rollback) {
+          const row = await scaling.reservation(this, 'ingress', true);
+          expect(row.changed).toEqual([]);
+          t.latest.set('ingress', row.base);
+        }
+        return invoke.call(this, id, name, input, seconds);
+      });
+    }
+    vi.mocked(health.releaseHealth).mockImplementation(async (w) => {
+      const p = (
+        await w.db.get<{ role?: Role; phase: string; overrideEnabled?: boolean }>(key('PENDING'))
+      ).value;
+      if (
+        !alarm &&
+        p?.role === 'ingress' &&
+        p.overrideEnabled &&
+        ['UPDATING', 'REFRESHING'].includes(p.phase)
+      ) {
+        alarm = true;
+        throw new Blocked('RELEASE_ALARM');
+      }
+    });
+    const result = await t.invoke();
+    expect(alarm).toBe(true);
+    expect(result).toMatchObject({
+      status: 'FAILED',
+      phase: 'ROLLED_BACK',
+      observedRevision: 'r0041',
+    });
+    expect(t.records.some((r) => r.includes('-ingress-r0042-'))).toBe(false);
+    expect(t.records.filter((r) => r.includes('Collectors-egress-r'))).toEqual([
+      expect.stringContaining('-egress-r0042-01-maina-mainb'),
+      expect.stringContaining('-egress-r0041-10-mainb-maina'),
+    ]);
+    expect((await t.db.get(key('PENDING'))).value).toBeUndefined();
+    expect((await t.db.get(key('ROUTES'))).value).toEqual({
+      ingress: ['main', 'a'],
+      allowed: ['main', 'a'],
+      phase: 'OPEN',
+      routeGeneration: 9,
+    });
+    expect(t.latest.get('ingress')).toEqual(view('ingress', 1));
+    expect(t.latest.get('egress')).toEqual(view('egress', 1));
+    expect(t.writes()).toBe(0);
+  },
+);
+
+it.each(['grant', 'effect'] as const)(
+  'does not reverse an armed ingress generation with an unsettled %s',
+  async (fault) => {
+    const t = await scenario('instance-refresh', 'msk');
+    vi.mocked(health.releaseHealth).mockImplementation(async (w) => {
+      const p = (await w.db.get<{ role?: Role; phase: string }>(key('PENDING'))).value;
+      if (p?.role !== 'ingress' || p.phase !== 'REFRESHING') return;
+      if (fault === 'grant') await t.seed('PENDING', { ...p, granted: ['other'] });
+      else
+        await t.seed('LOCK#ROLLOUT', {
+          ...(await w.db.get<object>(key('LOCK#ROLLOUT'))).value,
+          outstanding: ['unverified'],
+        });
+      throw new Blocked('RELEASE_ALARM');
+    });
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+    expect(t.records.some((r) => r.includes('Collectors-egress-r0041-'))).toBe(false);
+    expect(t.writes()).toBe(0);
+    expect((await t.db.get(key('PENDING'))).value).toMatchObject({ grantsState: 'BLOCKED' });
+  },
+);

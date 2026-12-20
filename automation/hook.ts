@@ -188,13 +188,12 @@ async function register(
     };
     changes.push(put(stored, secret));
   }
-  const parked = await db.get<{ disabled?: Route[] }>(deployment(s.id, 'PENDING'));
   const previous = await db.get<{ parked: Route[] }>(deployment(s.id, 'HOOK_PLAN#' + attemptId));
-  const plan = previous.value ?? {
-    parked:
-      selector.transition === 'terminate' && s.mode === 'ebs' ? (parked.value?.disabled ?? []) : [],
-  };
-  if (!previous.value) changes.push(check(parked), put(previous, plan));
+  // A hook cannot request parking on behalf of the fleet. The drain worker
+  // holds the host lease and derives eligible routes from its actual writer
+  // and the current pending plan. Preserve an existing dispatch on redelivery.
+  const plan = previous.value ?? { parked: [] };
+  if (!previous.value) changes.push(put(previous, plan));
   await db.write(changes);
   const ref = { deploymentId: s.id, operationId: attemptId };
   const { instanceId, role, transition } = selector;
