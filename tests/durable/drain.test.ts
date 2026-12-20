@@ -6,8 +6,13 @@ import * as aws from '../../automation/aws.js';
 import * as commands from '../../automation/ssm.js';
 import * as health from '../../automation/drain.js';
 import { drain } from '../../automation/drainCollector.js';
-import { deployment } from '../../automation/contracts.js';
+import { deployment, hash } from '../../automation/contracts.js';
 import { initialHook } from '../../automation/hooks.js';
+import { drainedEvidence } from '../../automation/recovery-history.js';
+import { reserveUnit } from '../../automation/registry.js';
+import { settleDisk } from '../../automation/shutdown.js';
+import { queueId } from '../../collector/render/routes.js';
+import { signals } from '../../lib/configuration/schema.js';
 import { harness } from './harness.js';
 
 beforeAll(() => LocalDurableTestRunner.setupTestEnvironment({ skipTime: true }));
@@ -51,6 +56,92 @@ const p: StartPermit = {
   challenge: 'used',
 };
 const offline: UnitInspection = { state: 'STOPPED', queuedJob: false, slot: null, listeners: [] };
+
+it('pins the last A interval through a clean stop and restart without A', async () => {
+  const old: StartPermit = { ...p, routes: ['main', 'a'], state: 'STOPPED' };
+  const digest = hash('closed');
+  const source = { volumeId, owner: instanceId, uuid: bootId, queueGeneration: 1 };
+  const t = await harness(
+    'drainCollector',
+    { kind: 'drain', instanceId, role: 'ingress', targetRevision: 'r0002', parked: [] },
+    async (w) => {
+      await settleDisk(
+        w,
+        old,
+        { bootId, mount, sampledAt: w.at, collector: offline, forwarder: offline },
+        { gateDigest: hash('gate'), parked: [], times: [] },
+        false,
+      );
+      return w.success('DRAINED');
+    },
+  );
+  await t.seed('WAL#' + volumeId, {
+    ...source,
+    startId: old.startId,
+    revision: old.revision,
+    disposition: 'OPEN',
+    parked: [],
+    mount,
+  });
+  await t.seed('START#' + instanceId + '#first', old);
+  await t.seed('ROUTES', {
+    allowed: ['main'],
+    ingress: ['main'],
+    routeGeneration: 2,
+    phase: 'OPEN',
+  });
+  vi.spyOn(aws, 'invokeControl').mockImplementation(async (_s, _name, request) => ({
+    ...request,
+    writerFenced: true,
+    from: '1',
+    through: '10',
+    complete: true,
+    gaps: 0,
+    unknown: 0,
+    permanent: 0,
+    digest,
+    queues: old.routes.flatMap((route) =>
+      signals.map((signal) => ({
+        route,
+        signal,
+        admitted: '1',
+        delivered: '1',
+        pending: '0',
+        itemDigest: hash(queueId(route, signal) + '\0'),
+      })),
+    ),
+  }));
+  expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED' });
+  const next: StartPermit = {
+    ...p,
+    startId: 'second',
+    state: 'STARTING',
+    operationId: 'update',
+    routeGeneration: 2,
+    revision: 'r0002',
+    volumeGeneration: 2,
+    challenge: hash('next'),
+    graphDigest: hash('r0002'),
+    expiresAt: t.now() + 80,
+  };
+  await t.db.write(await reserveUnit(t.db, 'example', next, t.now()));
+  const opened = (await t.db.get<WalRecord>(deployment('example', 'WAL#' + volumeId))).value!;
+  const disk = { ...opened, ...source, startId: next.startId };
+  const rows = await drainedEvidence(t.db, 'example', disk, ['main']);
+  expect(rows).toHaveLength(3);
+  expect(rows.every((row) => row.route === 'a' && row.pending === '0')).toBe(true);
+  expect(opened).not.toHaveProperty('journalDigest');
+  await expect(
+    drainedEvidence(t.db, 'example', { ...disk, queueGeneration: 2 }, ['main']),
+  ).rejects.toThrow('JOURNAL_IDENTITY');
+  await expect(drainedEvidence(t.db, 'example', disk, ['main', 'a'])).rejects.toThrow(
+    'DRAINED_ROUTE_CONFLICT',
+  );
+  await t.seed('START#' + instanceId + '#first', { ...old, state: 'RUNNING' });
+  await expect(drainedEvidence(t.db, 'example', disk, ['main'])).rejects.toThrow(
+    'DRAINED_ROUTE_CONFLICT',
+  );
+}, 30000);
 
 async function setup(
   fault?:

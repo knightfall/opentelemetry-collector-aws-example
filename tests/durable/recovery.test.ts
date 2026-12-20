@@ -464,8 +464,12 @@ async function replacementCase() {
   vi.stubEnv('REPLACEMENT_ROLE_ARN', 'arn:aws:iam::111122223333:role/replacement');
   vi.stubEnv('ENROLLMENT_ROLE_ARN', 'arn:aws:iam::111122223333:role/enrollment');
   const sessions: string[] = [];
+  const policies: {
+    Statement: { Action: string | string[]; Resource: string | string[]; Condition?: object }[];
+  }[] = [];
   sdkSend(STSClient.prototype).mockImplementation(async (cmd) => {
     if (!(cmd instanceof AssumeRoleCommand) || !cmd.input.Policy) throw new Error();
+    policies.push(JSON.parse(cmd.input.Policy));
     sessions.push(cmd.input.RoleArn!.split('/')[1]!);
     return {
       Credentials: { AccessKeyId: 'fixture', SecretAccessKey: 'fixture', SessionToken: 'fixture' },
@@ -571,7 +575,7 @@ async function replacementCase() {
       },
     };
   });
-  return { ...t, sessions };
+  return { ...t, sessions, policies };
 }
 
 it('replaces a grown WAL in delegated Standby exactly once, preserving performance and proof without starting any service', async () => {
@@ -593,6 +597,25 @@ it('replaces a grown WAL in delegated Standby exactly once, preserving performan
     'replacement',
   ]);
   expect(t.copies[0]).toMatchObject({ Size: 515, Iops: 9000, Throughput: 300 });
+  for (const action of ['ec2:CreateVolume', 'ec2:AttachVolume', 'ec2:DetachVolume']) {
+    const matches = t.policies.filter((p) => p.Statement.flatMap((s) => s.Action).includes(action));
+    expect(matches).toHaveLength(1);
+    const grants = matches[0]!.Statement.filter((s) =>
+      [s.Action].flat().includes('kms:CreateGrant'),
+    );
+    expect(grants, action).toEqual(
+      action === 'ec2:DetachVolume'
+        ? []
+        : [
+            {
+              Effect: 'Allow',
+              Action: 'kms:CreateGrant',
+              Resource: 'kms',
+              Condition: { Bool: { 'kms:GrantIsForAWSResource': 'true' } },
+            },
+          ],
+    );
+  }
   expect((await t.db.get(deployment(example.id, 'WAL#' + replacementId))).value).toMatchObject({
     disposition: 'NEW_EMPTY',
     mount: { creation: 'COMPLETE' },

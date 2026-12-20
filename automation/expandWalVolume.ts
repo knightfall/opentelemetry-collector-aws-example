@@ -2,7 +2,14 @@ import { DescribeVolumesModificationsCommand, ModifyVolumeCommand } from '@aws-s
 import { bounded, env, type Scope } from './aws.js';
 import { inventoryOf } from './configureInventory.js';
 import { compute, describeVolume, exactAttachment, inspectInstance, tag } from './compute.js';
-import { Blocked, deployment, requireEvidence, type WorkflowInput } from './contracts.js';
+import {
+  Blocked,
+  canonical,
+  deployment,
+  requireEvidence,
+  type WorkflowInput,
+} from './contracts.js';
+import { cancelPrepared } from './intents.js';
 import {
   checkBudget,
   changeState,
@@ -67,10 +74,16 @@ export async function verifyDisk(s: Scope, wal: WalRecord) {
   return v.Size;
 }
 export async function modification(s: Scope, id: string) {
-  const result = await compute(s).send(
-    new DescribeVolumesModificationsCommand({ VolumeIds: [id] }),
-    bounded(),
-  );
+  const result = await compute(s)
+    .send(new DescribeVolumesModificationsCommand({ VolumeIds: [id] }), bounded())
+    .catch((error: unknown) => {
+      // Only the modification record is absent. Disk identity is verified
+      // separately. After issue this is still an inconclusive observation.
+      if (error instanceof Error && error.name === 'InvalidVolumeModification.NotFound')
+        return undefined;
+      throw error;
+    });
+  if (!result) return undefined;
   const v = result.VolumesModifications?.[0];
   requireEvidence(
     !result.NextToken &&
@@ -145,7 +158,7 @@ async function planGrowth(w: Run, input: Grow, wal: WalRecord, sampledAt: number
   const quota = await w.read('read-gp3-quotas', () => limits(w.s));
   const totalGiB = await w.read('read-gp3-usage', () => storageUsage(w.s));
   const modifyingGiB = await w.read('read-gp3-changes', () => changesInProgress(w.s));
-  const history = await w.read('modification-budget', async (now) => {
+  const { history, checkedAtMs } = await w.read('modification-budget', async (now) => {
     const m = await modification(w.s, wal.volumeId);
     requireEvidence(
       !m || (m.ModificationState === 'completed' && m.StartTime && m.TargetSize === size),
@@ -160,7 +173,7 @@ async function planGrowth(w: Run, input: Grow, wal: WalRecord, sampledAt: number
     );
     const history = previous.filter((time) => time > now - 86400);
     checkBudget({ now, size, target, history, ...quota, totalGiB, modifyingGiB });
-    return history;
+    return { history, checkedAtMs: m?.StartTime?.getTime() ?? null };
   });
   await w.write('report-growth-limits', () =>
     emit(w.s, {
@@ -178,64 +191,99 @@ async function planGrowth(w: Run, input: Grow, wal: WalRecord, sampledAt: number
     phase: 'REQUESTED',
     originalBytes: latest.total,
   };
-  const usable = await w.effect<{ start: number }>({
+  const request = {
     id: 'resize-' + wal.volumeId,
-    verb: 'ModifyVolume',
+    verb: 'ModifyVolume' as const,
     parameters: { ...plan, volumeId: wal.volumeId },
-    interval: 30,
-    seconds: Math.max(1, w.deadline - w.at - 90),
-    prepare: async () => {
-      const current = await activeWal(w.db, w.s, input);
-      const g = current.value.growth;
-      if (g && g.phase !== 'COMPLETED') {
-        sameChange(g, plan);
-        return [];
+  };
+  const usable = await w
+    .effect<{ start: number }>({
+      ...request,
+      interval: 30,
+      seconds: Math.max(1, w.deadline - w.at - 90),
+      guard: async (now) => {
+        const current = await activeWal(w.db, w.s, input);
+        requireEvidence(canonical(current.value.growth) === canonical(wal.growth), 'GROWTH_FENCED');
+        requireEvidence(
+          now - sampledAt <= 120 &&
+            now - latest.time <= 180 &&
+            diskBinding(current.value).identity === diskBinding(wal).identity &&
+            (await verifyDisk(w.s, wal)) === size,
+          'PRESSURE_STALE',
+        );
+        const prior = await modification(w.s, wal.volumeId);
+        requireEvidence(
+          prior
+            ? prior.ModificationState === 'completed' &&
+                prior.TargetSize === size &&
+                prior.StartTime?.getTime() === checkedAtMs
+            : checkedAtMs === null,
+          'MODIFICATION_OUTSTANDING',
+        );
+        // Persist the target with ISSUING, never on the earlier reservation.
+        return [put(current, { ...current.value, growth: plan })];
+      },
+      issue: async () => {
+        const result = await compute(w.s).send(
+          new ModifyVolumeCommand({ VolumeId: wal.volumeId, Size: target }),
+          bounded(),
+        );
+        return result.VolumeModification?.StartTime?.toISOString();
+      },
+      observe: async () => {
+        const m = await modification(w.s, wal.volumeId);
+        if (
+          changeState(m, wal.volumeId, size, target, plan.startedAt) === 'waiting' ||
+          !m?.StartTime
+        )
+          return { state: 'waiting' };
+        if ((await verifyDisk(w.s, wal)) !== target) return { state: 'waiting' };
+        return { state: 'verified', result: { start: Math.floor(m.StartTime.getTime() / 1000) } };
+      },
+      commit: async ({ start }) => {
+        const current = await activeWal(w.db, w.s, input);
+        sameChange(current.value.growth, plan);
+        return [
+          put(current, {
+            ...current.value,
+            modificationTimes: [...history, start],
+            growth: { ...plan, phase: 'USABLE', changedAt: start },
+          }),
+        ];
+      },
+    })
+    .catch(async (error: unknown) => {
+      if (!(error instanceof Blocked)) throw error;
+      const cancelled = await w.read('withdraw-unissued-resize', (now) =>
+        cancelPrepared(
+          w.db,
+          w.ref,
+          {
+            actionId: w.id(request.id),
+            verb: request.verb,
+            parameters: request.parameters,
+            leases: [...w.leases],
+          },
+          now,
+          error.code,
+          async () => {
+            const current = await activeWal(w.db, w.s, input);
+            requireEvidence(
+              canonical(current.value.growth) === canonical(wal.growth),
+              'GROWTH_FENCED',
+            );
+            return [{ before: current }, ...(await dequeue(w, current.value))];
+          },
+        ),
+      );
+      if (cancelled) {
+        await w.unlockAll();
+        if (error.code === 'PRESSURE_STALE' || error.code === 'MODIFICATION_OUTSTANDING')
+          return null;
       }
-      return [put(current, { ...current.value, growth: plan })];
-    },
-    guard: async (now) => {
-      const current = await activeWal(w.db, w.s, input);
-      sameChange(current.value.growth, plan);
-      requireEvidence(
-        now - sampledAt <= 120 &&
-          now - latest.time <= 180 &&
-          diskBinding(current.value).identity === diskBinding(wal).identity &&
-          (await verifyDisk(w.s, wal)) === size,
-        'PRESSURE_STALE',
-      );
-      const prior = await modification(w.s, wal.volumeId);
-      requireEvidence(
-        !prior || prior.ModificationState === 'completed',
-        'MODIFICATION_OUTSTANDING',
-      );
-      return [{ before: current }];
-    },
-    issue: async () => {
-      const result = await compute(w.s).send(
-        new ModifyVolumeCommand({ VolumeId: wal.volumeId, Size: target }),
-        bounded(),
-      );
-      return result.VolumeModification?.StartTime?.toISOString();
-    },
-    observe: async () => {
-      const m = await modification(w.s, wal.volumeId);
-      if (changeState(m, wal.volumeId, size, target, plan.startedAt) === 'waiting' || !m?.StartTime)
-        return { state: 'waiting' };
-      if ((await verifyDisk(w.s, wal)) !== target) return { state: 'waiting' };
-      return { state: 'verified', result: { start: Math.floor(m.StartTime.getTime() / 1000) } };
-    },
-    commit: async ({ start }) => {
-      const current = await activeWal(w.db, w.s, input);
-      sameChange(current.value.growth, plan);
-      return [
-        put(current, {
-          ...current.value,
-          modificationTimes: [...history, start],
-          growth: { ...plan, phase: 'USABLE', changedAt: start },
-        }),
-      ];
-    },
-  });
+      throw error;
+    });
+  if (!usable) return 'deferred' as const;
   return { ...plan, phase: 'USABLE' as const, changedAt: usable.start };
 }
 
@@ -397,6 +445,7 @@ export async function expand(w: Run) {
     const sampledAt = await witness(w, wal, key);
     await w.lock(key, 'poll-device');
     const target = await planGrowth(w, input, wal, sampledAt);
+    if (target === 'deferred') return w.success('RESIZE_NOT_ISSUED', wal.revision, true);
     if (!target) {
       await w.change('pressure-relieved', () => dequeue(w, wal));
       return w.success('PRESSURE_CLEARED', wal.revision, true);

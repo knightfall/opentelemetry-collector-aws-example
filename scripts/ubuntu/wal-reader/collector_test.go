@@ -18,7 +18,7 @@ import (
 )
 
 // Create the stores using the reviewed binary itself. Hold local exports open
-// and interrupt only this disposable child after three accepted requests.
+// and interrupt only this disposable child after all, one or no signals arrive.
 func TestRealCollectorCrashCopy(t *testing.T) {
 	collector := os.Getenv("OTELCOL_BINARY")
 	source, err := os.Open(collector)
@@ -33,6 +33,15 @@ func TestRealCollectorCrashCopy(t *testing.T) {
 	if fmt.Sprintf("%x", digest.Sum(nil)) != "febca994f386b476fc8548931f7b0fc1947a6b4f112496af029de0db37d37cc5" {
 		t.Fatal("unexpected binary")
 	}
+	for _, inputs := range []int{3, 1, 0} {
+		t.Run(fmt.Sprintf("%d-signals", inputs), func(t *testing.T) {
+			inspectCrashCopy(t, collector, inputs)
+		})
+	}
+}
+
+func inspectCrashCopy(t *testing.T, collector string, inputs int) {
+	t.Helper()
 	bind := func() net.Listener {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -132,10 +141,10 @@ service:
 				names["otelcol_receiver_accepted_log_records"] != 0) {
 				t.Fatal("unexpected idle metrics")
 			}
-			if active && (names["otelcol_exporter_in_flight_requests"] != 3 ||
+			if active && (names["otelcol_exporter_in_flight_requests"] != inputs ||
 				names["otelcol_receiver_accepted_log_records"] == 0 ||
-				names["otelcol_receiver_accepted_metric_points"] == 0 ||
-				names["otelcol_receiver_accepted_spans"] == 0) {
+				(inputs == 3 && (names["otelcol_receiver_accepted_metric_points"] == 0 ||
+					names["otelcol_receiver_accepted_spans"] == 0))) {
 				time.Sleep(50 * time.Millisecond)
 				continue
 			}
@@ -152,6 +161,10 @@ service:
 		"traces":  `{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"01010101010101010101010101010101","spanId":"0101010101010101","name":"fixture"}]}]}]}`,
 		"metrics": `{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"test","gauge":{"dataPoints":[{"asInt":"1"}]}}]}]}]}`,
 	} {
+		ids = append(ids, "exporter_otlp_http_a_"+signal)
+		if inputs == 0 || (inputs == 1 && signal != "logs") {
+			continue
+		}
 		accepted := false
 		for range 100 {
 			resp, err := client.Post("http://"+address+"/v1/"+signal, "application/json", strings.NewReader(data))
@@ -165,9 +178,10 @@ service:
 		if !accepted {
 			t.Fatal("Collector did not accept " + signal)
 		}
-		ids = append(ids, "exporter_otlp_http_a_"+signal)
 	}
-	observe(true)
+	if inputs > 0 {
+		observe(true)
+	}
 	if err := cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -177,6 +191,12 @@ service:
 		t.Fatal("real inventory incompatible")
 	}
 	for _, r := range reports {
+		if inputs == 0 || (inputs == 1 && !strings.HasSuffix(r.ID, "_logs")) {
+			if !r.Uninitialized || r.Decodable || r.Items != 0 || r.Pending != 0 || r.Dispatched != 0 {
+				t.Fatal("unused queue was not isolated for journal verification")
+			}
+			continue
+		}
 		items := uint64(1)
 		if r.ID == "exporter_otlp_http_a_logs" {
 			items = 2
