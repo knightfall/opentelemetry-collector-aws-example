@@ -38,7 +38,17 @@ import { check, required } from './store.js';
 export async function replaceStandby(w: Run, i: StandbyInput, s: Protected) {
   const id = i.instanceId;
   const plan = await startPlan(w, 'ingress', i.revision);
-  const guard = async () => (await inStandby(w, i, s.az)).guards;
+  const guard = async () => {
+    const { node, guards } = await inStandby(w, i, s.az);
+    requireEvidence(
+      node.maxWalGiB &&
+        Number.isSafeInteger(node.maxWalGiB) &&
+        s.performance.size <= node.maxWalGiB &&
+        node.maxWalGiB <= 65536,
+      'WAL_CAP',
+    );
+    return guards;
+  };
   const spec = copyPlan(w, s, 'REPLACEMENT');
   const disk = await allocate(w, s, spec, guard);
   await w.unlock(); // The predecessor is permanently claimed, keep only the delegated leases.

@@ -548,6 +548,17 @@ it('preserves provisioned size, IOPS and throughput without exceeding the cap', 
   expect(performanceFor(plan, disk)).toEqual({ size: 515, iops: 9000, throughput: 250 });
   expect(() => performanceFor(plan, { ...disk, Size: 701 })).toThrow();
   expect(() => performanceFor(plan, { ...disk, Iops: 0 })).toThrow();
+  const lower = { ...plan, maxWalGiB: 400 };
+  expect(performanceFor(lower, disk, 'preserve')).toEqual({
+    size: 515,
+    iops: 9000,
+    throughput: 125,
+  });
+  expect(() => performanceFor(lower, disk, 'allocate')).toThrow('WAL_CAP');
+  for (const patch of [{ Size: 65537 }, { Size: 515.5 }, { Iops: 0 }, { Throughput: -1 }])
+    expect(() => performanceFor(lower, { ...disk, ...patch }, 'preserve')).toThrow();
+  for (const maxWalGiB of [0, 342, 65537])
+    expect(() => performanceFor({ ...lower, maxWalGiB }, disk, 'preserve')).toThrow();
 });
 
 it('accepts only a verified effective compliance lock without cooling off or weakened retention', () => {

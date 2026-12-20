@@ -401,7 +401,7 @@ const childFlow: Flow = async (parent) => {
   );
   return { ...outcome, workId: parent.ref.workId };
 };
-async function replacementCase() {
+async function replacementCase(maxWalGiB = 700) {
   const t = await setup(replacement, childFlow);
   const op = t.ref.operationId;
   await t.seed('WAL#' + volumeId, { ...wal, protectedBy: op });
@@ -468,6 +468,7 @@ async function replacementCase() {
   );
   vi.spyOn(disks, 'inspectInstance').mockImplementation(async () => ({
     id: instanceId,
+    maxWalGiB,
     state: 'running',
     fleet: 'ingress',
     subnet: 'subnet',
@@ -646,6 +647,18 @@ it('replaces a grown WAL in delegated Standby exactly once, preserving performan
   expect(
     (await t.db.get(deployment(example.id, 'SLOT#' + instanceId + '#collector'))).value,
   ).toBeUndefined();
+}, 30000);
+
+it('blocks a Standby allocation above the approved host template limit', async () => {
+  const t = await replacementCase(515);
+  const current = await t.db.get<object>(deployment(example.id, 'INVENTORY'));
+  await t.seed('INVENTORY', {
+    ...current.value,
+    buffer: { durability: 'ebs', walGiB: 600, maxWalGiB: 700, iops: 6000, throughputMiBps: 250 },
+  });
+  const result = await t.invoke();
+  expect(t.effects).toEqual(['detach', 'snapshot', 'lock']);
+  expect(result).toMatchObject({ status: 'BLOCKED', reasonCode: 'WAL_CAP' });
 }, 30000);
 
 it('retains an approved, locked predecessor under the stock Collector hold before launching a worker', async () => {
@@ -1001,8 +1014,7 @@ it.each([
   30000,
 );
 
-async function interruptedGrowth(phase: 'REQUESTED' | 'USABLE' | 'EXTENDED') {
-  const t = await interrupted('lost-host');
+function resize(phase: 'REQUESTED' | 'USABLE' | 'EXTENDED') {
   const growth = {
     phase,
     mappingGeneration: 1,
@@ -1014,29 +1026,167 @@ async function interruptedGrowth(phase: 'REQUESTED' | 'USABLE' | 'EXTENDED') {
     ...(phase === 'REQUESTED' ? {} : { changedAt: 480 }),
     ...(phase === 'EXTENDED' ? { geometryBytes: 515 * 2 ** 30 } : {}),
   };
-  await t.seed('WAL#' + volumeId, { ...t.open, growth });
-  t.behavior.change = {
+  const change: VolumeModification = {
     VolumeId: volumeId,
     OriginalSize: 343,
     TargetSize: 515,
     StartTime: new Date(480000),
     ModificationState: phase === 'REQUESTED' ? 'optimizing' : 'completed',
   };
+  return { growth, change };
+}
+async function interruptedGrowth(phase: 'REQUESTED' | 'USABLE' | 'EXTENDED') {
+  const t = await interrupted('lost-host');
+  const { growth, change } = resize(phase);
+  await t.seed('WAL#' + volumeId, { ...t.open, growth });
+  t.behavior.change = change;
   return { ...t, growth };
 }
-async function measuredGrowth() {
-  const t = await interruptedGrowth('EXTENDED');
-  const growth = { ...t.growth, startedAt: 200, changedAt: 300, measuredAt: 350 };
+function measuredExtension(measuredAt: number) {
+  const prior = resize('EXTENDED');
+  const growth = { ...prior.growth, startedAt: 200, changedAt: 300, measuredAt };
   // The first post-XFS measurement advances the CloudWatch baseline, then
   // dequeues the reservation while EC2 is still optimizing.
-  const measured = { ...t.open, attachedAt: growth.changedAt, growth, modificationTimes: [240] };
-  await t.seed('WAL#' + volumeId, measured);
-  Object.assign(t.behavior.change!, {
+  const change: VolumeModification = {
+    ...prior.change,
     StartTime: new Date(240000),
     ModificationState: 'optimizing',
-  });
-  return { ...t, measured };
+  };
+  return { change, disk: { attachedAt: growth.changedAt, growth, modificationTimes: [240] } };
 }
+async function measuredGrowth() {
+  const t = await interrupted('lost-host');
+  const { change, disk } = measuredExtension(350);
+  const measured = { ...t.open, ...disk };
+  await t.seed('WAL#' + volumeId, measured);
+  t.behavior.change = change;
+  return { ...t, measured, growth: disk.growth };
+}
+async function lowerCeiling(t: Awaited<ReturnType<typeof setup>>) {
+  const current = { walGiB: 343, maxWalGiB: 400, iops: 6000, throughputMiBps: 250 };
+  const previous = { ...current, maxWalGiB: 700, iops: 9000, throughputMiBps: 300 };
+  vi.stubEnv('MAX_WAL_GIB', '400');
+  await t.seed('INVENTORY', {
+    ...example,
+    buffer: { durability: 'ebs', ...current },
+    policy: { costCeilingRef: 'cost' },
+    policies: [
+      {
+        role: 'ebs-ingress',
+        template: { id: 'lt-123', version: 2, capacity: { wal: current } },
+        previousTemplate: { id: 'lt-123', version: 1, capacity: { wal: previous } },
+      },
+      { role: 'wal-replay' },
+    ],
+  });
+}
+it('replaces a parked Standby WAL after measured XFS growth while EC2 is optimizing', async () => {
+  const t = await replacementCase();
+  const { change, disk } = measuredExtension(310);
+  t.behavior.change = change;
+  await t.seed('WAL#' + volumeId, { ...wal, ...disk, protectedBy: t.ref.operationId });
+  const outcome = await t.invoke();
+  expect(outcome, JSON.stringify([outcome, t.effects])).toMatchObject({
+    status: 'SUCCEEDED',
+    phase: 'NEW_EMPTY',
+  });
+  expect(t.effects).toEqual(['detach', 'snapshot', 'lock', 'new', 'attach', 'enroll', 'reboot']);
+  expect(t.copies[0]).toMatchObject({ Size: 515, Iops: 9000, Throughput: 300 });
+  expect(
+    t.send.mock.calls.filter(([cmd]) => cmd instanceof DescribeVolumesModificationsCommand),
+  ).toHaveLength(2);
+  expect((await t.db.get(deployment(example.id, 'WAL#' + volumeId))).value).toMatchObject({
+    ...disk,
+    disposition: 'PARKED',
+    parked: ['a'],
+    snapshotId,
+    lockExpiresAt: t.expires,
+    preservedChangeAt: 240,
+  });
+  expect((await t.db.get(deployment(example.id, 'WAL#' + replacementId))).value).toMatchObject({
+    disposition: 'NEW_EMPTY',
+  });
+  expect((await t.db.get(deployment(example.id, 'GROWING#' + volumeId))).value).toBeUndefined();
+}, 30000);
+it.each([
+  'requested',
+  'usable',
+  'unmeasured',
+  'after-disposition',
+  'wrong-baseline',
+  'wrong-generation',
+  'wrong-geometry',
+  'other-modification',
+  'still-modifying',
+  'reservation',
+  'over-cap',
+] as const)(
+  'keeps the original attached in Standby on ambiguous or unapproved growth (%s)',
+  async (fault) => {
+    const t = await replacementCase();
+    const { change, disk } = measuredExtension(310);
+    if (fault === 'requested' || fault === 'usable' || fault === 'unmeasured') {
+      disk.attachedAt = wal.attachedAt;
+      Reflect.deleteProperty(disk.growth, 'measuredAt');
+      if (fault === 'requested') disk.growth.phase = 'REQUESTED';
+      if (fault === 'usable') disk.growth.phase = 'USABLE';
+    }
+    if (fault === 'after-disposition') disk.growth.measuredAt = 330;
+    if (fault === 'wrong-baseline') disk.attachedAt = wal.attachedAt;
+    if (fault === 'wrong-generation') disk.growth.mappingGeneration++;
+    if (fault === 'wrong-geometry') disk.growth.geometryBytes = disk.growth.originalBytes;
+    if (fault === 'other-modification') change.StartTime = new Date(241000);
+    if (fault === 'still-modifying') change.ModificationState = 'modifying';
+    if (fault === 'reservation') {
+      const id = { deploymentId: example.id, operationId: disk.growth.operationId };
+      const request = { kind: 'grow', volumeId, instanceId, mappingGeneration: 1 };
+      await t.db.seed(operationKey(id), { ...id, phase: 'BLOCKED', request });
+      await t.seed('GROWING#' + volumeId, {
+        ...request,
+        growthOperationId: id.operationId,
+        startId: writer,
+        reservedAt: 190,
+      });
+    }
+    if (fault === 'over-cap') await lowerCeiling(t);
+    t.behavior.change = change;
+    const source = { ...wal, ...disk, protectedBy: t.ref.operationId };
+    await t.seed('WAL#' + volumeId, source);
+    const outcome = await t.invoke();
+    expect(outcome).toMatchObject({ status: 'BLOCKED' });
+    if (fault === 'over-cap') expect(outcome).toHaveProperty('reasonCode', 'WAL_CAP');
+    expect(t.effects).toEqual([]);
+    expect(t.v.State).toBe('in-use');
+    expect((await t.db.get(deployment(example.id, 'WAL#' + volumeId))).value).toEqual(source);
+  },
+  30000,
+);
+it.each(['terminated', 'parked', 'lost-host'] as const)(
+  'locks the larger historical disk after a lower fleet ceiling (%s)',
+  async (state) => {
+    const t =
+      state === 'terminated'
+        ? await setup()
+        : state === 'lost-host'
+          ? await measuredGrowth()
+          : await interrupted(state);
+    await lowerCeiling(t);
+    const outcome = await t.invoke();
+    expect(outcome, JSON.stringify([outcome, t.effects])).toMatchObject({
+      status: 'SUCCEEDED',
+      phase: 'PRESERVED',
+    });
+    expect(t.effects).toEqual(['snapshot', 'lock']);
+    expect((await t.db.get(deployment(example.id, 'WAL#' + volumeId))).value).toMatchObject({
+      disposition: 'PARKED',
+      sourceSize: 515,
+      performance: { size: 515, iops: 9000, throughput: 300 },
+      snapshotId,
+      lockExpiresAt: t.expires,
+    });
+  },
+  30000,
+);
 it('preserves a measured EXTENDED disk during EC2 optimization after the baseline advanced', async () => {
   const t = await measuredGrowth();
   expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'PRESERVED' });

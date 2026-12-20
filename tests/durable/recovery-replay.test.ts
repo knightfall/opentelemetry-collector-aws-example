@@ -336,6 +336,7 @@ async function fixture(
     vi.stubEnv(key, value);
 
   const faults = {
+    lowerCeilingAt: '',
     lateReconcile: false,
     wrongReconcile: false,
     failedReconcile: false,
@@ -522,9 +523,19 @@ async function fixture(
     },
   };
   const host = { ...common, HostRole: 'wal-replay', TemplateGeneration: '9' };
+  const lowerCeiling = async () => {
+    const current = await db.get<object>(deployment(example.id, 'INVENTORY'));
+    await seed('INVENTORY', { ...current.value, buffer: { ...buffer, maxWalGiB: 400 } });
+  };
   sdkSend(compute(example)).mockImplementation(async (cmd) => {
     if (cmd instanceof DescribeVolumesCommand) {
       const { VolumeIds, Filters } = cmd.input;
+      if (
+        Filters?.some((f) => f.Name === 'tag:Purpose' && f.Values?.includes(faults.lowerCeilingAt))
+      ) {
+        faults.lowerCeilingAt = '';
+        await lowerCeiling();
+      }
       return {
         Volumes: [...volumes, rootVolume].filter(
           (v) =>
@@ -788,6 +799,7 @@ async function fixture(
           mode: 0o700,
           actionId: receipt.actionId,
           deviceBytes: 515 * 2 ** 30,
+          filesystemBytes: 514 * 2 ** 30,
         };
         if (replay) {
           if (!r.reconcile) return { ...receipt, mount };
@@ -975,8 +987,86 @@ async function fixture(
     };
   };
   vi.spyOn(commands, 'inspect').mockImplementation((w) => w.read('host-inspect', inspect));
-  return { ...t, faults, volumes, data, projection, proof, rows, atLaunch: () => atLaunch };
+  return {
+    ...t,
+    faults,
+    volumes,
+    data,
+    projection,
+    proof,
+    rows,
+    lowerCeiling,
+    atLaunch: () => atLaunch,
+  };
 }
+
+it.each([240, 241])(
+  'checks a sealed measured growth start of %i without needing live modification history',
+  async (preservedChangeAt) => {
+    const t = await fixture();
+    const source = deployment(example.id, 'WAL#' + volumeId);
+    await t.db.seed(source, {
+      ...(await t.db.get<object>(source)).value,
+      sourceSize: 515,
+      attachedAt: 300,
+      modificationTimes: [240],
+      preservedChangeAt,
+      growth: {
+        phase: 'EXTENDED',
+        mappingGeneration: 2,
+        operationId: 'earlier-grow',
+        size: 343,
+        target: 515,
+        originalBytes: 342 * 2 ** 30,
+        geometryBytes: 514 * 2 ** 30,
+        startedAt: 200,
+        changedAt: 300,
+        measuredAt: 350,
+      },
+    });
+    const result = await t.invoke();
+    if (preservedChangeAt === 240) {
+      expect(result).toMatchObject({ status: 'SUCCEEDED', phase: 'PARKED' });
+      expect(t.effects).toContain('create-REPLAY');
+    } else {
+      expect(result).toMatchObject({ status: 'BLOCKED', reasonCode: 'GROWTH_UNVERIFIED' });
+      expect(t.effects).toEqual([]);
+    }
+  },
+  30000,
+);
+it('rejects replay of a locked 515 GiB source above the new ceiling before taking its lease', async () => {
+  const t = await fixture();
+  vi.stubEnv('MAX_WAL_GIB', '400');
+  await t.lowerCeiling();
+  const source = deployment(example.id, 'WAL#' + volumeId);
+  await t.db.seed(source, {
+    ...(await t.db.get<object>(source)).value,
+    sourceSize: 515,
+    performance: { size: 515, iops: 8000, throughput: 250 },
+  });
+  const baseline = await t.db.get(source);
+  expect(await t.invoke()).toMatchObject({ status: 'BLOCKED', reasonCode: 'WAL_CAP' });
+  expect(t.effects).toEqual([]);
+  expect(await t.db.get(source)).toEqual(baseline);
+  expect((await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value).toBeUndefined();
+  expect((await t.db.get(operation(t.ref, 'PREFLIGHT_REJECTED'))).value).toMatchObject({
+    reasonCode: 'WAL_CAP',
+  });
+}, 30000);
+it.each(['INSPECT', 'REPLAY'])(
+  'holds a lower ceiling racing the %s copy lookup before CreateVolume',
+  async (purpose) => {
+    const t = await fixture();
+    t.faults.lowerCeilingAt = purpose;
+    const result = await t.invoke();
+    expect(t.faults.lowerCeilingAt).toBe('');
+    expect(t.effects).not.toContain('create-' + purpose);
+    expect(t.volumes).toHaveLength(purpose === 'INSPECT' ? 1 : 2);
+    expect(result).toMatchObject({ status: 'BLOCKED' });
+  },
+  30000,
+);
 
 it('keeps all five physical identities in the audit but opens only the three pending items after clone reconciliation', async () => {
   const t = await fixture('r0043', false, true);

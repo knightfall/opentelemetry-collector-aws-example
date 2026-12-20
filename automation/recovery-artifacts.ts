@@ -115,6 +115,19 @@ export async function preflightRegistration(w: Run, s: Source, a: RecoveryApprov
   requireEvidence(!a.preserveOnly, 'PRESERVATION_ONLY');
   const registration = await replayRegistration(w);
   const { generation, replay } = registration;
+  // A locked source can outlive its original ceiling. Reject a known
+  // oversize copy before claiming the source, then recheck EC2 under lease.
+  if (s.sourceSize !== undefined) {
+    const { buffer } = registration.inventory;
+    requireEvidence(
+      buffer.durability === 'ebs' &&
+        buffer.maxWalGiB === Number(env('MAX_WAL_GIB')) &&
+        Number.isSafeInteger(s.sourceSize) &&
+        s.sourceSize > 0 &&
+        s.sourceSize <= buffer.maxWalGiB,
+      'WAL_CAP',
+    );
+  }
   // A parked row can predate the stored digest. Resolve the exact approved
   // release before taking its WAL lease, and reject conflicting recorded facts.
   const keyArn = env('WAL_KEY_ARN');

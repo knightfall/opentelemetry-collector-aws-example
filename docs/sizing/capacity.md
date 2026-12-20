@@ -87,6 +87,8 @@ Use fresh one-minute observations of the **same** host, volume, filesystem and m
 
 An issued EBS increase cannot be reversed. To lower the approved maximum during service, use a new launch template version and keep the previous version's disk policy until its hosts retire. A ceiling change before a request is issued cancels only a proven unissued resize. The monitor reports the cap and can reconsider a new pressure sample after an approved increase. Missing approval blocks growth. Preserve the reservation and reconcile an uncertain modification before authorizing any further change.
 
+Budget for [preserving a larger predecessor](../implementation/recovery.md#when-a-predecessor-exceeds-the-current-ceiling) after a ceiling reduction. Retain its actual size and locked snapshot. Each new inspection copy, replay copy or Standby replacement must still fit the current ceiling and be at least as large as the source.
+
 ## MSK envelope
 
 Use three private Standard brokers across three AZs as the minimum topology, increasing capacity in balanced increments based on broker measurements. Use a supported, pinned regional Kafka release. Validate partition count against the broker budget and consumer parallelism. Choose enough partitions for throughput and single-zone failure, with balanced distribution. Do not count more active consumers than partitions for a group.

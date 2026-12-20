@@ -28,7 +28,11 @@ import type { Run } from './runtime.js';
 import { walKey } from './shutdown.js';
 import { check, put, required, type Change } from './store.js';
 
-export function performanceFor(plan: BufferPlan, v: Volume): Performance {
+export function performanceFor(
+  plan: BufferPlan,
+  v: Volume,
+  purpose: 'allocate' | 'preserve' = 'allocate',
+): Performance {
   requireEvidence(
     plan.durability === 'ebs' &&
       v.Size &&
@@ -45,11 +49,19 @@ export function performanceFor(plan: BufferPlan, v: Volume): Performance {
       ].every((n) => Number.isSafeInteger(n) && n > 0),
     'UNKNOWN_PERFORMANCE',
   );
-  const size = Math.max(plan.walGiB, v.Size),
-    iops = Math.max(plan.iops, v.Iops),
-    throughput = Math.max(plan.throughputMiBps, v.Throughput);
-  requireEvidence(size <= plan.maxWalGiB && plan.maxWalGiB <= 65536, 'WAL_CAP');
-  return { size, iops, throughput };
+  requireEvidence(
+    plan.walGiB <= plan.maxWalGiB && plan.maxWalGiB <= 65536 && v.Size <= 65536,
+    'WAL_CAP',
+  );
+  // A previous template can leave a larger disk behind. Record the existing
+  // device for snapshot custody only. A new allocation always needs a fresh plan.
+  if (purpose === 'preserve') return { size: v.Size, iops: v.Iops, throughput: v.Throughput };
+  requireEvidence(v.Size <= plan.maxWalGiB, 'WAL_CAP');
+  return {
+    size: Math.max(plan.walGiB, v.Size),
+    iops: Math.max(plan.iops, v.Iops),
+    throughput: Math.max(plan.throughputMiBps, v.Throughput),
+  };
 }
 export function lockExpiry(
   lock: LockedSnapshotsInfo | undefined,
@@ -165,8 +177,10 @@ export async function interruptedChangeAt(w: Run, source: Source, size: number, 
       size > g.size &&
       g.target === size &&
       Number.isSafeInteger(g.startedAt) &&
-      (g.measuredAt === undefined || measured) &&
-      (g.startedAt >= source.attachedAt || (measured && g.changedAt === source.attachedAt)) &&
+      g.startedAt >= source.createdAt &&
+      (g.measuredAt === undefined
+        ? g.startedAt >= source.attachedAt
+        : measured && g.changedAt === source.attachedAt) &&
       g.startedAt <= now &&
       Number.isSafeInteger(g.originalBytes) &&
       g.originalBytes >= g.size * GiB * 0.95 &&
@@ -174,23 +188,23 @@ export async function interruptedChangeAt(w: Run, source: Source, size: number, 
     'GROWTH_MAPPING',
   );
   // A sealed snapshot uses its recorded observation after service history expires.
+  let start: number;
   if (source.snapshotId) {
-    requireEvidence(
-      source.preservedChangeAt &&
-        source.sourceSize === size &&
-        source.preservedChangeAt >= g.startedAt - 5 &&
-        source.preservedChangeAt <= now + 5,
-      'GROWTH_UNVERIFIED',
-    );
-    return source.preservedChangeAt;
+    requireEvidence(source.preservedChangeAt && source.sourceSize === size, 'GROWTH_UNVERIFIED');
+    start = source.preservedChangeAt;
+  } else {
+    const m = await modification(w.s, source.volumeId);
+    const status = changeState(m, source.volumeId, g.size, g.target, g.startedAt);
+    requireEvidence(status !== 'waiting' && m?.StartTime, 'GROWTH_UNVERIFIED');
+    start = Math.floor(m.StartTime.getTime() / 1000);
   }
-  const m = await modification(w.s, source.volumeId);
-  const status = changeState(m, source.volumeId, g.size, g.target, g.startedAt);
-  requireEvidence(status !== 'waiting' && m?.StartTime, 'GROWTH_UNVERIFIED');
-  const start = Math.floor(m.StartTime.getTime() / 1000);
   requireEvidence(
     Number.isSafeInteger(start) &&
+      start > 0 &&
+      start >= g.startedAt - 5 &&
       start <= now + 5 &&
+      (!measured ||
+        (Array.isArray(source.modificationTimes) && source.modificationTimes.at(-1) === start)) &&
       (g.phase === 'REQUESTED' ||
         (g.phase === 'USABLE' && g.changedAt === start) ||
         (g.phase === 'EXTENDED' &&
@@ -198,6 +212,7 @@ export async function interruptedChangeAt(w: Run, source: Source, size: number, 
           g.changedAt >= start - 5 &&
           g.changedAt <= now &&
           g.geometryBytes &&
+          Number.isSafeInteger(g.geometryBytes) &&
           g.geometryBytes > g.originalBytes &&
           g.geometryBytes >= g.target * GiB * 0.95 &&
           g.geometryBytes <= g.target * GiB)),
@@ -228,6 +243,9 @@ export async function sourceRecord(w: Run, source: Source) {
       s.startId === source.startId &&
       s.revision === source.revision &&
       s.mappingGeneration === source.mappingGeneration &&
+      s.attachedAt === source.attachedAt &&
+      s.sourceSize === source.sourceSize &&
+      canonical(s.modificationTimes) === canonical(source.modificationTimes) &&
       s.queueGeneration === source.queueGeneration &&
       canonical(s.drainedRoutes) === canonical(source.drainedRoutes) &&
       s.preservationId === source.preservationId &&
@@ -526,20 +544,25 @@ export async function allocate(
     interval: 10,
     seconds: 600,
     guard: async (now) => {
+      requireEvidence(!(await find()), 'EXISTING_COPY');
+      const guards = [...(await protection(w, s, now)), ...(await guard(now))];
+      // Replay guards pin the inventory version. Standby pins the rollout
+      // that prevents republishing it. Read the ceiling after those guards
+      // so an intervening policy change cannot authorize an older plan.
       const inv = await inventoryOf(w.db, w.s);
       requireEvidence(
         inv.buffer.durability === 'ebs' &&
           inv.policy.costCeilingRef &&
           inv.buffer.maxWalGiB === Number(env('MAX_WAL_GIB')) &&
           p.size <= inv.buffer.maxWalGiB &&
+          p.size >= s.sourceSize &&
           p.size >= inv.buffer.walGiB &&
           p.iops >= inv.buffer.iops &&
           p.throughput >= inv.buffer.throughputMiBps &&
           total + p.size <= quota.storageQuotaGiB,
         'ALLOCATION_LIMIT',
       );
-      requireEvidence(!(await find()), 'EXISTING_COPY');
-      return [...(await protection(w, s, now)), ...(await guard(now))];
+      return guards;
     },
     issue: async () => {
       const create = async (sdk: EC2Client) =>

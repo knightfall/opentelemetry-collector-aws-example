@@ -91,8 +91,11 @@ export async function preservedGrowth(w: Run, wal: WalRecord, sealed: boolean) {
   const slot = await w.db.get<Queue>(growthKey(w.s.id, wal.volumeId));
   const q = slot.value;
   if (!q) return [check(slot)];
+  // A measured extension and its dequeue commit together. A remaining
+  // reservation contradicts that proof, even if its owner has since failed.
   requireEvidence(
     wal.growth &&
+      wal.growth.measuredAt === undefined &&
       q.growthOperationId === wal.growth.operationId &&
       q.instanceId === wal.owner &&
       q.volumeId === wal.volumeId &&

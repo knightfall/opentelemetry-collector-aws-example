@@ -27,6 +27,12 @@ Verify the same identities again after every handoff and before starting a repla
 | Isolated managed host in Standby | The rollout delegates `replace-standby` under its host and rollout leases. The child verifies both stopped units, closed slots, the absent mount and removal from both targets before ordinary detach. It protects the predecessor, creates an empty encrypted gp3 volume, checks the size, IOPS and throughput against the grown disk and approved plan, then enrolls and reboots the host once. A new boot, new UUID, mount receipt, staged revision and post-mount metrics are required for `NEW_EMPTY`. Only the parent can request activation. |
 | Explicit review of a retained or orphaned source | A reviewer and recovery operator follow the procedure below. The controller uses the source AZ and a restricted replay host outside the serving fleet. A blocked rollout stays blocked. Parking a route or re-enabling it alone cannot authorize delivery. |
 
+### When a predecessor exceeds the current ceiling
+
+After a [ceiling reduction](../sizing/capacity.md#automatic-growth-decision), a 515 GiB predecessor can exceed a new 400 GiB fleet limit. Use verified termination preservation or a reviewed `preserveOnly` operation. Check the exact source size, IOPS and throughput, the detached original and the completed snapshot under compliance lock. Both paths end at `PRESERVED` and keep the queues parked.
+
+The larger size grants no allocation authority. A known oversized source fails replay preflight with `WAL_CAP` before taking its lease. Require a sufficient approved ceiling and a fresh review before replay. The controller checks the current inventory again before creating each inspection or replay copy. A [Standby replacement](../automation/protocol.md#replace-a-live-disk-in-standby) must also fit the approved host template. Keep the host isolated if replacement is blocked. Never shrink the disk to fit a lower ceiling.
+
 ## Preserve an interrupted source
 
 Use the review and dispatch procedure below with a fresh operation and approval ID. Resolve competing claims and isolate the former owner from its group and both targets. For a detached, parked and unmounted disk with no snapshot, use `ORDERLY` and match the original gate and journal. For an interrupted stop, unmount or detach, use `COMPUTE_STOPPED` and treat the image as crash-consistent. An attached disk requires positive EC2 evidence of a stopped or terminated instance and the exact non-root mapping before ordinary detach. If unmount completed, verify that it followed final settlement, the mount record is absent and the journal still matches.
@@ -39,7 +45,7 @@ A preservation-only approval must omit `deliveryProofDigest`. After `PRESERVED`,
 
 ### Lost host during a resize
 
-If XFS was measured while EC2 was still optimizing, the attachment baseline may equal the recorded extension time. Require that exact match, the original mapping generation and a later measurement. An optimization poll waits for an active drain lease to release. An expired lease remains fenced. After a matching preservation claim, the poll records `PRESERVATION_OWNS_GROWTH` without changing the captured measurement or recreating the released reservation.
+If XFS was measured while EC2 was still optimizing, require the attachment baseline to equal the recorded extension time. Verify the original mapping generation, the latest recorded modification start and a later filesystem measurement. A remaining maintenance reservation contradicts a measured extension. An optimization poll waits for an active drain lease to release. An expired lease remains fenced. After a matching preservation claim, the poll records `PRESERVATION_OWNS_GROWTH` without changing the captured measurement or recreating the released reservation.
 
 Keep the outstanding growth intent, including its original phase. Verify the mapping, volume, prior and target sizes, start time and EC2 status against that intent. The device must be at the exact target and the modification must be optimizing or completed. Check this again before snapshot creation. A live or conflicting maintenance owner blocks the claim. Retire a matching failed reservation only when the locked snapshot is recorded. Preserve the observed modification time with that image so later recovery does not depend on EC2 history retention.
 
