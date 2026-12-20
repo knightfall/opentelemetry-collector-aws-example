@@ -242,6 +242,14 @@ export async function protectedRecord(w: Run, s: Protected, now: number) {
 export async function protection(w: Run, s: Protected, now: number) {
   return [check(await protectedRecord(w, s, now))];
 }
+function volumeGrant(keyArn: string) {
+  return {
+    Effect: 'Allow',
+    Action: 'kms:CreateGrant',
+    Resource: keyArn,
+    Condition: { Bool: { 'kms:GrantIsForAWSResource': 'true' } },
+  };
+}
 export async function scopedMutation<T>(
   w: Run,
   statements: object[],
@@ -476,14 +484,10 @@ export async function allocate(
           },
           {
             Effect: 'Allow',
-            Action: [
-              'kms:Decrypt',
-              'kms:GenerateDataKeyWithoutPlaintext',
-              'kms:DescribeKey',
-              'kms:CreateGrant',
-            ],
+            Action: ['kms:Decrypt', 'kms:GenerateDataKeyWithoutPlaintext', 'kms:DescribeKey'],
             Resource: s.keyArn,
           },
+          volumeGrant(s.keyArn),
         ],
         create,
       );
@@ -546,6 +550,7 @@ async function changeAttachment(
                   ec2Resource(w.s, 'instance/' + instance),
                 ],
               },
+              ...(attach ? [volumeGrant(env('WAL_KEY_ARN'))] : []),
             ],
             issue,
           )

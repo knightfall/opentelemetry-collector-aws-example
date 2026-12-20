@@ -10,7 +10,7 @@ import {
   type WorkflowInput,
 } from './contracts.js';
 import { diskBinding, type WalRecord } from './growth.js';
-import type { Lock } from './leases.js';
+import { proofFor, type Lock } from './leases.js';
 import type { Run } from './runtime.js';
 import { verifyOpen, walKey } from './shutdown.js';
 import { check, put, required, remove } from './store.js';
@@ -67,8 +67,12 @@ export async function enqueue(w: Run, wal: WalRecord) {
       requireEvidence(slot.value.growthOperationId === w.ref.operationId, 'GROWTH_ALREADY_QUEUED');
       return [];
     }
-    requireEvidence(!volume.value?.owner, 'VOLUME_IN_TRANSITION');
-    return [check(disk), check(volume), put(slot, q)];
+    const changes = [check(disk), check(volume), put(slot, q)];
+    if (volume.value?.owner) {
+      requireEvidence((volume.value.expiresAt ?? Infinity) <= now, 'VOLUME_IN_TRANSITION');
+      changes.push(check(await proofFor(w.db, w.ref, 'WAL#' + wal.volumeId, volume.value, now)));
+    }
+    return changes;
   });
 }
 export async function dequeue(w: Run, wal: WalRecord) {
@@ -110,7 +114,9 @@ export async function hostAvailability(w: Run, wal: WalRecord) {
     sameSource(q, wal);
     requireEvidence(q.growthOperationId === w.ref.operationId, 'SUPERSEDED_GROWTH');
     const l = lock.value;
-    if (!l?.owner) return { free: true, at: 0 };
+    // This is permission only to attempt a claim. reserve and acquire both
+    // require the exact predecessor fence and a matching lock version.
+    if (!l?.owner || (l.expiresAt ?? Infinity) <= now) return { free: true, at: 0 };
     const proof = q.witness;
     const usable =
       proof &&
