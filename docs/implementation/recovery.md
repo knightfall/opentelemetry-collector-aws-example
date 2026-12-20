@@ -102,6 +102,8 @@ Read `OP#<deploymentId>#<operationId>` and the related deployment records.
 
 ## Local verification
 
+Run the [isolated Ubuntu checks](host.md#reproduce-local-checks) with a fresh package. Confirm that the installer restricts the write-capable helper to the recovery role and that only the selected synthetic queue changes on the second XFS copy. The guest's test plan crosses boots for this exercise. Production still requires current operation, boot, mount, proof and lease checks.
+
 ```bash
 npm run test:unit -- recoverWalVolume
 npm run test:automation -- recovery-permits

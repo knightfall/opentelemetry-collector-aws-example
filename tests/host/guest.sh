@@ -20,15 +20,15 @@ if [[ $phase == candidate ]]; then
   echo "OTEL_VM_PASS $phase"
   systemctl poweroff --no-block
   exit
-elif [[ $phase == seed ]]; then
+elif [[ $phase == seed || $phase == replayseed ]]; then
   [[ ! -e /dev/nvme0n1 ]]
   /usr/bin/python3 -I /media/otel/seed.py
   systemctl mask systemd-networkd-wait-online.service
 else
-  [[ $(cat /sys/class/block/nvme0n1/device/serial) =~ ^vol0123456789abcdef[01]$ ]]
+  [[ $(cat /sys/class/block/nvme0n1/device/serial) =~ ^vol0123456789abcdef[012]$ ]]
 fi
-/opt/otel/node/bin/node /opt/otel/host/guest.cjs "$phase"
-if [[ $phase == seed || $phase == interrupt || $phase == hold ]]; then
+if [[ $phase != replayseed ]]; then /opt/otel/node/bin/node /opt/otel/host/guest.cjs "$phase"; fi
+if [[ $phase == seed || $phase == replayseed || $phase == reconcile || $phase == interrupt || $phase == hold ]]; then
   echo "OTEL_VM_PASS $phase"
   systemctl poweroff --no-block
   exit
