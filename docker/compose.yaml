@@ -1,0 +1,55 @@
+# No published ports, inherited credentials or external network. The test driver
+# owns the disposable Collector, ClickHouse, KRaft, OTLP and Toxiproxy processes.
+x-local: &local
+  image: docker.io/library/node:24-bookworm@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f
+  platform: linux/amd64
+  network_mode: none
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  working_dir: /workspace
+  environment:
+    OTEL_TEST_DIR: /fixtures
+    OTEL_WAL_MOUNT: /var/lib/otelcol/wal
+    HOME: /tmp
+    AWS_EC2_METADATA_DISABLED: "true"
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=256m
+  volumes:
+    - fixtures:/fixtures
+    - wal:/var/lib/otelcol/wal
+    - ../.local/components:/workspace/.local/components:ro
+    - ../.local/bin:/workspace/.local/bin:ro
+    - ../node_modules:/workspace/node_modules:ro
+    - ../package.json:/workspace/package.json:ro
+    - ../tsconfig.json:/workspace/tsconfig.json:ro
+    - ../collector:/workspace/collector:ro
+    - ../lib:/workspace/lib:ro
+    - ../scripts:/workspace/scripts:ro
+    - ../automation:/workspace/automation:ro
+    - ../examples:/workspace/examples:ro
+    - ../tests:/workspace/tests:ro
+    - ../tools:/workspace/tools:ro
+  entrypoint: [node, node_modules/vitest/vitest.mjs, run, --no-cache, --no-file-parallelism]
+
+services:
+  smoke:
+    <<: *local
+    profiles: [smoke]
+    command: [tests/integration/smoke.test.ts]
+  delivery:
+    <<: *local
+    profiles: [delivery]
+    command: [tests/integration]
+  ebs:
+    <<: *local
+    profiles: [ebs]
+    command: [tests/integration/wal.test.ts]
+  msk:
+    <<: *local
+    profiles: [msk]
+    command: [tests/resilience/kafka]
+
+volumes:
+  fixtures:
+  wal:

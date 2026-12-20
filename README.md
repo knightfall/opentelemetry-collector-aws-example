@@ -13,6 +13,8 @@ This example is for teams running OpenTelemetry Collector Contrib on Ubuntu 24.0
 
 **Release status** — These examples are for qualification only. The pinned release has an [EBS dispatch loss path](docs/specifications/durability.md#live-dispatch-gate). MSK also needs [raw record validation and persistent rejection handling](docs/specifications/durability.md#pre-dispatch-protection). Neither mode is approved for production.
 
+The CDK application, Lambda workflows and host controller use TypeScript. You can build and synthesize the stacks with Node.js and the locked npm dependencies. Packaging the host uses Go for [two compiled helpers](docs/implementation/host.md#why-the-host-build-uses-go) and a C compiler for a Linux socket bridge. EC2 needs neither compiler. The separate WAL fault tests also use Go.
+
 ## Run the CDK example offline
 
 Use Node.js 24 from [.nvmrc](.nvmrc). Install the locked dependencies, then run the build and synthesis without AWS credentials.
@@ -47,6 +49,10 @@ Use the [release handoff](docs/implementation/delivery.md) for local packaging, 
 ## Verify the Ubuntu runtime
 
 Follow the [host build and VM handoff](docs/implementation/host.md) to verify the pinned Contrib artifact and build the Ubuntu 24.04 package. Set `OTELCOL_BINARY` to the verified executable and run `npm run test:collector` to check all 16 configurations. The stock Ubuntu image does not meet the port-isolation requirement. Read the [port reservation evidence](docs/implementation/host.md#ubuntu-port-reservation) before planning a guest test.
+
+## Delivery and fault tests
+
+Run the [local delivery matrix](docs/implementation/delivery.md#delivery-checks) with the locked components. Review [WAL dispatch faults](docs/implementation/wal.md) and [Kafka offsets and retries](docs/implementation/kafka.md) before drawing a durability conclusion. A regression test can pass by reproducing a known data loss.
 
 ## Technical examples
 
