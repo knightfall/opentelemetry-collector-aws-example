@@ -860,3 +860,103 @@ it.each(['success', 'canary', 'terminal-alarm', 'lost-drain'] as const)(
   },
   30000,
 );
+
+import { initialHook, hookKey } from '../../automation/hooks.js';
+it.each(['staggered', 'hook', 'template', 'graph', 'attempt', 'zone', 'state', 'expired'] as const)(
+  'resamples a launch while the ASG view catches up with registration (%s)',
+  async (fault) => {
+    const members = view('ingress', 2).members.slice(0, 2);
+    const plan: starts.StartPlan = {
+      revision: 'r0042',
+      routes: ['main'],
+      graphDigest: 'graph',
+      schema: 'schema',
+    };
+    const approvals: string[] = [];
+    vi.spyOn(health, 'releaseHealth').mockResolvedValue();
+    vi.spyOn(grants, 'approveHost').mockImplementation(async (_w, binding) => {
+      approvals.push(binding.id);
+    });
+    const t = await harness(
+      'deployConfiguration',
+      {
+        kind: 'deploy',
+        request: {
+          deploymentId: example.id,
+          operationId: 'launch-test',
+          strategy: 'ssm',
+          expectedRevision: 'r0041',
+          revision: 'r0042',
+          schemaVersion: 1,
+        },
+      },
+      async (w) => {
+        const first = members[0]!,
+          second = members[1]!;
+        const since = w.at - 10;
+        await verify.grantLaunch(
+          w,
+          { ...first, state: 'Pending:Wait' },
+          'ingress',
+          plan,
+          since,
+          true,
+        );
+        const result = await verify.grantLaunch(
+          w,
+          { ...second, state: fault === 'state' ? 'Pending:Proceed' : 'Pending' },
+          'ingress',
+          plan,
+          since,
+          true,
+        );
+        if (result !== 'waiting' || approvals.length !== 1) throw new Blocked('EARLY_GRANT');
+        await verify.grantLaunch(
+          w,
+          { ...second, state: 'Pending:Wait' },
+          'ingress',
+          plan,
+          since,
+          true,
+        );
+        return w.success('RESAMPLED');
+      },
+    );
+    for (const [i, m] of members.entries()) {
+      const selector = {
+        deploymentId: example.id,
+        role: 'ingress' as const,
+        instanceId: m.id,
+        transition: 'launch' as const,
+      };
+      const hook = initialHook(selector, 'worker-' + i, t.now() - 5);
+      await t.db.seed(hookKey(selector), {
+        ...hook,
+        ...(i && fault === 'hook' ? { instanceId: 'other' } : {}),
+      });
+      await t.seed('ENROLL#' + m.id, {
+        instanceId: m.id,
+        templateId: m.template,
+        templateVersion: i && fault === 'template' ? 1 : 2,
+        az: i && fault === 'zone' ? 'unknown' : m.zone,
+        graphDigest: i && fault === 'graph' ? 'other' : plan.graphDigest,
+        bootId: 'boot-' + i,
+        operationId: i && fault === 'attempt' ? 'stale' : hook.attemptId,
+        revision: plan.revision,
+        phase: 'PREPARED',
+        role: 'ebs-ingress',
+        units: ['collector'],
+        routeGeneration: 7,
+        expiresAt: t.now() + (i && fault === 'expired' ? 30 : 300),
+      });
+    }
+    const outcome = await t.invoke();
+    if (fault === 'staggered') {
+      expect(outcome).toMatchObject({ status: 'SUCCEEDED', phase: 'RESAMPLED' });
+      expect(approvals).toEqual(members.map((m) => m.id));
+    } else {
+      expect(outcome).toMatchObject({ status: 'BLOCKED', reasonCode: 'LAUNCH_NOT_APPROVED' });
+      expect(approvals).toEqual([members[0]!.id]);
+    }
+  },
+);

@@ -163,6 +163,7 @@ Race two launch observers against one unused grant. Fail the canary and block th
 4. With the one-at-a-time 100% minimum and 100% maximum refresh, stop the drain worker mid-hook and lose a notification. Require the [independent retention watchdog](../automation/protocol.md#independent-retention-watchdog) to detect missed evidence, block promotion, page and request suspension of an active refresh. Verify the actual ASG response, retained host and unverified predecessor inventory. Repeat with AWS already advancing another replacement or reporting success. Require operator reconciliation before resumption.
 
 5. Exercise [disposal after retention](../automation/protocol.md#disposal-after-retention) with the prior writer stopped and a new hook. Reject a stale token, missing recovery approval, attached WAL and uncertain offsets separately. Require an unchanged desired capacity and verified termination only with fresh offline proof. Repeat the EBS case in V20.
+6. Stagger registration of two replacements while an older ASG view still reports `Pending`. Wait for the same verified hook in `Pending:Wait`. Reject changed identity or binding. Run preservation through retirement with the source still `PARKED`. A missing or expired compliance lock, reattachment, an unresolved operation or a concurrent replay blocks advancement.
 
 ### V14 SSM rollout and rollback
 
