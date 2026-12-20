@@ -262,7 +262,6 @@ export async function resumeHandoff(d: Dispatch, submitted: OperationRow, now: n
       w.operationId === submitted.operationId &&
       w.deadline === submitted.deadline &&
       h.through === w.deadline &&
-      now + 120 < w.deadline &&
       h.observedAt <= now &&
       h.observedAt >= submitted.startedAt &&
       h.approvalId === w.input.approvalId &&
@@ -276,6 +275,8 @@ export async function resumeHandoff(d: Dispatch, submitted: OperationRow, now: n
   const successor = reference(submitted, 'root', submitted.attempt + 1);
   const slot = await d.db.get(workKey(successor));
   requireEvidence(!slot.value, 'HANDOFF_CONFLICT');
+  // Only a valid, unconsumed handoff can be classified as exhausted.
+  requireEvidence(now + 120 < w.deadline, 'HANDOFF_EXPIRED');
   const next = { ...op.value, attempt: successor.attempt, updatedAt: now };
   delete next.outcome;
   const work = prepare(d, successor, w.workflow, w.input, now);

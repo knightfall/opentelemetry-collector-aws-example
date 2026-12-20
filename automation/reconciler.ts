@@ -3,6 +3,7 @@ import { admit } from './admission.js';
 import {
   clock,
   dispatcher,
+  findNamedExecution,
   invokeControl,
   ledger,
   matchesExecution,
@@ -130,6 +131,7 @@ async function run(s: Scope, raw: unknown) {
     },
     now: clock,
     status: (arn, target) => serviceStatus(s, arn, target),
+    lookup: (target) => findNamedExecution(s, target),
     validateStorage: (w) => validateStorageRetry(s, db, wal(), w),
     metric: (values, dims) => emit(s, values, dims),
   };

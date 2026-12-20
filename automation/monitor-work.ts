@@ -23,6 +23,7 @@ import {
   functionArn,
   reference,
   resumeHandoff,
+  sameDispatch,
   startPrepared,
   type Dispatch,
 } from './dispatch.js';
@@ -46,6 +47,7 @@ export type WorkServices = {
   dispatchDeployment: (request: DeploymentRequest) => Promise<unknown>;
   now: () => number;
   status: (arn: string, target: WorkRow) => Promise<string>;
+  lookup: (target: WorkRow) => Promise<string | undefined>;
   validateStorage: (w: WorkRow) => Promise<void>;
   metric: (values: Record<string, number>, dimensions?: Record<string, string>) => Promise<void>;
 };
@@ -199,12 +201,13 @@ function validate(s: Scope, op: OperationRow, row: Present<WorkRow>) {
       w.deploymentId === s.id &&
       op.deploymentId === s.id &&
       op.attempt === w.attempt &&
+      w.deadline <= op.deadline &&
       w.functionArn === functionArn(s, s.id, w.workflow) &&
       w.executionName === nameFor(s, w.workflow, ref) &&
       w.payload === JSON.stringify(ref) &&
       (!w.executionArn || matchesExecution(w, w.executionArn)) &&
       (w.workId === 'root'
-        ? !w.parent && isDeepStrictEqual(op.request, w.input)
+        ? !w.parent && w.deadline === op.deadline && isDeepStrictEqual(op.request, w.input)
         : w.parent?.operationId === w.operationId &&
           w.parent?.attempt === w.attempt &&
           w.parent?.deploymentId === s.id),
@@ -213,11 +216,19 @@ function validate(s: Scope, op: OperationRow, row: Present<WorkRow>) {
   return ref;
 }
 
-async function terminal(s: Scope, api: WorkServices, row: Present<WorkRow>, status: string) {
+async function terminal(
+  s: Scope,
+  api: WorkServices,
+  row: Present<WorkRow>,
+  status: string,
+  expiredHandoff?: Present<OperationRow>,
+) {
   const db = api.dispatch.db;
   const w = row.value,
     now = api.now();
-  const { metric, reasonCode } = conclusion(w, status);
+  const { metric, reasonCode }: Conclusion = expiredHandoff
+    ? { metric: 'Blocked', reasonCode: 'HANDOFF_EXPIRED' }
+    : conclusion(w, status);
   const prior = await db.get<Observed>(reviewKey(w));
   if (prior.value) {
     requireEvidence(
@@ -227,7 +238,12 @@ async function terminal(s: Scope, api: WorkServices, row: Present<WorkRow>, stat
     return;
   }
   if (metric && reasonCode) {
-    await fence(db, s.id, { at: now, operationId: w.operationId, reasonCode });
+    await fence(
+      db,
+      s.id,
+      { at: now, operationId: w.operationId, reasonCode },
+      expiredHandoff ? [check(expiredHandoff), check(row)] : [],
+    );
     // Publish before the marker. Lost responses may duplicate alarms but cannot hide a failure.
     await api.metric({ [metric]: 1 }, { Workflow: w.workflow });
   }
@@ -250,7 +266,7 @@ async function terminal(s: Scope, api: WorkServices, row: Present<WorkRow>, stat
     };
     const changed = { phase: 'BLOCKED', outcome, updatedAt: now };
     changes.push(isTerminal(w.phase) ? check(row) : put(row, { ...w, ...changed }));
-    const op = await required<OperationRow>(db, operationKey(w));
+    const op = expiredHandoff ?? (await required<OperationRow>(db, operationKey(w)));
     // A stranded child revokes the parent's ability to queue another action.
     if (!isTerminal(op.value.phase) && op.value.attempt === w.attempt) {
       changes.push(put(op, { ...op.value, ...changed, outcome: { ...outcome, workId: 'root' } }));
@@ -293,12 +309,62 @@ async function rejoinDeployment(
   );
 }
 
+function unconfirmed(w: WorkRow) {
+  return (
+    w.phase === 'BLOCKED' &&
+    w.outcome?.status === 'BLOCKED' &&
+    w.outcome.phase === 'PRESERVED' &&
+    w.outcome.reasonCode === 'DISPATCH_UNCONFIRMED' &&
+    w.outcome.operationId === w.operationId &&
+    w.outcome.workId === w.workId
+  );
+}
+
+// Closing local admission does not assert that Lambda never ran, or that an
+// external effect is complete. Attach no STATUS or reconciliation receipt.
+async function preserveDispatch(
+  s: Scope,
+  api: WorkServices,
+  record: Present<OperationRow>,
+  row: Present<WorkRow>,
+  review: Snapshot<Observed>,
+  executionArn?: string,
+) {
+  const w = row.value;
+  if (unconfirmed(w) && !executionArn) return;
+  const now = api.now(),
+    reasonCode = 'DISPATCH_UNCONFIRMED';
+  const outcome = {
+    operationId: w.operationId,
+    workId: w.workId,
+    status: 'BLOCKED',
+    phase: 'PRESERVED',
+    reasonCode,
+  };
+  const blocked = { phase: 'BLOCKED', outcome, updatedAt: now };
+  const changes = [
+    check(review),
+    put(row, {
+      ...w,
+      ...(!unconfirmed(w) ? blocked : {}),
+      ...(executionArn ? { executionArn } : {}),
+    }),
+    isTerminal(record.value.phase)
+      ? check(record)
+      : put(record, { ...record.value, ...blocked, outcome: { ...outcome, workId: 'root' } }),
+  ];
+  await fence(api.dispatch.db, s.id, { at: now, operationId: w.operationId, reasonCode }, changes);
+  if (!unconfirmed(w)) await api.metric({ Blocked: 1 }, { Workflow: w.workflow });
+}
+
 async function observe(
   s: Scope,
   api: WorkServices,
-  original: OperationRow,
+  record: Present<OperationRow>,
   first: Present<WorkRow>,
+  eventArn?: string,
 ) {
+  const original = record.value;
   const ref = validate(s, original, first);
   const initial = first.value,
     db = api.dispatch.db;
@@ -312,11 +378,14 @@ async function observe(
     );
     return true;
   }
-  if (!initial.executionArn) {
+  let arn = initial.executionArn;
+  const exhausted = () => initial.deadline <= api.now() || isTerminal(original.phase);
+  if (!arn)
     requireEvidence(
-      initial.phase === 'PREPARED' && initial.deadline > api.now(),
+      initial.phase === 'PREPARED' || (unconfirmed(initial) && isTerminal(original.phase)),
       'UNRESOLVED_INVOCATION',
     );
+  if (!arn && !eventArn && !exhausted()) {
     // Give a new in-flight dispatcher a chance to save its receipt.
     if (api.now() - initial.updatedAt >= dispatchGraceSeconds) {
       await verifyRetry(s, db, initial, api);
@@ -326,21 +395,56 @@ async function observe(
     }
     return false;
   }
-  const status = await readStatus(s, api, first, prior, initial.executionArn);
-  if (status === 'RUNNING') return false;
+  // After expiry, use the original named execution or the event only as a
+  // candidate. Never Invoke, stop a worker, or infer absence from an empty list.
+  if (!arn) arn = eventArn ?? (await api.lookup(initial));
+  if (!arn) {
+    await preserveDispatch(s, api, record, first, prior);
+    return false;
+  }
+  requireEvidence(matchesExecution(initial, arn), 'EXECUTION_SCOPE');
+  const status = await readStatus(s, api, first, prior, arn);
+  const live = ['RUNNING', 'PAUSED', 'PAUSING', 'DELETING'].includes(status);
+  requireEvidence(
+    live || ['SUCCEEDED', 'FAILED', 'STOPPED', 'TIMED_OUT'].includes(status),
+    'SERVICE_STATUS_UNKNOWN',
+  );
+  if (!initial.executionArn) {
+    if (live && exhausted()) {
+      await preserveDispatch(s, api, record, first, prior, arn);
+      return false;
+    }
+    await db.write([
+      check(record),
+      check(prior),
+      put(first, {
+        ...initial,
+        executionArn: arn,
+        ...(initial.phase === 'PREPARED' ? { phase: 'DISPATCHED' } : {}),
+      }),
+    ]);
+  }
+  if (live) {
+    if ((status !== 'RUNNING' || initial.deadline <= api.now()) && !unconfirmed(initial)) {
+      await fence(db, s.id, {
+        at: api.now(),
+        operationId: initial.operationId,
+        reasonCode: 'EXECUTION_UNRESOLVED',
+      });
+    }
+    return false;
+  }
   // Worker completion and service observation may race. Use fresh, immutable work
   // identity before recording a permanent blocker or accepting a handoff.
-  const [row, { value: op }] = await Promise.all([
+  const [row, current] = await Promise.all([
     required<WorkRow>(db, workKey(ref)),
     required<OperationRow>(db, operationKey(ref)),
   ]);
+  const op = current.value;
   if (op.attempt !== original.attempt) return false;
   validate(s, op, row);
   const w = row.value;
-  requireEvidence(
-    w.executionArn === initial.executionArn && isDeepStrictEqual(w.input, initial.input),
-    'WORK_CHANGED',
-  );
+  requireEvidence(w.executionArn === arn && sameDispatch(initial, w), 'WORK_CHANGED');
   if (
     status === 'SUCCEEDED' &&
     (op.outcome?.phase === 'HANDOFF_REQUESTED' || w.outcome?.phase === 'HANDOFF_REQUESTED') &&
@@ -360,8 +464,14 @@ async function observe(
         isDeepStrictEqual(op.outcome, w.outcome),
       'INVALID_HANDOFF',
     );
-    await resumeHandoff(api.dispatch, op, api.now());
-    return false;
+    try {
+      await resumeHandoff(api.dispatch, op, api.now());
+      return false;
+    } catch (error) {
+      if (!(error instanceof Blocked && error.code === 'HANDOFF_EXPIRED')) throw error;
+      await terminal(s, api, row, status, current);
+      return true;
+    }
   }
   await terminal(s, api, row, status);
   return true;
@@ -381,7 +491,8 @@ export async function reconcileWork(
     matched = 0;
   const errors = await visit(
     records.filter((row) => !row.value.reconciledAt),
-    async ({ value: op, key }) => {
+    async (record) => {
+      const { value: op, key } = record;
       requireEvidence(
         key.sk === operationKey(op).sk && op.deploymentId === s.id,
         'INVALID_OPERATION',
@@ -396,7 +507,10 @@ export async function reconcileWork(
       let settled = true;
       for (const row of works) {
         const w = row.value;
-        if (only && w.executionArn !== only.arn) {
+        if (
+          only &&
+          (w.executionArn ? w.executionArn !== only.arn : w.executionName !== only.name)
+        ) {
           settled = false;
           continue;
         }
@@ -407,15 +521,16 @@ export async function reconcileWork(
           ages.set(w.workflow, Math.max(ages.get(w.workflow) ?? 0, age));
           if (w.deadline <= now || age >= (w.workflow === 'recoverWalVolume' ? 420 : 180)) {
             stale++;
-            await fence(db, s.id, {
-              at: now,
-              operationId: w.operationId,
-              reasonCode: 'STALE_WORK',
-            });
+            if (w.executionArn || w.deadline > now)
+              await fence(db, s.id, {
+                at: now,
+                operationId: w.operationId,
+                reasonCode: 'STALE_WORK',
+              });
           }
         }
         try {
-          if (!(await observe(s, api, op, row))) settled = false;
+          if (!(await observe(s, api, record, row, only?.arn))) settled = false;
         } catch (error) {
           if (error instanceof Blocked && error.code === 'CONFLICT') {
             settled = false;
