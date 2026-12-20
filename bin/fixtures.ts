@@ -1,130 +1,137 @@
-import type { Environment } from '../lib/index.js';
+import {
+  interfaceServices,
+  verifyNetworkInventory,
+  type NetworkInventory,
+} from '../lib/constructs/network.js';
+import { App, Stack, aws_ec2 as ec2 } from 'aws-cdk-lib';
+import type { Environment, ThreeSubnets, Settings } from '../lib/index.js';
+import { readFileSync } from 'node:fs';
+import type { IConstruct } from 'constructs';
+import { ebsEvidence, mskEvidence } from '../examples/capacity.js';
+import { calculateCapacity } from '../lib/configuration/capacity.js';
+import { releasePreview, resolveCdkConfig } from '../lib/configuration/context.js';
+import { projectEnvironment } from '../lib/configuration/project.js';
+import { overrideKeys, resolveConfig } from '../lib/configuration/resolve.js';
 
-/**
- * Synthetic foundations from docs/specifications/release-example.md.
- * These inputs allow offline composition only. No release has been registered.
- */
-export function exampleEnvironment(durability: 'ebs' | 'msk' = 'ebs'): Environment {
-  const env = { account: '111122223333', region: 'ap-southeast-2' };
-  const arnScope = `${env.region}:${env.account}`;
-  const secretPrefix = `arn:aws:secretsmanager:${arnScope}:secret:example`;
-  const common = {
-    deploymentId: 'example',
-    env,
+/** Synthetic inputs only. Pre-authorized destinations survive every eligibility change. */
+function fixture(mode: 'ebs' | 'msk', network: 'create' | 'import', scope?: IConstruct) {
+  const yaml = readFileSync('examples/' + mode + '.yaml', 'utf8');
+  const settings = scope ? resolveCdkConfig(scope, yaml) : resolveConfig(yaml);
+  if (settings.durability !== mode || settings.network.kind !== 'create')
+    throw new Error('Unexpected synthetic settings');
+  const supplied = network === 'import' ? suppliedVpc(settings.env) : undefined;
+  if (supplied) {
+    const subnet = ({ subnetId, availabilityZone }: ec2.ISubnet) => ({
+      subnetId,
+      availabilityZone,
+    });
+    const select = ([a, b, c]: ThreeSubnets): Extract<
+      Settings['network'],
+      { kind: 'import' }
+    >['app'] => [subnet(a), subnet(b), subnet(c)];
+    settings.network = {
+      kind: 'import',
+      vpcId: supplied.vpc.vpcId,
+      app: select(supplied.app),
+      ...(supplied.broker && { broker: select(supplied.broker) }),
+    };
+    if (settings.durability === 'ebs') settings.evidence.endpointId = 'vpce-0123456789abcdef0';
+  }
+  const plan = calculateCapacity(settings, mode === 'ebs' ? ebsEvidence : mskEvidence);
+  const host = { amiId: 'ami-00000000000000000', templateGeneration: 1, acceptedTemplate: null };
+  const environment = projectEnvironment(settings, plan, {
+    host,
+    ...(mode === 'msk' && { egress: host }),
+    ...(supplied && { network: supplied }),
     phase: 'foundations',
     release: null,
-    network: { kind: 'create', cidr: '10.70.0.0/16', nat: 'none' },
-    listener: {
-      fqdn: 'otlp.example.invalid',
-      zoneId: 'Z000000000000EXAMPLE',
-      allowedCidrs: ['10.50.0.0/16'],
-      allowedSecurityGroupIds: [],
-      tlsSecretArn: `${secretPrefix}/tls-AbCdEf`,
-      trustBundleRef: 'private-ca-v1',
-    },
-    host: {
-      amiId: 'ami-00000000000000000',
-      architecture: 'amd64',
-      instanceType: 'm7i.large',
-      min: 3,
-      desired: 3,
-      max: 6,
-      templateGeneration: 1,
-      acceptedTemplate: null,
-    },
-    routes: [
-      {
-        role: 'main',
-        destinationId: 'main-tenant-1',
-        allowedHost: 'clickhouse.example.invalid',
-        port: 9440,
-        path: 'private',
-        trust: 'system',
-        allowedCidrs: ['10.60.0.0/24'],
-        targetSecurityGroupIds: [],
-      },
-      {
-        role: 'a',
-        destinationId: 'a-tenant-1',
-        allowedHost: 'url.example.invalid',
-        port: 443,
-        path: 'private',
-        trustBundleRef: 'private-ca-v1',
-        allowedCidrs: ['10.60.1.0/24'],
-        targetSecurityGroupIds: [],
-      },
-      {
-        role: 'b',
-        destinationId: 'b-tenant-1',
-        allowedHost: 'headers.example.invalid',
-        port: 443,
-        path: 'private',
-        trustBundleRef: 'private-ca-v1',
-        allowedCidrs: ['10.60.2.0/24'],
-        targetSecurityGroupIds: [],
-      },
-    ],
-    policy: {
-      alarmsRef: 'alarm-policy-v1',
-      costCeilingRef: 'cost-policy-v1',
-      measurementRef: 'fixture-only',
-      drainTimeoutSeconds: 900,
-      rollbackRevision: null,
-    },
-    clickhouse: { database: 'otel', schemaVersion: 'ch-v1' },
-    grants: {
-      clickhouseSecretArn: `${secretPrefix}/ch-AbCdEf`,
-      url: {
-        parameterName: '/otel/example/otlp-url',
-        kmsKeyArn: `arn:aws:kms:${arnScope}:key/12345678-1234-4123-8123-123456789abc`,
-      },
-      headers: { secretArn: `${secretPrefix}/b-AbCdEf` },
-    },
-    alarmTopicArn: `arn:aws:sns:${arnScope}:example-ops`,
-    artifactRetentionDays: 90,
-  } as const;
+    rollbackRevision: null,
+  });
+  if (environment.network.kind === 'import')
+    verifyNetworkInventory(environment, exampleInventory(environment));
+  return { environment, preview: releasePreview(settings) };
+}
 
-  if (durability === 'msk') {
-    return {
-      ...common,
-      buffer: {
-        durability,
-        brokerGiB: 389,
-        maxBrokerGiB: 1000,
-        brokerClass: 'kafka.m7g.large',
-        brokers: 3,
-        kafkaVersion: '3.9.x.kraft',
-        partitions: 12,
-        retentionMs: 172_800_000,
-      },
-      egress: { ...common.host, instanceType: 'm7i.2xlarge', desired: 6, max: 9 },
-      brokerSeeds: null,
-    };
-  }
+/** The standalone example owns its unqualified context keys. Embedded callers use resolveCdkConfig. */
+export function examplePlan(scope: IConstruct) {
+  const keys = new Set<string>([...overrideKeys, 'network', 'durability']);
+  if (
+    Object.keys(scope.node.getAllContext()).some(
+      (key) => !keys.has(key) && !key.includes(':') && !key.startsWith('@'),
+    )
+  )
+    throw new Error('Unknown example context key');
+  const network: unknown = scope.node.tryGetContext('network');
+  const mode: unknown = scope.node.tryGetContext('durability');
+  if (network !== undefined && network !== 'create' && network !== 'import')
+    throw new Error('Expected -c network=create or -c network=import');
+  if (mode !== undefined && mode !== 'ebs' && mode !== 'msk')
+    throw new Error('Expected -c durability=ebs or -c durability=msk');
+  return fixture(mode ?? 'ebs', network ?? 'create', scope);
+}
 
+function suppliedVpc(env: Environment['env']): Extract<Environment['network'], { kind: 'import' }> {
+  // Model a caller-owned VPC without adding its stack to the assembly under test.
+  const owner = new Stack(new App({ autoSynth: false }), 'Owner', { env });
+  const vpc = ec2.Vpc.fromVpcAttributes(owner, 'Vpc', {
+    vpcId: 'vpc-0123456789abcdef0',
+    availabilityZones: ['ap-southeast-2a', 'ap-southeast-2b', 'ap-southeast-2c'],
+  });
+  const subnet = (zone: string, id: number) =>
+    ec2.Subnet.fromSubnetAttributes(owner, 'Subnet' + id, {
+      availabilityZone: env.region + zone,
+      subnetId: 'subnet-' + String(id).padStart(17, '0'),
+      routeTableId: 'rtb-' + String(id).padStart(17, '0'),
+    });
   return {
-    ...common,
-    buffer: {
-      durability,
-      walGiB: 343,
-      maxWalGiB: 700,
-      queueBytesPerSignal: 36_238_786_560,
-      iops: 3000,
-      throughputMiBps: 125,
+    kind: 'import',
+    vpc,
+    app: [subnet('a', 1), subnet('b', 2), subnet('c', 3)],
+    broker: [subnet('a', 4), subnet('b', 5), subnet('c', 6)],
+  };
+}
+
+export function exampleEnvironment(
+  mode: 'ebs' | 'msk' = 'ebs',
+  network: 'create' | 'import' = 'create',
+) {
+  return fixture(mode, network).environment;
+}
+
+export function exampleInventory(props: Environment): NetworkInventory {
+  const net = props.network;
+  if (net.kind !== 'import') throw new Error('Expected an imported fixture');
+  const tables = net.app.map((subnet) => subnet.routeTable.routeTableId);
+  return {
+    subnets: [...net.app, ...(net.broker ?? [])].map((subnet) => ({
+      id: subnet.subnetId,
+      vpcId: net.vpc.vpcId,
+      zone: subnet.availabilityZone,
+      routeTable: subnet.routeTable.routeTableId,
+      availableAddresses: 100,
+      private: true,
+    })),
+    gateways: {
+      s3: { prefixListId: 'pl-00000001', routeTables: [...tables], policyAllows: true },
+      dynamodb: { prefixListId: 'pl-00000002', routeTables: [...tables], policyAllows: true },
     },
-    markerVerifier: {
-      secretArn: `${secretPrefix}/marker-Ver1Fy`,
-      versionId: '44444444-4444-4444-8444-444444444444',
-      viewsRef: 'ch-v1-marker-views',
-      httpsPort: 8443,
-    },
-    evidence: {
-      apiId: 'abcde12345',
-      stage: 'live',
-      endpointId: null,
-      host: `abcde12345.execute-api.${env.region}.amazonaws.com`,
-      contractVersion: 'journal-v1',
-      limitsRef: 'journal-measurements-v1',
-    },
+    interfaces: Object.fromEntries(
+      interfaceServices(props).map((service, index) => [
+        service,
+        {
+          id:
+            service === 'execute-api'
+              ? 'vpce-0123456789abcdef0'
+              : 'vpce-' + String(index).padStart(17, '0'),
+          groupId: 'sg-' + String(index).padStart(17, '0'),
+          privateDns: true,
+          vpcId: net.vpc.vpcId,
+          reachableFrom: net.app.map((subnet) => subnet.subnetId),
+          policyAllows: true,
+        },
+      ]),
+    ),
+    filteredEgress: false,
+    reachableDestinations: props.routes.map((r) => r.destinationId),
   };
 }

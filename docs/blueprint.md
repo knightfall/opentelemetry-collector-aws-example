@@ -1,6 +1,6 @@
-# Blueprint v3.2 · EC2 Collector service
+# Blueprint v3.3 · EC2 Collector service
 
-**Status** — approved for implementation at [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6). The [task index](tasks/README.md#issue-index) tracks implementation and test evidence. Operational behavior remains a design target until qualified.
+**Status** — implementation update to v3.2, approved at [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6). The [task index](tasks/README.md#issue-index) tracks implementation and test evidence. Operational behavior remains a design target until qualified.
 
 The example serves platform engineers who need to accept OpenTelemetry signals inside a VPC and continue buffering while destinations are unavailable. It covers one AWS account and Region per deployment. A consumer supplies the source networks, certificates, destination services, credential references and measurements. The example provisions the AWS collecting and buffering infrastructure, including MSK when selected.
 
@@ -41,7 +41,9 @@ Apply [ADR-11](decisions/README.md#adr-11) before coding a restart. Authorize ev
 flowchart TD
     Input[Reviewed configuration and release lock] --> Validate[Validate schema, capacity and Collector]
     Validate --> Store[Immutable S3 revision]
-    Store --> Control[TypeScript durable deployment workflow]
+    Store --> Review[Independent review and registration]
+    Review --> Dispatcher[Authorized dispatcher]
+    Dispatcher --> Control[TypeScript Lambda durable workflow]
     Control --> Normal[Native instance refresh]
     Control --> Fast[SSM command on canary then peers]
     Normal --> Drain[Verify drain per retiring host]
@@ -50,7 +52,8 @@ flowchart TD
     Apply --> Check[Probe health and fleet revision]
     Check -->|Converged| Active[Promote SSM active revision]
     Drain -->|Timeout or uncertainty| Hold[Pause, preserve backlog and alert]
-    Check -->|Failed| Restore[Roll back and verify]
+    Check -->|Failure with settled state and approval| Restore[Protected rollback and verification]
+    Check -->|Unresolved effects or conflicting evidence| Hold
 ```
 
 A normal release can update the OS, Collector binary and configuration. An SSM release changes compatible settings in place. For example, an operator responding to an outage of A can switch off A while ClickHouse and B stay enabled. Preserve A's earlier eligible backlog. At recovery, turn A on again for the same logical destination. Never use a changed destination as a shortcut to empty an old queue.
@@ -71,6 +74,10 @@ For exact input and output, start with the [worked r0041 → r0042 change](speci
 | Change a running fleet | [Rollouts](deployment/rollouts.md) and [automation](automation/workflows.md) |
 | Detect failures and recover | [Monitoring](specifications/monitoring.md) and [runbooks](runbooks/operations.md) |
 | Check evidence and implementation order | [Requirements](requirements/traceability.md), [tasks](tasks/README.md), [strategy](testing/strategy.md) and [scenarios](testing/scenarios.md) |
+
+## Implementation decisions
+
+The published example is offline only. [ADR-11](decisions/README.md#adr-11) now specifies item-level evidence for the WAL and [ADR-12](decisions/README.md#adr-12) records the immutable Kafka attempt history. The [sizing contract](sizing/capacity.md) includes serialized journal work, combined root and WAL I/O, per-attempt storage and transaction units. Reprice and remeasure when either record format changes.
 
 ## Review and release gates
 

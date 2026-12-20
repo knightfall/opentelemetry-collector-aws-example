@@ -2,5 +2,8 @@
   "app": "node --import tsx bin/example.ts",
   "versionReporting": false,
   "notices": false,
-  "lookups": false
+  "lookups": false,
+  "context": {
+    "@aws-cdk/core:defaultCrossStackReferences": "strong"
+  }
 }

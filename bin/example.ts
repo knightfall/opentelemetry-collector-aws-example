@@ -1,18 +1,11 @@
 import { App, CfnResource, Validations } from 'aws-cdk-lib';
-import { createCollectorStacks } from '../lib/index.js';
-import { exampleEnvironment } from './fixtures.js';
+import { createCollectorStacks, registerCompliance } from '../lib/index.js';
+import { examplePlan } from './fixtures.js';
 
 const app = new App({ autoSynth: false });
-const durability: unknown = app.node.tryGetContext('durability') ?? 'ebs';
-if (durability !== 'ebs' && durability !== 'msk') {
-  throw new Error('Expected -c durability=ebs or -c durability=msk');
-}
-
-const { outputs: _outputs, ...stacks } = createCollectorStacks(
-  app,
-  'Example',
-  exampleEnvironment(durability),
-);
+const { environment, preview } = examplePlan(app);
+registerCompliance(app);
+const { outputs: _outputs, ...stacks } = createCollectorStacks(app, 'Example', environment);
 
 // T01 deliberately has no resources. Keep all other rules active and remove the exception
 // from each example stack automatically as soon as its first resource is added.
@@ -25,3 +18,4 @@ for (const stack of Object.values(stacks)) {
   }
 }
 app.synth();
+process.stderr.write('Synthetic release preview ' + JSON.stringify(preview) + '\n');

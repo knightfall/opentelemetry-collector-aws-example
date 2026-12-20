@@ -56,7 +56,15 @@ Require `listener.tlsSecretVersionId`, `exporters.clickhouse.secretVersionId` an
 
 ### Effective switches
 
-Only non-sensitive switches and deployment strategy may be overridden at release time. Expose the keys `otlpUrlEnabled` and `otlpHeadersEnabled` as CDK context and equivalent publisher flags. Context and flag values must be exact `true` or `false` strings. Reject conflicting sources. Absent overrides inherit the reviewed file. Record the effective booleans in immutable release metadata. A fast change starts from the committed active revision, applies the explicit changes and requires the expected predecessor. Never reapply stale defaults on the next scale-out.
+Only the two non-sensitive destination switches and deployment strategy may be overridden at release time. The [CDK helper and publisher](../implementation/switches.md) use the same strict resolver. Context values, plan overrides and command arguments are strings. YAML destination settings remain booleans.
+
+| CDK context or `plan.json` flag | Publisher flag | Accepted strings |
+| --- | --- | --- |
+| `otlpUrlEnabled` | `--otlp-url-enabled` | `true`, `false` |
+| `otlpHeadersEnabled` | `--otlp-headers-enabled` | `true`, `false` |
+| `strategy` | `--strategy` | `instance-refresh`, `ssm` |
+
+Reject conflicting sources and repeated command flags. At bootstrap, omitted switches inherit the reviewed settings. Updates inherit omitted switches from the committed active revision and require the expected predecessor. The deployment strategy defaults to the reviewed candidate file. The immutable manifest records the effective booleans. Deployment approval binds strategy separately. Scale-out uses the committed manifest.
 
 | A | B | Assigned destinations |
 | --- | --- | --- |
@@ -65,7 +73,7 @@ Only non-sensitive switches and deployment strategy may be overridden at release
 | off | on | ClickHouse and header destination |
 | on | on | ClickHouse and both OTLP destinations |
 
-For example, the future app context `-c otlpUrlEnabled=false -c otlpHeadersEnabled=true` requests ClickHouse and B. The equivalent SSM release requests the same effective booleans, with `deployment.strategy` set to `ssm`. Turning off a destination requires no successful connection to that destination. Pre-provision the necessary secret references and scoped grants before allowing fast enablement. If missing, return an infrastructure prerequisite error before draining.
+For example, `-c otlpUrlEnabled=false -c otlpHeadersEnabled=true -c strategy=ssm` previews ClickHouse and B. The corresponding publisher arguments are `--otlp-url-enabled=false --otlp-headers-enabled=true --strategy=ssm`. Synthesis alone cannot stage, register or activate a release. Turning off a destination requires no successful connection to that destination. Pre-provision the necessary secret references and scoped grants before allowing fast enablement. If missing, return an infrastructure prerequisite error before draining.
 
 ## Release operations
 
