@@ -11,6 +11,7 @@ import {
   requireEvidence,
 } from '../../automation/contracts.js';
 import { functionArn, reference } from '../../automation/dispatch.js';
+import { disposalRequest } from '../../automation/disposal-approval.js';
 import { recoveryRequest } from '../../automation/monitor-recovery.js';
 import { objectRefSchema } from '../../lib/releases/manifest.js';
 import { target, type Target } from './drill.js';
@@ -26,7 +27,7 @@ export function resolved(scope: Target) {
 }
 
 const approval = operationSchema.omit({ operationId: true }).extend({
-  kind: z.literal('recover'),
+  kind: z.enum(['recover', 'dispose']),
   approvalId: identifier,
   document: objectRefSchema,
 });
@@ -47,12 +48,15 @@ function change(scope: Target, input: unknown) {
   if (a.success) {
     requireEvidence(
       a.data.deploymentId === id &&
-        a.data.document.key === 'approvals/recovery/' + a.data.approvalId + '.json',
+        a.data.document.key ===
+          (a.data.kind === 'dispose' ? 'approvals/disposal/' : 'approvals/recovery/') +
+            a.data.approvalId +
+            '.json',
       'APPROVAL_SCOPE',
     );
     return { handler: 'approveRelease', request: a.data } as const;
   }
-  const r = recoveryRequest.safeParse(input);
+  const r = z.union([recoveryRequest, disposalRequest]).safeParse(input);
   if (r.success) {
     requireEvidence(r.data.deploymentId === id, 'RECOVERY_SCOPE');
     return { handler: 'reconciler', request: r.data } as const;
@@ -72,7 +76,11 @@ type Invoke = (alias: string, request: object) => Promise<unknown>;
 export async function lookupApproval(scope: Target, input: unknown, invoke: Invoke) {
   const reviewed = plan(scope, input);
   requireEvidence(reviewed.handler === 'approveRelease', 'REVIEW_REQUIRED');
-  const query = { ...reviewed.request, kind: 'inspectRecoveryApproval' };
+  const query = {
+    ...reviewed.request,
+    kind:
+      reviewed.request.kind === 'dispose' ? 'inspectDisposalApproval' : 'inspectRecoveryApproval',
+  };
   const binding = hash(canonical(query));
   const receipt = approvalReceipt
     .extend({ binding: z.literal(binding) })
@@ -100,7 +108,12 @@ export async function submit(scope: Target, input: unknown, approved: string, in
       return result;
     }
     const result = submissionReceipt.parse(response);
-    const workflow = p.handler === 'reconciler' ? 'recoverWalVolume' : 'deployConfiguration';
+    const workflow =
+      p.handler === 'reconciler'
+        ? p.request.kind === 'dispose'
+          ? 'drainCollector'
+          : 'recoverWalVolume'
+        : 'deployConfiguration';
     const command = {
       functionArn: functionArn(resolved(scope), scope.deploymentId, workflow),
       executionName: nameFor(scope, workflow, reference(p.request)),

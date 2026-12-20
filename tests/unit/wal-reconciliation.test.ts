@@ -31,6 +31,12 @@ const replay = {
   inspectionDigest: hash('inspection'),
   deliveryProofDigest: hash('approved'),
   readerDigest: hash('reader'),
+  sourceWriter: {
+    instanceId: 'i-00112233445566778',
+    startId: 'writer',
+    binaryDigest: hash('binary'),
+    readerDigest: hash('reader'),
+  },
   manifestDigest: hash('manifest'),
   copyGeneration: 4,
   replayMountGeneration: 3,
@@ -49,6 +55,9 @@ it('binds an exact disposable copy, original inspection and verified whole batch
     { replayVolumeId: 'vol-44444444444444444' },
     { operationId: 'another' },
     { inspectionDigest: hash('other') },
+    { sourceWriter: { ...replay.sourceWriter, binaryDigest: hash('changed') } },
+    { sourceWriter: { ...replay.sourceWriter, startId: 'another' } },
+    { sourceWriter: { ...replay.sourceWriter, instanceId: 'i-22334455667788990' } },
     { deliveryProofDigest: hash('another') },
     { replayMountGeneration: 4 },
     { reconcile: [{ ...queue, digest: hash('another') }] },
@@ -56,6 +65,8 @@ it('binds an exact disposable copy, original inspection and verified whole batch
     expect(reconciliationDigest({ ...replay, ...patch })).not.toBe(digest);
   for (const patch of [
     { replayVolumeId: replay.sourceVolumeId },
+    { sourceWriter: { ...replay.sourceWriter, instanceId: replay.instanceId } },
+    { sourceWriter: { ...replay.sourceWriter, readerDigest: hash('changed') } },
     { inspectionVolumeId: replay.replayVolumeId },
     { queues: [] },
     { copyGeneration: 2 },

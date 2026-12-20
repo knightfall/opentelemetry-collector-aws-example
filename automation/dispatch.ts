@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Workflow } from '../lib/types.js';
 import {
   Blocked,
+  canonical,
   hash,
   identifier,
   nameFor,
@@ -25,6 +26,28 @@ import { active, guardLeases } from './leases.js';
 import { put, required, check, type Store } from './store.js';
 
 export type Target = Pick<WorkRow, 'functionArn' | 'executionName' | 'payload'>;
+export const dispatchGraceSeconds = 15;
+function immutableWork({
+  phase: _phase,
+  updatedAt: _at,
+  progress: _progress,
+  executionArn: _arn,
+  outcome: _outcome,
+  ...dispatch
+}: WorkRow) {
+  return dispatch;
+}
+export function sameDispatch(first: WorkRow, second: WorkRow) {
+  return isDeepStrictEqual(immutableWork(first), immutableWork(second));
+}
+// Keep membership independent of the mutable worker snapshot. A lost worker
+// with no ACTION records must still be visible to a read-only failure review.
+export const childKey = (ref: WorkRef) => operation(ref, 'CHILD#' + ref.attempt + '#' + ref.workId);
+export const childReceipt = (work: WorkRow) => ({
+  workId: work.workId,
+  attempt: work.attempt,
+  fingerprint: hash(canonical(immutableWork(work))),
+});
 export type Dispatch = Account & {
   partition: string;
   db: Store;
@@ -104,9 +127,15 @@ function prepare(
 }
 
 // A lost Invoke response never gets a new execution name or a new payload.
-export async function startPrepared(d: Dispatch, ref: WorkRef, now: number): Promise<string> {
+export async function startPrepared(
+  d: Dispatch,
+  ref: WorkRef,
+  now: number,
+  validated?: WorkRow,
+): Promise<string> {
   const key = workKey(ref);
   const { value: work } = await required<WorkRow>(d.db, key);
+  if (validated) requireEvidence(sameDispatch(validated, work), 'WORK_CHANGED');
   const exact = target(d, work.workflow, ref);
   requireEvidence(
     work.functionArn === exact.functionArn &&
@@ -128,12 +157,7 @@ export async function startPrepared(d: Dispatch, ref: WorkRef, now: number): Pro
   const executionArn = await d.start(exact);
   for (let i = 0; i < 3; i++) {
     const row = await required<WorkRow>(d.db, key);
-    requireEvidence(
-      row.value.payload === exact.payload &&
-        row.value.executionName === exact.executionName &&
-        row.value.functionArn === exact.functionArn,
-      'WORK_CHANGED',
-    );
+    requireEvidence(sameDispatch(work, row.value), 'WORK_CHANGED');
     if (row.value.executionArn) {
       requireEvidence(row.value.executionArn === executionArn, 'EXECUTION_CONFLICT');
       return executionArn;
@@ -253,7 +277,6 @@ export async function resumeHandoff(d: Dispatch, submitted: OperationRow, now: n
       w.operationId === submitted.operationId &&
       w.deadline === submitted.deadline &&
       h.through === w.deadline &&
-      now + 120 < w.deadline &&
       h.observedAt <= now &&
       h.observedAt >= submitted.startedAt &&
       h.approvalId === w.input.approvalId &&
@@ -269,6 +292,8 @@ export async function resumeHandoff(d: Dispatch, submitted: OperationRow, now: n
   const successor = reference(submitted, 'root', submitted.attempt + 1);
   const slot = await d.db.get(workKey(successor));
   requireEvidence(!slot.value, 'HANDOFF_CONFLICT');
+  // Only a valid, unconsumed handoff can be classified as exhausted.
+  requireEvidence(now + 120 < w.deadline, 'HANDOFF_EXPIRED');
   const next = { ...op.value, attempt: successor.attempt, updatedAt: now };
   delete next.outcome;
   const work = prepare(d, successor, w.workflow, w.input, now);
@@ -300,20 +325,25 @@ export async function createChild(
     'INVALID_CHILD',
   );
   const ref = reference(parent, workId, parent.attempt);
-  const current = await d.db.get<WorkRow>(workKey(ref));
+  const [current, receipt] = await Promise.all([
+    d.db.get<WorkRow>(workKey(ref)),
+    d.db.get(childKey(ref)),
+  ]);
   const { guards, deadline } = await active(d.db, parent, now);
   const checks = await guardLeases(d.db, leases, now);
   if (current.value) {
     requireEvidence(
       current.value.workflow === workflow &&
+        (!receipt.value || isDeepStrictEqual(receipt.value, childReceipt(current.value))) &&
         isDeepStrictEqual(current.value.parent, parent) &&
         isDeepStrictEqual(current.value.parentLeases, leases) &&
         isDeepStrictEqual(current.value.input, input),
       'CHILD_CONFLICT',
     );
   } else {
+    requireEvidence(!receipt.value, 'CHILD_CONFLICT');
     const work = prepare(d, ref, workflow, input, now, { ref: parent, leases, deadline });
-    await d.db.write([...guards, ...checks, put(current, work)]);
+    await d.db.write([...guards, ...checks, put(current, work), put(receipt, childReceipt(work))]);
   }
   return { ref, executionArn: await startPrepared(d, ref, now) };
 }

@@ -101,7 +101,11 @@ function automationLedger(grants: Grants, store: Storage, handler: Handler) {
       control,
       [
         release,
-        ...(!store.msk && (handler === 'recoverWalVolume' || reconciler) ? [approval] : []),
+        ...(handler === 'drainCollector' ||
+        reconciler ||
+        (!store.msk && handler === 'recoverWalVolume')
+          ? [approval]
+          : []),
       ],
       ['GetItem', 'ConditionCheckItem'],
     );
@@ -175,12 +179,24 @@ export function inspectExecutions(grants: Grants, handlers: string[]) {
   const { arn, prefix } = names(grants.props);
   grants.allow(
     ['lambda:GetDurableExecution'],
-    handlers.map((handler) => arn('lambda', 'function:' + prefix + '-' + handler + ':*')),
+    handlers.map((handler) =>
+      arn('lambda', 'function:' + prefix + '-' + handler + ':*/durable-execution/*/*'),
+    ),
     undefined,
     {
       rationale: 'Versioned execution ARNs are allocated on dispatch.',
       control: 'Read only named deployment workflows. No stop, replay mutation or history export.',
     },
+  );
+}
+
+function observeDispatches(grants: Grants, handlers: string[]) {
+  const { arn, prefix } = names(grants.props);
+  inspectExecutions(grants, handlers);
+  // Discover a lost receipt across published versions, even after the live alias moves.
+  grants.allow(
+    ['lambda:ListDurableExecutionsByFunction'],
+    handlers.map((handler) => arn('lambda', 'function:' + prefix + '-' + handler)),
   );
 }
 
@@ -213,6 +229,7 @@ export function handlerRole(scope: Stack, props: Environment, store: Storage, ha
         'autoscaling:DescribeScalingActivities',
         'autoscaling:DescribeLifecycleHooks',
         'ec2:DescribeInstances',
+        ...(props.egress && isWorkflow(handler) ? ['ec2:DescribeVolumes'] : []),
         'ec2:DescribeLaunchTemplateVersions',
         ...(['refreshCollectors', 'recoverWalVolume'].includes(handler)
           ? ['ec2:DescribeSecurityGroups']
@@ -324,6 +341,7 @@ export function handlerRole(scope: Stack, props: Environment, store: Storage, ha
       inspectExecutions(grants, ['drainCollector', ...(!props.egress ? ['recoverWalVolume'] : [])]);
       break;
     case 'drainCollector':
+      maintenance(grants, ['TerminateInstanceInAutoScalingGroup']);
       documentsFor(
         grants,
         ['inspect', 'stop', ...(!props.egress ? ['unmount-wal' as const] : [])],
@@ -368,7 +386,7 @@ export function handlerRole(scope: Stack, props: Environment, store: Storage, ha
       break;
     case 'retention-watchdog':
       observeFleet();
-      inspectExecutions(grants, ['refreshCollectors', 'drainCollector']);
+      observeDispatches(grants, ['refreshCollectors', 'drainCollector']);
       maintenance(grants, ['SuspendProcesses']);
       grants.invoke(['hook']);
       notify();
@@ -376,7 +394,7 @@ export function handlerRole(scope: Stack, props: Environment, store: Storage, ha
     case 'reconciler':
       observeFleet();
       activeRead();
-      inspectExecutions(grants, workflows(props));
+      observeDispatches(grants, workflows(props));
       grants.invoke([
         'hook',
         'retention-watchdog',

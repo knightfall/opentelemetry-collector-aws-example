@@ -31,29 +31,33 @@ const approval = operationSchema.omit({ operationId: true }).extend({
 });
 const inspection = approval.extend({ kind: z.literal('inspectRecoveryApproval') });
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
-export const recoveryDocument = operationSchema.extend({
-  approvalId: identifier,
-  volumeId,
-  account: z.string().regex(/^[0-9]{12}$/),
-  region: z.string(),
-  startId: identifier,
-  revision,
-  manifestDigest: digest,
-  readerDigest: digest,
-  evidenceDigest: digest,
-  deliveryProofDigest: digest.optional(),
-  authorizationRevision: revision,
-  authorizationDigest: digest,
-  routeGeneration: z.int().positive(),
-  routes: z
-    .array(z.enum(['main', 'a', 'b']))
-    .min(1)
-    .max(3)
-    .refine((r) => r.length === new Set(r).size),
-  writerFence: z.enum(['ORDERLY', 'COMPUTE_STOPPED']),
-  issuedAt: z.int().positive(),
-  expiresAt: z.int().positive(),
-});
+export const recoveryDocument = operationSchema
+  .extend({
+    approvalId: identifier,
+    volumeId,
+    account: z.string().regex(/^[0-9]{12}$/),
+    region: z.string(),
+    startId: identifier,
+    revision,
+    manifestDigest: digest,
+    readerDigest: digest,
+    evidenceDigest: digest,
+    deliveryProofDigest: digest.optional(),
+    authorizationRevision: revision,
+    authorizationDigest: digest,
+    routeGeneration: z.int().positive(),
+    routes: z
+      .array(z.enum(['main', 'a', 'b']))
+      .min(1)
+      .max(3)
+      .refine((r) => r.length === new Set(r).size),
+    writerFence: z.enum(['ORDERLY', 'COMPUTE_STOPPED']),
+    // A narrower, separately approved operation. It can never launch a worker.
+    preserveOnly: z.literal(true).optional(),
+    issuedAt: z.int().positive(),
+    expiresAt: z.int().positive(),
+  })
+  .refine((r) => !r.preserveOnly || r.deliveryProofDigest === undefined);
 export type RecoveryApproval = z.infer<typeof recoveryDocument> &
   Pick<z.infer<typeof approval>, 'document'>;
 export const recoveryApprovalKey = (id: string, ref: string) => ({

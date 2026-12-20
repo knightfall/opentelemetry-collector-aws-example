@@ -58,7 +58,7 @@ Supply distinct, approved same-account IAM role ARNs through the Permissions par
 | `deployerPrincipalArn` | Invoke the deployment dispatcher using an approved request |
 | `inventoryAdminPrincipalArn` | Commission trusted inventory and host policy through its dedicated function |
 | `inspectorPrincipalArn` | Read bounded state and non-token failure evidence without redrive |
-| `recoveryOperatorPrincipalArn` | EBS only. Request reconciliation of independently authorized recovery |
+| `recoveryOperatorPrincipalArn` | Request independently approved retained-instance disposal in either mode and WAL recovery in EBS mode |
 | `storageReadinessPrincipalArn` | MSK only. Inspect the deployed cluster and topic configuration and obtain private bootstrap addresses |
 
 Artifact uploads inherit the deployment key. The policy rejects a different key and [customer-provided encryption keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/specifying-s3-c-encryption.html). Publishers cannot write the ledger or upload approvals. Only the validation handlers can create registration and approval rows. Controllers use [transaction-only permissions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html) for coordination writes, with explicit partition limits, no scans and no blanket update rights. Every row in the host-readable partitions must remain nonsecret. Sort keys provide no additional permission boundary.
@@ -76,6 +76,10 @@ The EBS root on `/dev/sda1` is disposable. The separate encrypted gp3 WAL on `/d
 ### Verify each serving generation
 
 [Inventory registration](../../automation/configureInventory.ts) reads launch templates and subnets in the deployment account. Bind the exact instance profile, security group, three private subnet IDs, AMI and metadata policy before issuing launch permits. Recheck the accepted predecessor while both generations are present. A numeric template version alone cannot detect a changed network interface. Both the [controller](../../automation/compute.ts) and [host](../../scripts/ubuntu/network.ts) compare the actual interface and instance metadata against those bindings. Unexpected interfaces, public addresses and identity drift must hold the launch.
+
+Store the instance type and encrypted gp3 disk settings with each numbered template. Check the deployment volume key, device names, sizes, IOPS, throughput and deletion flags. Accept omitted template IOPS or throughput only when the approved value equals the gp3 default of 3,000 IOPS or 125 MiB/s respectively. Every fleet uses a disposable 32 GiB root. EBS ingress also requires the planned retained blank WAL at launch. The [shared checks](../../scripts/ubuntu/host-capacity.ts) compare actual EC2 attachments and disk settings on the controller and host. A tagged WAL can grow up to its configured ceiling. Standby replacement and replay require their separate attachment and enrollment checks.
+
+During refresh, bind the prior profile to the exact accepted ASG template and verify its numeric version again. When upgrading an older inventory without recorded capacity, register the unchanged approved capacity before requesting a different one. A missing policy or an ambiguous volume response blocks admission.
 
 Set each MSK destination up before the first consumption. A disabled but provisioned A or B still owns three groups and retains its prior position. A destination absent at installation has no grants or initial offsets. Validate the [MSK limits and migration rules](../specifications/configuration.md#compatibility-and-migration) before staging any changes.
 

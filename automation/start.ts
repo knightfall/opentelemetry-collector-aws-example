@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { S3Client } from '@aws-sdk/client-s3';
 import { s3Objects } from '../lib/releases/aws.js';
 import { resolveBindings, variants, type Variant } from '../lib/releases/manifest.js';
-import { loadRelease } from '../lib/releases/register.js';
+import { loadRelease, loadWalRelease } from '../lib/releases/register.js';
 import type {
   Destination,
   HostInspection,
@@ -23,6 +23,7 @@ import { check, required } from './store.js';
 import {
   grantKey,
   pendingKey,
+  replayReservation,
   reserveUnit,
   routeKey,
   startAuthority,
@@ -33,6 +34,8 @@ import {
 
 export type FleetRole = Role | 'replay';
 export type StartPlan = {
+  observationOnly?: true;
+  walRuntime?: StartPermit['walRuntime'];
   revision: string;
   routes: Destination[];
   schema: string;
@@ -49,24 +52,33 @@ export async function startPlan(
   revision: string,
   choice?: string,
   recovery?: Recovery,
+  purpose: 'start' | 'observe-predecessor' = 'start',
 ) {
   return w.read('resolve-unit-graphs', async (now) => {
     const row = await releaseFor(w.s, w.db, revision);
-    const manifest = await loadRelease(
-      {
-        schemaVersion: 1,
-        deploymentId: w.s.id,
-        expectedRevision: row.expectedRevision,
-        candidate: row.candidate,
-      },
-      { deploymentId: w.s.id, mode: w.s.mode, now: now * 1000 },
-      s3Objects(env('ARTIFACT_BUCKET'), new S3Client(config(w.s))),
+    const context = { deploymentId: w.s.id, mode: w.s.mode, now: now * 1000 };
+    const store = s3Objects(env('ARTIFACT_BUCKET'), new S3Client(config(w.s)));
+    const observe = purpose === 'observe-predecessor';
+    requireEvidence(
+      !observe || (role === 'ingress' && w.s.mode === 'ebs' && !recovery),
+      'INVALID_OBSERVATION',
     );
+    const manifest =
+      role === 'replay' || observe
+        ? await loadWalRelease(row, context, store)
+        : await loadRelease({ schemaVersion: 1, ...row }, context, store);
     const variant = role === 'egress' ? variants.find((v) => v === choice) : undefined;
     requireEvidence(
       (role === 'egress') === !!variant && (role === 'replay') === !!recovery,
       'START_MODE',
     );
+    if (recovery)
+      requireEvidence(
+        recovery.revision === revision &&
+          recovery.manifestDigest === row.candidate.sha256 &&
+          recovery.readerDigest === manifest.offlineReader?.sha256,
+        'HISTORICAL_RELEASE',
+      );
     const bindings = resolveBindings(manifest, variant);
     const routes = bindings.routes.filter((r) => !recovery || recovery.destinations?.[r.role]);
     const refs = recovery?.credentialRefs ?? bindings.credentialRefs;
@@ -76,12 +88,20 @@ export async function startPlan(
       (variant ? manifest.templates.egress?.[variant]?.sha256 : manifest.templates.ingress.sha256);
     requireEvidence(graphDigest && routes.length > 0, 'NO_GRAPH');
     const plan: StartPlan = {
+      ...(observe && { observationOnly: true }),
       revision,
       graphDigest,
       routes: routes.map((r) => r.role),
       schema: manifest.artifacts.schema.sha256,
       ...(variant ? { variant } : {}),
     };
+    if (!observe && role === 'ingress' && manifest.offlineReader) {
+      plan.walRuntime = {
+        releaseDigest: row.candidate.sha256,
+        binaryDigest: manifest.collector.binarySha256,
+        readerDigest: manifest.offlineReader.sha256,
+      };
+    }
     const forwarded = routes.filter((r) => r.role !== 'main');
     if (forwarded.length && !(w.s.mode === 'msk' && role === 'ingress')) {
       plan.forwarder = hash(
@@ -180,6 +200,8 @@ async function buildPermit(
       p.volumeGeneration = w.lease('WAL#' + m.volumeId).generation;
       p.queueGeneration = wal.value.queueGeneration;
       if (role === 'ingress' && unit === 'collector') {
+        requireEvidence(plan.walRuntime, 'MISSING_WAL_RUNTIME');
+        p.walRuntime = plan.walRuntime;
         p.probeId = randomBytes(16).toString('hex');
         p.schemaDigest = plan.schema;
       }
@@ -321,6 +343,67 @@ export async function attestMarker(w: Run, live: StartPermit, x: HostInspection,
   throw new Blocked('MARKER_TIMEOUT');
 }
 
+async function confirmationGuards(w: Run, role: FleetRole, p: StartPermit, now: number) {
+  const policy = await required<Routes>(w.db, routeKey(w.s.id));
+  requireEvidence(
+    policy.value.routeGeneration === p.routeGeneration &&
+      p.routes.every((r) => policy.value.allowed.includes(r)),
+    'ROUTE_FENCED',
+  );
+  const guards = [check(policy)];
+  if (role === 'replay') {
+    guards.push(...(await replayReservation(w.db, w.s.id, p, policy.value, true)));
+  } else {
+    guards.push(
+      ...(await startAuthority(
+        w.db,
+        w.s.id,
+        p,
+        now,
+        role,
+        w.leases.some((l) => l.resource === 'ROLLOUT'),
+        false,
+      )),
+    );
+    if (!p.rolloutGeneration) {
+      const active = await pointer(w.s, w.db);
+      requireEvidence(active?.release.candidate.revision === p.revision, 'ACTIVE_MISMATCH');
+    }
+    if (w.s.mode === 'msk') {
+      const bound = await required<{ baseline: string; routeGeneration: number }>(
+        w.db,
+        deployment(w.s.id, 'BROKER_BASELINE'),
+      );
+      requireEvidence(
+        bound.value.baseline &&
+          bound.value.baseline === p.baselineRef &&
+          bound.value.routeGeneration === p.routeGeneration,
+        'MISSING_BASELINE',
+      );
+      guards.push(check(bound));
+    } else {
+      const disk = await required<WalRecord>(w.db, deployment(w.s.id, 'WAL#' + p.volumeId));
+      const wal = disk.value;
+      requireEvidence(
+        p.volumeId &&
+          wal.volumeId === p.volumeId &&
+          wal.owner === p.instanceId &&
+          wal.uuid === p.filesystemUuid &&
+          wal.queueGeneration === p.queueGeneration &&
+          !wal.protectedBy &&
+          !wal.sourceVolumeId &&
+          !wal.parked.length &&
+          (p.unit === 'collector'
+            ? wal.disposition === 'OPEN' && wal.startId === p.startId && wal.revision === p.revision
+            : ['CLEAN_EMPTY', 'NEW_EMPTY'].includes(wal.disposition)),
+        'WAL_START',
+      );
+      guards.push(check(disk));
+    }
+  }
+  return guards;
+}
+
 async function confirm(
   w: Run,
   role: FleetRole,
@@ -340,6 +423,7 @@ async function confirm(
         'PROBE_FAILED',
       );
       live.invocationId = u.invocationId;
+      live.pid = u.pid;
       live.processStart = u.processStart;
       sameProcess(live, x);
       if (p.probeId) {
@@ -356,47 +440,42 @@ async function confirm(
         await attestMarker(w, live, x, label);
         live.markerVerdict = 'PASS';
       }
-      await w.change(
+      const changed = await w.change(
         'confirm-' + p.unit,
-        async (now) => {
-          const policy = await required<Routes>(w.db, routeKey(w.s.id));
-          requireEvidence(
-            policy.value.routeGeneration === p.routeGeneration &&
-              p.routes.every((r) => policy.value.allowed.includes(r)),
-            'ROUTE_FENCED',
-          );
-          const guards = [check(policy)];
-          if (role === 'replay') {
-            const rec = await required<Recovery>(
-              w.db,
-              deployment(w.s.id, 'RECOVERY#' + p.instanceId),
-            );
-            requireEvidence(
-              rec.value.authorized &&
-                rec.value.recoveryGeneration === p.recoveryGeneration &&
-                rec.value.expiresAt > now &&
-                (p.unit === 'collector'
-                  ? rec.value.phase === 'OPEN' && rec.value.startId === p.startId
-                  : rec.value.phase === 'REPLAY_READY'),
-              'REPLAY_REVOKED',
-            );
-            guards.push(check(rec));
-          } else
-            guards.push(
-              ...(await startAuthority(
-                w.db,
-                w.s.id,
-                p,
-                now,
-                role,
-                w.leases.some((l) => l.resource === 'ROLLOUT'),
-                false,
-              )),
-            );
-          return [...guards, ...(await transitionUnit(w.db, w.s.id, p, 'STARTING', live))];
-        },
+        async (now) => [
+          ...(await confirmationGuards(w, role, p, now)),
+          ...(await transitionUnit(w.db, w.s.id, p, 'STARTING', live)),
+        ],
         end,
       );
+      if (!changed) {
+        // The previous inspection may itself have been checkpointed. Never
+        // use a past process as evidence that the writer is still running.
+        const latest = await inspect(w, p.instanceId, role, label + '-recheck-' + p.unit, end);
+        sameProcess(live, latest);
+        const observed = latest[p.unit];
+        requireEvidence(
+          observed.ready &&
+            observed.slot?.startId === p.startId &&
+            observed.slot.state === 'RUNNING' &&
+            latest.sampledAt >= x.sampledAt &&
+            latest.sampledAt >= w.at - 15 &&
+            latest.sampledAt <= w.at + 3,
+          'PROCESS_CHANGED',
+        );
+        await w.change(
+          'recheck-confirmation-' + p.unit,
+          async (now) => {
+            const current = await transitionUnit(w.db, w.s.id, p, 'STARTING', live);
+            requireEvidence(
+              current.every((change) => change.after === undefined),
+              'START_FENCED',
+            );
+            return [...(await confirmationGuards(w, role, p, now)), ...current];
+          },
+          end,
+        );
+      }
       return live;
     }
     await w.wait(5, end);
@@ -414,6 +493,7 @@ export async function startUnits(
   mode: 'launch' | 'activate' | 'replay',
   recovery?: Recovery,
 ) {
+  requireEvidence(!plan.observationOnly, 'OBSERVATION_ONLY');
   let x = initial;
   const order: Unit[] = plan.forwarder ? ['forwarder', 'collector'] : ['collector'];
   let started: StartPermit | undefined;

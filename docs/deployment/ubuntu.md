@@ -16,12 +16,13 @@ aws ec2 describe-images --region "$region" --owners 099720109477 \
   --query 'Images[].{Id:ImageId,Owner:OwnerId,Created:CreationDate,State:State,Arch:Architecture,VM:VirtualizationType,Root:RootDeviceName,Type:RootDeviceType,Disks:BlockDeviceMappings}'
 ```
 
-The following CloudFormation fragment illustrates the `LaunchTemplateData` for the EBS ingress group `otel-example-ingress`. Substitute the locked AMI's actual root mapping. Size root storage at least as large as its snapshot. The instance size and I/O values are test inputs subject to [capacity validation](../sizing/capacity.md). The ASG selects the private subnets. Its normal refresh moves from numbered template version `11` to `12`. A compatible SSM-only change leaves the template unchanged.
+The following CloudFormation fragment illustrates the `LaunchTemplateData` for the EBS ingress group `otel-example-ingress`. Verify that the locked AMI uses `/dev/sda1` and its root snapshot fits in 32 GiB. The instance size and I/O values are test inputs subject to [capacity validation](../sizing/capacity.md). The ASG selects the private subnets. Its normal refresh moves from numbered template version `11` to `12`. A compatible SSM-only change leaves the template unchanged.
 
 ```yaml
 LaunchTemplateData:
   ImageId: { Ref: LockedUbuntuAmiId }
   InstanceType: m7i.large
+  Monitoring: { Enabled: true }
   IamInstanceProfile:
     Arn: { Ref: IngressInstanceProfileArn }
   MetadataOptions:
@@ -39,8 +40,10 @@ LaunchTemplateData:
       Ebs:
         VolumeType: gp3
         VolumeSize: 32
+        Iops: 3000
+        Throughput: 125
         Encrypted: true
-        KmsKeyId: { Ref: RootKeyArn }
+        KmsKeyId: { Ref: VolumeKeyArn }
         DeleteOnTermination: true
     - DeviceName: /dev/sdf
       Ebs:
@@ -49,12 +52,19 @@ LaunchTemplateData:
         Iops: 3000
         Throughput: 125
         Encrypted: true
-        KmsKeyId: { Ref: WalKeyArn }
+        KmsKeyId: { Ref: VolumeKeyArn }
         DeleteOnTermination: false
   TagSpecifications:
     - ResourceType: volume
       Tags:
         - { Key: DeploymentId, Value: example }
+        - { Key: Fleet, Value: ingress }
+    - ResourceType: instance
+      Tags:
+        - { Key: DeploymentId, Value: example }
+        - { Key: Fleet, Value: ingress }
+        - { Key: HostRole, Value: ebs-ingress }
+        - { Key: TemplateGeneration, Value: '12' }
   UserData: { Ref: EncodedBootstrap }
 ```
 
@@ -64,7 +74,7 @@ MSK ingress and `otel-example-egress` omit the second mapping, WAL mount and gro
 
 ## Prepare the instance
 
-1. **Establish identity.** Read the instance identity document with [IMDSv2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html). Verify account, Region, instance, private address, AZ, role, ASG and launch template against the controller's record. Wait for working DNS, time synchronisation and private AWS API connectivity. For an ASG launch keep the hook pending. The controller sends the ASG heartbeats. For recovery verify the isolated launch intent and absence of any ASG membership instead.
+1. **Establish identity.** Read the instance identity document with [IMDSv2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html). Match the instance type and AMI in IMDSv2 and EC2 to the exact numbered template in the controller's record. Verify account, Region, instance, private address, AZ, role and ASG. Check every attached volume against the [recorded disk settings](../implementation/infrastructure.md#verify-each-serving-generation). Wait for working DNS, time synchronisation and private AWS API connectivity. For an ASG launch keep the hook pending. The controller sends the ASG heartbeats. For recovery verify the isolated launch intent and absence of any ASG membership instead.
 2. **Install prerequisites.** Use a reviewed Ubuntu package snapshot or mirrored packages with locked versions. Include `ca-certificates`, `util-linux`, `nvme-cli`, `xfsprogs`, `curl` and the dependencies of the bootstrap loader. Verify the [CloudWatch Agent Ubuntu amd64 package and signature](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/download-CloudWatch-Agent-on-EC2-Instance-commandline-first.html) before mirroring. Install the pinned artifact and start independent host monitoring. Use the [Snap SSM Agent](https://docs.aws.amazon.com/systems-manager/latest/userguide/agent-install-ubuntu-64-snap.html) already present on supported Canonical images. Require one running agent, its expected instance identity and Systems Manager online status. A second deb-based agent is a bootstrap error.
 3. **Resolve the revision.** For recovery use the [historical preparation record](#inspect-a-disposable-wal-copy). For live hosts read `/otel/example/active` and strongly read `PENDING`, `ROUTES` and this host's `ENROLL#…` in `otel-example-control`. Apply the [launch and rollback rules](rollouts.md#coordinate-releases-and-scale-out). Only [first deployment](../architecture/cdk-contract.md#first-deployment-without-a-circular-dependency) permits a confirmed absent pointer. Require a current bootstrap `PENDING` with null predecessor, the exact enrolled ASG, role, numbered template, route generation and registered manifest. Require a permit for this host and each unit before starting. A read error, stale override or mismatch blocks launch. Obtain the exact S3 object version for `releases/r0042/manifest.json` when selected. Verify the digest and each listed artifact, architecture, component inventory and reader compatibility before executing anything from that release. Select the exact pre-rendered MSK role variant for the approved flags or routes and verify its own digest. A [controlled replacement reboot](../automation/protocol.md#replace-a-live-disk-in-standby) is preparation only. Keep the installed predecessor stopped and restage the pending target without activating either revision.
 4. **Establish storage.** For live WAL roles follow the identity and mount gate below. Recovery boots with no data mount and both data services stopped. Wait for a fenced `stage` for the applicable recovery phase. Prepare the local action journal on root storage independently. An unavailable data disk must leave inspection, SSM and host monitoring operational.

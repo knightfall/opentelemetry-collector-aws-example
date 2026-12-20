@@ -20,7 +20,9 @@ import { compute, describeVolume, exactAttachment, inspectInstance, tag } from '
 import { inventoryOf } from './configureInventory.js';
 import { hash, canonical, volumeId, requireEvidence } from './contracts.js';
 import { scopedEc2, ec2Resource } from './enrollment.js';
-import type { WalRecord } from './growth.js';
+import { changeState, GiB, type WalRecord } from './growth.js';
+import { modification } from './expandWalVolume.js';
+import { preservedGrowth } from './growth-queue.js';
 import { limits, storageUsage } from './quotas.js';
 import type { Run } from './runtime.js';
 import { walKey } from './shutdown.js';
@@ -138,6 +140,71 @@ export function verifySourceVolume(w: Run, wal: WalRecord, v: Volume) {
   );
   return { size: v.Size, iops: v.Iops, throughput: v.Throughput };
 }
+// A usable block device may still hold the original filesystem. Preserve
+// the EC2 evidence without manufacturing a successful XFS operation.
+export async function interruptedChangeAt(w: Run, source: Source, size: number, now: number) {
+  const g = source.growth;
+  // The first measured extension resets the metric baseline to the XFS
+  // change time. That exact update is not a new attachment generation.
+  const measured =
+    g?.phase === 'EXTENDED' &&
+    g.changedAt !== undefined &&
+    Number.isSafeInteger(g.changedAt) &&
+    g.changedAt >= g.startedAt &&
+    g.measuredAt !== undefined &&
+    Number.isSafeInteger(g.measuredAt) &&
+    g.measuredAt > g.changedAt &&
+    g.measuredAt <= now;
+  requireEvidence(
+    g &&
+      ['REQUESTED', 'USABLE', 'EXTENDED'].includes(g.phase) &&
+      g.mappingGeneration === source.mappingGeneration &&
+      g.operationId &&
+      Number.isSafeInteger(g.size) &&
+      g.size > 0 &&
+      size > g.size &&
+      g.target === size &&
+      Number.isSafeInteger(g.startedAt) &&
+      (g.measuredAt === undefined || measured) &&
+      (g.startedAt >= source.attachedAt || (measured && g.changedAt === source.attachedAt)) &&
+      g.startedAt <= now &&
+      Number.isSafeInteger(g.originalBytes) &&
+      g.originalBytes >= g.size * GiB * 0.95 &&
+      g.originalBytes <= g.size * GiB,
+    'GROWTH_MAPPING',
+  );
+  // A sealed snapshot uses its recorded observation after service history expires.
+  if (source.snapshotId) {
+    requireEvidence(
+      source.preservedChangeAt &&
+        source.sourceSize === size &&
+        source.preservedChangeAt >= g.startedAt - 5 &&
+        source.preservedChangeAt <= now + 5,
+      'GROWTH_UNVERIFIED',
+    );
+    return source.preservedChangeAt;
+  }
+  const m = await modification(w.s, source.volumeId);
+  const status = changeState(m, source.volumeId, g.size, g.target, g.startedAt);
+  requireEvidence(status !== 'waiting' && m?.StartTime, 'GROWTH_UNVERIFIED');
+  const start = Math.floor(m.StartTime.getTime() / 1000);
+  requireEvidence(
+    Number.isSafeInteger(start) &&
+      start <= now + 5 &&
+      (g.phase === 'REQUESTED' ||
+        (g.phase === 'USABLE' && g.changedAt === start) ||
+        (g.phase === 'EXTENDED' &&
+          g.changedAt &&
+          g.changedAt >= start - 5 &&
+          g.changedAt <= now &&
+          g.geometryBytes &&
+          g.geometryBytes > g.originalBytes &&
+          g.geometryBytes >= g.target * GiB * 0.95 &&
+          g.geometryBytes <= g.target * GiB)),
+    'GROWTH_UNVERIFIED',
+  );
+  return start;
+}
 export async function detachedSource(w: Run, source: Source) {
   const v = await describeVolume(w.s, source.volumeId);
   const p = verifySourceVolume(w, source, v);
@@ -164,6 +231,10 @@ export async function sourceRecord(w: Run, source: Source) {
       s.queueGeneration === source.queueGeneration &&
       canonical(s.drainedRoutes) === canonical(source.drainedRoutes) &&
       s.preservationId === source.preservationId &&
+      s.preservationDigest === source.preservationDigest &&
+      s.writerFence === source.writerFence &&
+      s.preservedChangeAt === source.preservedChangeAt &&
+      canonical(s.growth) === canonical(source.growth) &&
       s.protectedBy === source.protectedBy &&
       s.disposition === source.disposition &&
       s.recoveryStatus === source.recoveryStatus &&
@@ -177,6 +248,7 @@ export async function sourceRecord(w: Run, source: Source) {
       s.keyArn === source.keyArn &&
       s.releaseDigest === source.releaseDigest &&
       s.binaryDigest === source.binaryDigest &&
+      s.readerDigest === source.readerDigest &&
       canonical(s.performance) === canonical(source.performance),
     'SOURCE_CLAIM_LOST',
   );
@@ -321,8 +393,14 @@ export async function preserve(w: Run, source: Source): Promise<Protected> {
     parameters,
     interval: 30,
     seconds: Math.min(43200, w.deadline - w.at),
-    guard: async () => {
+    guard: async (now) => {
       await detachedSource(w, source);
+      if (source.preservedChangeAt)
+        requireEvidence(
+          (await interruptedChangeAt(w, source, source.sourceSize, now)) ===
+            source.preservedChangeAt,
+          'GROWTH_CHANGED',
+        );
       requireEvidence(!(await snapshot(w, source)), 'PRESERVATION_EXISTS');
       return [check(await sourceRecord(w, source))];
     },
@@ -380,6 +458,7 @@ export async function preserve(w: Run, source: Source): Promise<Protected> {
       const row = await sourceRecord(w, source);
       await detachedSource(w, source);
       return [
+        ...(source.preservedChangeAt ? await preservedGrowth(w, source, true) : []),
         put(row, {
           ...row.value,
           ...result,
@@ -575,7 +654,7 @@ async function changeAttachment(
         return available(v) ? { state: 'verified', result: { at: now } } : { state: 'waiting' };
       if (v.State === 'available' || v.Attachments[0]?.State === 'attaching')
         return { state: 'waiting' };
-      const node = await inspectInstance(w.s, instance, scoped ? 'ingress' : 'replay');
+      const node = await inspectInstance(w.s, instance, scoped ? 'ingress' : 'replay', 'recovery');
       if (!node.wal) return { state: 'waiting' };
       requireEvidence(exactAttachment(v, node, env('WAL_KEY_ARN')), 'WRONG_ATTACHMENT');
       return { state: 'verified', result: { at: now } };
@@ -632,7 +711,7 @@ export async function moveCopy(
     async (now) => {
       const [v, node] = await Promise.all([
         describeVolume(w.s, id),
-        inspectInstance(w.s, instance, scoped ? 'ingress' : 'replay'),
+        inspectInstance(w.s, instance, scoped ? 'ingress' : 'replay', 'recovery'),
       ]);
       requireEvidence(
         verifyCopy(plan, v) === id &&

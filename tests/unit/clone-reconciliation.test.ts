@@ -49,7 +49,7 @@ vi.mock('../../scripts/ubuntu/system.js', async (importOriginal) => ({
 vi.mock('../../scripts/ubuntu/storage.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../scripts/ubuntu/storage.js')>()),
   unmountVerified: local.unmount,
-  geometry: () => ({ deviceBytes: 1000000, freeBytes: 500000 }),
+  geometry: () => ({ deviceBytes: 1000000, freeBytes: 500000, blockSize: 4096, blocks: 240 }),
   observeMount: (volumeId: string) => mount(volumeId),
   mountVerified: async (plan: {
     volumeId: string;
@@ -135,6 +135,12 @@ const inspection: Recovery = {
   revision: 'r0041',
   manifestDigest: hash('manifest'),
   readerDigest: 'b'.repeat(64),
+  sourceWriter: {
+    instanceId: 'i-00112233445566778',
+    startId: 'writer',
+    binaryDigest: hash('binary'),
+    readerDigest: 'b'.repeat(64),
+  },
   sourceVolumeId: source,
   snapshotId: 'snap-9876543210abcdef0',
   filesystemUuid: uuid,
@@ -242,6 +248,10 @@ function host(r = plan, unmount = false) {
           ...base,
           volumeId: source,
           owner: 'i-00112233445566778',
+          startId: inspection.sourceWriter.startId,
+          releaseDigest: inspection.manifestDigest,
+          readerDigest: inspection.readerDigest,
+          binaryDigest: inspection.sourceWriter.binaryDigest,
           protectedBy: r.operationId,
           disposition: 'RETAINED',
         };

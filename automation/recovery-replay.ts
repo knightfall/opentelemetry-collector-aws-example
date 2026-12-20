@@ -163,6 +163,7 @@ async function certifyInspection(
   const worker = await releaseCopy(session, r, 'INSPECT', {
     phase: 'INSPECTED',
     inspectionDigest: selection.inspectionDigest,
+    inspectionBinding: hash(canonical(receipt)),
     ...(r.deliveryProofDigest && selection.queues.length ? { queues: selection.queues } : {}),
     ...(reconcile ? { reconcile } : {}),
   });
@@ -290,13 +291,20 @@ async function finish(
       );
       return [];
     }
-    const [{ row, guards }, source, inventory] = await Promise.all([
+    const [{ row, guards }, source] = await Promise.all([
       authority(session, r, now),
       protectedRecord(w, s, now),
-      required<Inspection>(w.db, operation(w.ref, 'INSPECTION')),
     ]);
     requireEvidence(
-      isDeepStrictEqual(inventory.value.selection, selection) &&
+      r.inspectionBinding ===
+        hash(
+          canonical({
+            sourceVolumeId: s.volumeId,
+            snapshotId: s.snapshotId,
+            inspectionVolumeId: r.inspectionVolumeId,
+            selection,
+          }),
+        ) &&
         r.inspectionDigest === selection.inspectionDigest &&
         (receiptDigest
           ? r.phase === 'STOPPED' && r.replayVolumeId
@@ -318,7 +326,6 @@ async function finish(
     return [
       ...guards,
       ...(await closedSlots(w, r.instanceId)),
-      check(inventory),
       put(audit, {
         ...disposition,
         instanceId: r.instanceId,
@@ -444,7 +451,8 @@ export async function replay(session: Session, continuation?: Observation) {
       'INSPECT',
     ));
   requireEvidence(
-    observation.worker.deliveryProofDigest === h.proof.deliveryProofDigest &&
+    observation.worker.evidenceBinding === h.proof.evidenceBinding &&
+      observation.worker.deliveryProofDigest === h.proof.deliveryProofDigest &&
       isDeepStrictEqual(observation.worker.terminalOrdinals, h.proof.terminalOrdinals),
     'BASELINE_CHANGED',
   );
@@ -474,6 +482,7 @@ export async function replay(session: Session, continuation?: Observation) {
       requireEvidence(
         (r.phase === 'OPEN' ||
           (r.phase === 'REPLAY_MOUNTED' && r.reconcile && !r.reconciledDigest && !r.startId)) &&
+          hash(canonical(i)) === r.inspectionBinding &&
           isDeepStrictEqual(reconciliationFor(i.selection), r.reconcile) &&
           i.snapshotId === s.snapshotId &&
           i.sourceVolumeId === s.volumeId &&

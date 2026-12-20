@@ -108,7 +108,7 @@ export function launchReader(recovery: Recovery, mount: MountReceipt): ReaderEvi
       !verifiedMount(mount).writable,
     'READER_CONFLICT',
   );
-  const manifest = installedManifest(recovery.revision, recovery.manifestDigest);
+  const manifest = installedManifest(recovery.revision, recovery.manifestDigest, 'wal-replay');
   const executable = releaseDirectory(manifest.revision) + '/wal-reader-linux-amd64';
   requireProof(
     manifest.offlineReader?.sha256 === recovery.readerDigest &&

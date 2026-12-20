@@ -110,8 +110,8 @@ export function verifiedMount(mount = mountReceipt()): MountReceipt {
   requireProof(mount && mount.bootId === bootId(), 'MISSING_MOUNT');
   const actual = observeMount(mount.volumeId, mount.volumeGeneration, mount.filesystemUuid);
   checkMount(mount, actual);
-  const { deviceBytes, freeBytes } = geometry(actual.device);
-  return { ...mount, deviceBytes, freeBytes };
+  const { deviceBytes, freeBytes, blocks, blockSize } = geometry(actual.device);
+  return { ...mount, deviceBytes, freeBytes, filesystemBytes: blocks * blockSize };
 }
 export const readerPath = stateRoot + '/units/reader.json';
 export type ReaderRecord = ReaderEvidence &

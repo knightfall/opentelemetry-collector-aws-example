@@ -15,7 +15,7 @@ export const help = [
   '  submit TARGET --request FILE --sha256 REVIEWED_DIGEST',
   'TARGET requires --deployment ID --account ACCOUNT --region REGION.',
   'Help, drill and plan are offline. Status and workflow read AWS metadata.',
-  'Approval uses the reviewer session for a read-only lookup of a recovery decision.',
+  'Approval uses the reviewer session for a read-only lookup of a recovery or disposal decision.',
   'Only submit invokes a change. Obtain separate approval and caller credentials first.',
   'See docs/implementation/operations.md for prerequisites, evidence and stop conditions.',
 ].join('\n');

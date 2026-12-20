@@ -33,8 +33,10 @@ it('shares nine stable queues on one fsynced mount, batches only after persisten
     });
   }
   expect(graph.processors).not.toHaveProperty('batch');
-  if (buffer.durability === 'ebs')
+  if (buffer.durability === 'ebs') {
     expect(() => renderEbs(s, { ...buffer, queueBytesPerSignal: 2 ** 37 })).toThrow(/cap/);
+    expect(() => renderEbs(s, { ...buffer, queueBytesPerSignal: 16.875 * 2 ** 30 })).toThrow(/cap/);
+  }
 });
 it('replays only the authorized historical A log queue without a client, markers or ClickHouse', () => {
   const original = renderEbs(s, buffer);

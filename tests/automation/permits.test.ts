@@ -23,6 +23,11 @@ const p: StartPermit = {
   volumeGeneration: 3,
   filesystemUuid: 'uuid',
   queueGeneration: 1,
+  walRuntime: {
+    releaseDigest: 'b'.repeat(64),
+    binaryDigest: '1'.repeat(64),
+    readerDigest: '2'.repeat(64),
+  },
 };
 const routes: Routes = { allowed: ['main'], ingress: ['main'], routeGeneration: 2, phase: 'OPEN' };
 const sk = (n: string) => deployment('example', n);
@@ -49,6 +54,7 @@ it('claims the exact slot, challenge and empty WAL together before the first pos
   expect((await db.get(sk('WAL#' + p.volumeId))).value).toMatchObject({
     disposition: 'OPEN',
     startId: p.startId,
+    ...p.walRuntime,
   });
   expect((await db.get<Slot>(slotKey('example', id, p.unit))).value?.state).toBe('STARTING');
   await expect(reserveUnit(db, 'example', { ...p, startId: 'new' }, 110)).rejects.toThrow();
@@ -89,6 +95,14 @@ it('cannot qualify the stock binary by supplying a deployment flag', () => {
     account: '111122223333',
     region: 'ap-southeast-2',
     amiId: 'ami',
+    template: {
+      id: 'lt-0123456789abcdef0',
+      version: 1,
+      capacity: {
+        instanceType: 'm7i.2xlarge',
+        volumeKeyArn: 'kms',
+      },
+    },
     availabilityZones: ['a'],
     network: { securityGroupId: 'sg', instanceProfileArn: 'profile', subnetIds: ['subnet'] },
     deploymentId: 'example',
@@ -112,6 +126,9 @@ it('retains historical drain receipts without assigning them to a new writer', a
     ...(await db.get<object>(key)).value,
     disposition: 'CLEAN_EMPTY',
     revision: 'r0001',
+    releaseDigest: '4'.repeat(64),
+    binaryDigest: '5'.repeat(64),
+    readerDigest: '6'.repeat(64),
     startId: 'first',
     gateDigest: '4'.repeat(64),
     journalDigest: digest,
@@ -123,6 +140,7 @@ it('retains historical drain receipts without assigning them to a new writer', a
   expect(opened).toMatchObject({
     startId: p.startId,
     revision: p.revision,
+    ...p.walRuntime,
     disposition: 'OPEN',
     drainedRoutes: inactive,
   });

@@ -48,9 +48,15 @@ export function reconciliationDigest(r: Recovery) {
   // A successor must take a fresh lease, but cannot change the physical
   // mount witness that the reconciliation job uses.
   const mounted = r.replayMountGeneration;
+  const writer = r.sourceWriter;
   if (
     !r.operationId ||
     !r.instanceId ||
+    !writer?.instanceId ||
+    writer.instanceId === r.instanceId ||
+    !writer.startId ||
+    !digest.safeParse(writer.binaryDigest).success ||
+    (writer.readerDigest !== undefined && writer.readerDigest !== r.readerDigest) ||
     !r.snapshotId ||
     !mounted ||
     !Number.isSafeInteger(mounted) ||
@@ -75,6 +81,10 @@ export function reconciliationDigest(r: Recovery) {
         mounted,
         r.manifestDigest,
         r.readerDigest,
+        writer.instanceId,
+        writer.startId,
+        writer.binaryDigest,
+        writer.readerDigest ?? null,
         r.inspectionDigest,
         r.deliveryProofDigest,
         reconciliationInput(r),

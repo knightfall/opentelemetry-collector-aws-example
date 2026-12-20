@@ -15,9 +15,9 @@ import {
   type WorkRef,
   type WorkRow,
 } from './contracts.js';
-import { functionArn, reference } from './dispatch.js';
-import { enabledWorkflows } from './monitor-work.js';
-import type { Store } from './store.js';
+import { childKey, childReceipt, functionArn, reference } from './dispatch.js';
+import { enabledWorkflows, validateWork } from './monitor-work.js';
+import type { Present, Store } from './store.js';
 
 const effect = z.object({
   operationId: identifier,
@@ -57,6 +57,51 @@ export type FailureInspection = {
   inspect: (action: z.infer<typeof effect>) => Promise<unknown>;
 };
 type Evidence = { queueArn: string; work: WorkRef; body: unknown };
+const finished = new Set(['FAILED', 'STOPPED', 'TIMED_OUT', 'SUCCEEDED']);
+
+async function inventory(db: FailureInspection['db'], ref: WorkRef) {
+  const pk = operation(ref, '').pk;
+  const [workers, children] = await Promise.all([
+    db.list<WorkRow>(pk, 'WORK#', 512),
+    db.list(pk, 'CHILD#' + ref.attempt + '#', 512),
+  ]);
+  return {
+    workers: workers.filter(
+      (r) => r.value.attempt >= ref.attempt || String(r.key.sk).endsWith('#' + ref.attempt),
+    ),
+    children,
+  };
+}
+
+function unchanged(before: Present<unknown>[], after: Present<unknown>[]) {
+  return (
+    before.length === after.length &&
+    before.every(
+      (row, i) =>
+        row.key.pk === after[i]?.key.pk &&
+        row.key.sk === after[i]?.key.sk &&
+        row.stamp &&
+        row.stamp === after[i]?.stamp,
+    )
+  );
+}
+
+function connected(w: WorkRow, workers: Map<string, Present<WorkRow>>) {
+  let current = w;
+  const seen = new Set<string>();
+  while (current.parent) {
+    const parent = workers.get(current.parent.workId)?.value;
+    if (
+      !parent ||
+      seen.has(current.workId) ||
+      !isDeepStrictEqual(reference(parent, parent.workId, parent.attempt), current.parent)
+    )
+      return false;
+    seen.add(current.workId);
+    current = parent;
+  }
+  return current.workId === 'root';
+}
 
 function verifyChannel(s: Scope, input: Evidence, w: WorkRow, arn: string, status: string) {
   const prefix = ['arn', s.partition, 'sqs', s.region, s.account, 'otel-' + s.id + '-'].join(':');
@@ -115,17 +160,52 @@ export async function reviewFailure(s: Scope, input: Evidence, api: FailureInspe
         matchesExecution(w, w.executionArn),
       'FAILURE_WORK',
     );
+    const before = await inventory(db, ref);
     const service = await api.status(w.executionArn);
     requireEvidence(
       service.executionArn === w.executionArn &&
         service.name === w.executionName &&
-        ['FAILED', 'STOPPED', 'TIMED_OUT', 'SUCCEEDED'].includes(service.status),
+        finished.has(service.status),
       'FAILURE_SERVICE',
     );
     const channel = verifyChannel(s, input, w, w.executionArn, service.status);
     const read = () => db.list(operation(ref, '').pk, 'ACTION#', 2048);
     const actions = await read();
-    let preserve = !isTerminal(w.phase) || !isTerminal(o.phase);
+    const workers = new Map(before.workers.map((row) => [row.value.workId, row]));
+    const children = new Map(before.children.map((row) => [row.key.sk, row]));
+    let preserve =
+      !isTerminal(o.phase) ||
+      workers.get(ref.workId)?.stamp !== work.stamp ||
+      !workers.has('root') ||
+      workers.size !== before.workers.length ||
+      before.children.length !== workers.size - 1;
+    for (const member of before.workers) {
+      try {
+        validateWork(s, o, member);
+        const other = member.value;
+        if (!member.stamp || !other.executionArn || !connected(other, workers)) {
+          preserve = true;
+          continue;
+        }
+        if (other.workId !== 'root') {
+          const receipt = children.get(childKey(other).sk);
+          if (!receipt?.stamp || !isDeepStrictEqual(receipt.value, childReceipt(other)))
+            preserve = true;
+        }
+        const actual = other.workId === ref.workId ? service : await api.status(other.executionArn);
+        if (
+          !isTerminal(other.phase) ||
+          other.outcome?.operationId !== other.operationId ||
+          other.outcome.workId !== other.workId ||
+          actual.executionArn !== other.executionArn ||
+          actual.name !== other.executionName ||
+          !finished.has(actual.status)
+        )
+          preserve = true;
+      } catch {
+        preserve = true;
+      }
+    }
     const times: number[] = [];
     for (const { key, value, stamp } of actions) {
       const row = effect.safeParse(value);
@@ -137,6 +217,7 @@ export async function reviewFailure(s: Scope, input: Evidence, api: FailureInspe
           stamp,
         'FAILURE_ACTION',
       );
+      if (row.data.attempt === ref.attempt && !workers.has(row.data.workId)) preserve = true;
       try {
         const checked = observation.safeParse(await api.inspect({ ...row.data }));
         if (!checked.success) {
@@ -155,13 +236,19 @@ export async function reviewFailure(s: Scope, input: Evidence, api: FailureInspe
         preserve = true;
       }
     }
-    const [again, latest, current] = await Promise.all([read(), db.get(op.key), db.get(work.key)]);
+    const [again, latest, current, after] = await Promise.all([
+      read(),
+      db.get(op.key),
+      db.get(work.key),
+      inventory(db, ref),
+    ]);
     const at = api.now();
     if (
       latest.stamp !== op.stamp ||
       current.stamp !== work.stamp ||
-      actions.length !== again.length ||
-      !actions.every((a, i) => a.key.sk === again[i]?.key.sk && a.stamp === again[i]?.stamp) ||
+      !unchanged(actions, again) ||
+      !unchanged(before.workers, after.workers) ||
+      !unchanged(before.children, after.children) ||
       !Number.isSafeInteger(at) ||
       times.some((t) => t > at || at - t > 15)
     )
@@ -174,6 +261,7 @@ export async function reviewFailure(s: Scope, input: Evidence, api: FailureInspe
       workflow: w.workflow,
       status: service.status,
       effects: actions.length,
+      workers: workers.size,
       disposition: preserve ? 'PRESERVE' : 'REVIEW_ONLY',
     };
   } catch (error) {

@@ -327,3 +327,50 @@ describe('bounded read-only diagnostics', () => {
     expect(api.execution).toHaveBeenCalledTimes(1);
   });
 });
+it('reports a verified disposal separately from the failed drain without exposing raw hook data', async () => {
+  const { rows, api } = fixture();
+  const work = rows.find((r) => String(r.key.sk).startsWith('WORK#'))!;
+  const name = nameFor(scope, 'drainCollector', ref);
+  const disposal = { approvalId: 'approved', priorAttemptId: 'failed' };
+  Object.assign(work.value, {
+    workflow: 'drainCollector',
+    executionName: name,
+    functionArn: arn.replace('deployConfiguration', 'drainCollector'),
+    executionArn: executionArn
+      .replace('deployConfiguration', 'drainCollector')
+      .replace(executionName, name),
+    phase: 'SUCCEEDED',
+    input: { kind: 'drain', role: 'ingress', instanceId: host, hookAttempt: id, disposal },
+  });
+  api.execution = async () => 'SUCCEEDED';
+  const receipt = {
+    ...disposal,
+    instanceId: host,
+    role: 'ingress',
+    operationId: id,
+    phase: 'DISPOSED',
+    activityId: 'activity-one',
+    desiredCapacity: 3,
+    disposedAt: 190,
+  };
+  const hook = {
+    attemptId: id,
+    instanceId: host,
+    transition: 'terminate',
+    role: 'ingress',
+    disposalOf: 'failed',
+    phase: 'ACKNOWLEDGED',
+    decision: 'CONTINUE',
+    verified: true,
+    token: secret,
+  };
+  rows.push(
+    { key: { pk: 'DEPLOY#example', sk: 'DISPOSAL#' + host }, value: receipt },
+    { key: { pk: 'DEPLOY#example', sk: 'HOOK#' + host + '#terminate' }, value: hook },
+  );
+  const report = await workflow(scope, id, api);
+  expect(report.work[0]?.evidence).toEqual({ disposal: receipt });
+  expect(JSON.stringify(report)).not.toContain(secret);
+  hook.verified = false;
+  expect((await workflow(scope, id, api)).gaps).toContain('DISPOSAL_UNVERIFIED');
+});

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import type { HostTemplate } from './host-capacity.js';
 // Host-readable projections in DEPLOY#<deploymentId>. Times are Unix seconds.
 // Never copy credentials, queue contents or command text into these records.
 export const hostVerbs = [
@@ -66,6 +67,9 @@ export type Pending = {
 export type Wal = {
   volumeId: string;
   owner: string;
+  releaseDigest?: string;
+  binaryDigest?: string;
+  readerDigest?: string;
   az: string;
   uuid?: string;
   disposition: string;
@@ -109,7 +113,8 @@ export type HostPolicy = {
   account: string;
   region: string;
   amiId: string;
-  previousTemplate?: { id: string; version: number; amiId: string };
+  template: HostTemplate;
+  previousTemplate?: HostTemplate & { amiId: string };
   availabilityZones: readonly string[];
   asg?: string;
   listenerFqdn?: string;
@@ -183,6 +188,12 @@ export type Recovery = {
   revision: string;
   manifestDigest: string;
   readerDigest: string;
+  sourceWriter: {
+    instanceId: string;
+    startId: string;
+    binaryDigest: string;
+    readerDigest?: string;
+  };
   sourceVolumeId: string;
   snapshotId: string;
   filesystemUuid: string;
@@ -216,6 +227,22 @@ export type Recovery = {
   credentialDigest?: string;
   queues?: readonly string[];
 };
+
+export function matchesSourceWriter(source: Wal, recovery: Recovery) {
+  const writer = recovery.sourceWriter;
+  return (
+    !!writer &&
+    !!writer.instanceId &&
+    !!writer.startId &&
+    source.owner === writer.instanceId &&
+    source.startId === writer.startId &&
+    /^[a-f0-9]{64}$/.test(writer.binaryDigest) &&
+    source.binaryDigest === writer.binaryDigest &&
+    source.releaseDigest === recovery.manifestDigest &&
+    source.readerDigest === writer.readerDigest &&
+    (writer.readerDigest === undefined || writer.readerDigest === recovery.readerDigest)
+  );
+}
 export type Slot = {
   instanceId: string;
   unit: Unit;
@@ -245,6 +272,7 @@ export function recoveryCredentialDigest(
   return createHash('sha256').update(JSON.stringify(rows)).digest('hex');
 }
 export type StartPermit = Slot & {
+  walRuntime?: { releaseDigest: string; binaryDigest: string; readerDigest: string };
   operationId: string;
   stopRequestedAt?: number;
   stopExpiresAt?: number;
@@ -266,6 +294,7 @@ export type StartPermit = Slot & {
   recoveryGeneration?: number;
   credentialDigest?: string;
   invocationId?: string;
+  pid?: number;
   processStart?: string;
   probeId?: string;
   markerVerdict?: 'PASS' | 'FAIL';
@@ -312,6 +341,7 @@ export type MountReceipt = {
   actionId?: string;
   freeBytes?: number;
   deviceBytes?: number;
+  filesystemBytes?: number;
 };
 export type SenderEvidence = {
   startId: string;

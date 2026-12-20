@@ -24,6 +24,7 @@ export type WalRecord = Wal & {
   >;
   releaseDigest?: string;
   binaryDigest?: string;
+  readerDigest?: string;
   lastDispositionAt?: number;
 };
 export type GrowthIntent = {

@@ -112,7 +112,12 @@ export async function enrollVolume(
   };
   const eligible = async () => {
     const [current, v] = await Promise.all([
-      inspectInstance(w.s, node.id, 'ingress'),
+      inspectInstance(
+        w.s,
+        node.id,
+        'ingress',
+        w.input.kind === 'replace-standby' ? 'recovery' : 'attached',
+      ),
       describeVolume(w.s, volume),
     ]);
     requireEvidence(isDeepStrictEqual(current, node), 'INSTANCE_CHANGED');

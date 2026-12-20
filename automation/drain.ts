@@ -90,6 +90,7 @@ export function sameProcess(p: StartPermit, x: HostInspection) {
       c.runningRevision === p.revision &&
       c.invocationId &&
       c.invocationId === p.invocationId &&
+      (p.pid === undefined || c.pid === p.pid) &&
       c.processStart &&
       c.processStart === p.processStart &&
       (c.runningGraphDigest ?? c.graphDigest) === p.graphDigest &&
