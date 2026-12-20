@@ -7,6 +7,7 @@ export const sweep = operationSchema
   .pick({ deploymentId: true })
   .extend({ kind: z.literal('sweep') });
 export const blockKey = (id: string) => deployment(id, 'BLOCK');
+export const observationSeconds = 120;
 export type Incident = {
   reasonCode: string;
   at: number;
@@ -43,14 +44,19 @@ export async function retainedIncident(db: Store, id: string, instanceId: string
 
 // A watchdog cannot assert ownership of a worker lease. It can revoke admission independently.
 // Keep the first cause on BLOCK and one immutable receipt for each subsequent distinct incident.
-export async function fence(db: Store, id: string, incident: Incident) {
+export async function fence(
+  db: Store,
+  id: string,
+  incident: Incident,
+  guards: readonly Change[] = [],
+) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const [block, record, pending] = await Promise.all([
       db.get<Incident>(blockKey(id)),
       db.get<Incident>(incidentKey(id, incident)),
       db.get<Pending>(deployment(id, 'PENDING')),
     ]);
-    const changes: Change[] = [];
+    const changes: Change[] = [...guards];
     if (!block.value) changes.push(put(block, incident));
     if (!record.value) changes.push(put(record, incident));
     if (pending.value?.grantsState === 'OPEN') {
@@ -70,7 +76,7 @@ export async function fence(db: Store, id: string, incident: Incident) {
       await db.write(changes);
       return;
     } catch (error) {
-      if (!(error instanceof Blocked && error.code === 'CONFLICT')) throw error;
+      if (guards.length || !(error instanceof Blocked && error.code === 'CONFLICT')) throw error;
     }
   }
   throw new Blocked('FENCE_CONFLICT');

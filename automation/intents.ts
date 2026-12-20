@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { Intent } from '../scripts/ubuntu/contract.js';
 import {
   deployment,
@@ -46,6 +47,11 @@ const fingerprint = (effect: Effect) => hash(canonical(effect));
 function assertMatch(row: Action, work: WorkRef, effect: Effect) {
   requireEvidence(
     row.fingerprint === fingerprint(effect) &&
+      row.operationId === work.operationId &&
+      row.actionId === effect.actionId &&
+      row.verb === effect.verb &&
+      isDeepStrictEqual(row.parameters, effect.parameters) &&
+      isDeepStrictEqual(row.leases, effect.leases) &&
       row.workId === work.workId &&
       row.attempt === work.attempt,
     'ACTION_CONFLICT',
@@ -56,12 +62,14 @@ async function reserveLocks(
   db: Store,
   effect: Effect,
   now: number,
-  change: 'reserve' | 'clear' | 'check',
+  change: 'reserve' | 'clear' | 'check' | 'retain',
 ): Promise<Change[]> {
   requireEvidence(effect.leases.length, 'UNFENCED_MUTATION');
   return Promise.all(
     effect.leases.map(async (ref) => {
-      const margin = change === 'clear' ? 0 : 60;
+      // Receipts and terminal observations cannot start an effect. They still
+      // need the original live owner and its outstanding reservation.
+      const margin = change === 'clear' || change === 'retain' ? 0 : 60;
       const row = await held(db, ref, now, margin);
       const ids = new Set(row.value.outstanding);
       if (change === 'reserve') ids.add(effect.actionId);
@@ -70,7 +78,7 @@ async function reserveLocks(
         if (change === 'clear') ids.delete(effect.actionId);
       }
       const before = { before: row, validAfter: now + margin };
-      return change === 'check'
+      return change === 'check' || change === 'retain'
         ? before
         : { ...before, after: { ...row.value, outstanding: [...ids] } };
     }),
@@ -156,7 +164,7 @@ async function advance(
     db,
     effect,
     now,
-    terminal && to !== 'BLOCKED' ? 'clear' : 'check',
+    to === 'ISSUING' ? 'check' : terminal && to !== 'BLOCKED' ? 'clear' : 'retain',
   );
   const changes = [
     ...guards,
@@ -180,27 +188,58 @@ async function advance(
       'INTENT#' + host.instanceId + '#' + work.operationId + '#' + host.actionId,
     );
     const projection = await db.get<Intent>(key);
+    const binding = {
+      ...host,
+      workId: effect.leases.find((l) => l.resource === 'HOST#' + host.instanceId)!.workId,
+      attempt: work.attempt,
+      expiresAt: current.expiresAt,
+    };
     requireEvidence(
       to === 'ISSUING'
         ? !projection.value
-        : projection.value?.phase === current.phase && projection.value.attempt === work.attempt,
+        : isDeepStrictEqual(projection.value, { ...binding, phase: current.phase }),
       'INTENT_FENCED',
     );
-    changes.push(
-      terminal
-        ? remove(projection)
-        : put(projection, {
-            ...host,
-            workId: effect.leases.find((l) => l.resource === 'HOST#' + host.instanceId)!.workId,
-            attempt: work.attempt,
-            phase: to,
-            expiresAt: current.expiresAt,
-          }),
-    );
+    changes.push(terminal ? remove(projection) : put(projection, { ...binding, phase: to }));
   }
   await db.write(changes);
   return true;
 }
+// A preflight may fail after begin reserved the leases. A conditional
+// PREPARED -> FAILED write excludes any concurrent transition to ISSUING.
+// Neither a timeout nor a negative service lookup can substitute for this.
+export async function cancelPrepared(
+  db: Store,
+  work: WorkRef,
+  effect: Effect,
+  now: number,
+  code: string,
+  extra: ConditionalChanges = [],
+) {
+  const row = await db.get<Action>(actionKey(work, effect.actionId));
+  if (!row.value) return false;
+  const current = row.value;
+  assertMatch(current, work, effect);
+  requireEvidence(
+    !effect.host &&
+      current.operationId === work.operationId &&
+      current.actionId === effect.actionId &&
+      current.verb === effect.verb,
+    'ACTION_CONFLICT',
+  );
+  const result = { unissued: true, code };
+  if (current.phase === 'FAILED') return canonical(current.result) === canonical(result);
+  if (current.phase !== 'PREPARED' || current.serviceId || current.result) return false;
+  const { guards } = await active(db, work, now);
+  await db.write([
+    ...guards,
+    ...(await reserveLocks(db, effect, now, 'clear')),
+    ...(await conditions(extra)),
+    put(row, { ...current, phase: 'FAILED', result }),
+  ]);
+  return true;
+}
+
 export const issue = (
   db: Store,
   work: WorkRef,

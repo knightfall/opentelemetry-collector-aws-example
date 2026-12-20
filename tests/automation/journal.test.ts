@@ -41,6 +41,7 @@ it('requires an independently complete interval, matching lineage and a balanced
     { through: '0' },
     { queues: [...response.queues, ...response.queues] },
     { queues: [{ ...response.queues[0], delivered: '14' }] },
+    { queues: [{ ...response.queues[0], neverWritten: true }] },
   ]) {
     expect(() => validateInterval(query, { ...response, ...change })).toThrow();
   }

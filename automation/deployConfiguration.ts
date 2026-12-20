@@ -1,9 +1,16 @@
 import { isDeepStrictEqual } from 'node:util';
 import { planRevision, verifyTransition } from '../lib/releases/promote.js';
 import type { Routes } from '../scripts/ubuntu/contract.js';
+import { authorizeReturn } from './release-clearance.js';
 import { healthy, releaseHealth } from './release-health.js';
 import { Blocked, deployment, requireEvidence, type Outcome } from './contracts.js';
-import { deploymentPlan, finishRollout, openRollout, type Deployment } from './deployment-state.js';
+import {
+  deploymentPlan,
+  finishRollout,
+  initialRollout,
+  openRollout,
+  type Deployment,
+} from './deployment-state.js';
 import {
   changeFleet,
   inspectFleets,
@@ -14,7 +21,6 @@ import {
 } from './deployment-fleets.js';
 import { advance, gate, sealed } from './fences.js';
 import { stableFleet } from './fleet-state.js';
-import { held } from './leases.js';
 import { proveDelivery, reconcilePositions, seedGroups } from './offsets.js';
 import { publishPointer, readPointer } from './promotion.js';
 import { pendingKey, routeKey } from './registry.js';
@@ -80,34 +86,30 @@ async function returnToPrevious(w: Run, d: Deployment, state: ForwardState): Pro
     'REVERSAL_DENIED',
   );
   await verifyBase(w, d);
-  const policy = await w.read('verify-return-fence', async (now) => {
-    const [routes, { p }, lock] = await Promise.all([
-      required<Routes>(w.db, routeKey(w.s.id)),
-      gate(w),
-      held(w.db, w.lease('ROLLOUT'), now, 60),
-    ]);
-    requireEvidence(
-      !p.rollback &&
-        !p.granted?.length &&
-        !lock.value.outstanding?.length &&
-        ['COMPENSATING', 'RECONCILING', 'INGRESS_READY'].includes(p.phase) &&
-        p.revision === candidate.candidate.revision,
-      'UNCERTAIN_RELEASE',
-    );
-    return routes.value;
-  });
-  // A release alarm stops progression immediately. A return requires new health
-  // evidence under the existing lease, even when the target was already approved.
+  requireEvidence(state.completed.length || state.partial, 'UNCERTAIN_RELEASE');
+  await authorizeReturn(w, d);
+  const policy = await w.read(
+    'verify-return-fence',
+    async () => (await required<Routes>(w.db, routeKey(w.s.id))).value,
+  );
+  let retiring: 'a' | 'b' | void;
+  // A return needs new evidence under the same lease. Never assume a
+  // lingering alarm is explained by the change merely because it followed it.
   for (let i = 0; ; i++) {
     try {
-      await releaseHealth(w);
+      retiring = await releaseHealth(w);
+      if (retiring && w.s.mode === 'msk')
+        await proveDelivery(
+          w,
+          candidate.eligible.filter((r) => current.eligible.includes(r)),
+        );
       break;
     } catch (error) {
       if (!(error instanceof Blocked && error.code === 'RELEASE_ALARM') || i >= 20) throw error;
       await w.wait(15);
     }
   }
-  await reserveReturn(w, d, state);
+  await reserveReturn(w, d, state, retiring || undefined);
   const plans = planRevision(w.s.mode, policy, current.eligible);
   await verifyBase(w, d);
   await advance(
@@ -162,11 +164,20 @@ async function noChange(w: Run, d: Deployment) {
 async function prepare(w: Run, d: Deployment, plans: ChangePlan) {
   const { candidate, current, qualifiedUntil, inventory } = d.target;
   const { first, disabled } = plans;
-  if (current) await inspectFleets(w, d, current, 'preflight');
-  // Resolve all candidate artifacts and role bindings before the first change.
-  for (const f of d.fleets) await planFor(w, candidate, f.role);
+  const proposed = initialRollout(d, w.lease('ROLLOUT').generation, disabled);
+  try {
+    const retiring = await releaseHealth(w, !!current, proposed);
+    if (current) await inspectFleets(w, d, current, 'preflight', false, retiring || undefined);
+    // Resolve all artifacts before opening a fence. Host inspection can take
+    // minutes, so sample again immediately before committing the proposal.
+    for (const f of d.fleets) await planFor(w, candidate, f.role);
+    const latest = await releaseHealth(w, !!current, proposed);
+    requireEvidence(!latest || latest === retiring, 'RELEASE_ALARM');
+  } catch (error) {
+    if (error instanceof Blocked) await w.unlockAll();
+    throw error;
+  }
   await openRollout(w, d, first, disabled);
-  await releaseHealth(w, !!current);
   if (current) {
     await reserveFleets(w, d);
     await verifyBase(w, d);

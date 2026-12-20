@@ -144,7 +144,7 @@ export async function startAuthority(
 
 // Reconciliation must observe the same frozen authority as a new reservation.
 // In particular an unresolved STARTING slot cannot survive a route revocation.
-async function replayReservation(
+export async function replayReservation(
   db: Store,
   id: string,
   p: StartPermit,
@@ -389,11 +389,20 @@ export async function reserveUnit(db: Store, id: string, p: StartPermit, now: nu
         ['NEW_EMPTY', 'CLEAN_EMPTY'].includes(wal.disposition),
       'UNSAFE_REOPEN',
     );
-    changes.push(
-      unit === 'collector'
-        ? put(row, { ...wal, startId, revision: p.revision, disposition: 'OPEN' })
-        : check(row),
-    );
+    if (unit === 'collector') {
+      // The per-start INTERVAL audit remains immutable. A crash of this new
+      // writer must never be compared with the previous writer's final digest.
+      const opened = { ...wal, startId, revision: p.revision, disposition: 'OPEN' };
+      delete opened.journalDigest;
+      delete opened.gateDigest;
+      delete opened.lastDispositionAt;
+      if (opened.drainedRoutes) {
+        opened.drainedRoutes = { ...opened.drainedRoutes };
+        for (const route of p.routes) if (route !== 'main') delete opened.drainedRoutes[route];
+        if (!Object.keys(opened.drainedRoutes).length) delete opened.drainedRoutes;
+      }
+      changes.push(put(row, opened));
+    } else changes.push(check(row));
   }
   return changes;
 }
@@ -409,6 +418,23 @@ export async function transitionUnit(
     required<Slot>(db, slotKey(id, p.instanceId, p.unit)),
     required<StartPermit>(db, startKey(id, p.instanceId, p.startId)),
   ]);
+  if (from === 'STARTING' && next.state === 'RUNNING') {
+    const { invocationId, processStart, pid, markerVerdict, ...binding } = next;
+    requireEvidence(
+      invocationId &&
+        processStart &&
+        (pid === undefined || (Number.isSafeInteger(pid) && pid > 1)) &&
+        (!p.probeId || markerVerdict === 'PASS') &&
+        isDeepStrictEqual({ ...binding, state: from }, p),
+      'START_FENCED',
+    );
+    if (isDeepStrictEqual(start.value, next) && isDeepStrictEqual(slot.value, slotOf(next)))
+      return [check(slot), check(start)];
+    requireEvidence(
+      isDeepStrictEqual(start.value, p) && isDeepStrictEqual(slot.value, slotOf(p)),
+      'START_FENCED',
+    );
+  }
   requireEvidence(
     start.value.startId === p.startId &&
       slot.value.startId === p.startId &&

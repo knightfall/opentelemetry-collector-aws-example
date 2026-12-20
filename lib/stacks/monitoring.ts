@@ -94,16 +94,21 @@ function dashboard(scope: Stack, props: Environment, network: Networking, dashbo
       custom('BrokerRetentionUnknown'),
       custom('BrokerObservationGaps'),
     ]);
-    chart(
-      'Broker quorum and disk pressure',
-      ['UnderReplicatedPartitions', 'KafkaDataLogsDiskUsed', 'CpuUser'].map((metric, i) => [
+    chart('Broker quorum and disk pressure', [
+      ['AWS/Kafka', 'OfflinePartitionsCount', 'Cluster Name', prefix],
+      ...[
+        'UnderReplicatedPartitions',
+        'UnderMinIsrPartitionCount',
+        'KafkaDataLogsDiskUsed',
+        'CpuUser',
+      ].map((metric, i) => [
         {
           id: 'broker' + i,
           label: metric,
           expression: `SEARCH('{AWS/Kafka,"Cluster Name","Broker ID"} "Cluster Name"="${prefix}" MetricName="${metric}"', 'Maximum', 60)`,
         },
       ]),
-    );
+    ]);
   } else {
     chart('Logical queue occupancy and independent journal gaps', [
       custom('QueueUtilizationPercent'),

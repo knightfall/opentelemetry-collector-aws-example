@@ -143,3 +143,49 @@ func TestRejectLink(t *testing.T) {
 		t.Fatal("accepted symlink")
 	}
 }
+
+func TestUnwrittenQueueNeedsIndependentProof(t *testing.T) {
+	dir := t.TempDir()
+	id := "exporter_otlp_http_a_metrics"
+	for _, fault := range []string{"no bucket", "empty metadata", "extra bucket", "empty default bucket"} {
+		path := filepath.Join(dir, id)
+		db, err := bbolt.Open(path, 0600, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = db.Update(func(tx *bbolt.Tx) error {
+			if fault == "no bucket" {
+				return nil
+			}
+			b, err := tx.CreateBucket([]byte("default"))
+			if err != nil {
+				return err
+			}
+			switch fault {
+			case "empty metadata":
+				return b.Put([]byte("qmv0"), []byte{})
+			case "extra bucket":
+				_, err = tx.CreateBucket([]byte("unexpected"))
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := inspect(dir, []string{id})
+		if fault == "empty default bucket" {
+			if err != nil || len(rows) != 1 || !rows[0].Uninitialized || rows[0].Decodable || rows[0].Items != 0 ||
+				rows[0].ItemDigest != fmt.Sprintf("%x", sha256.Sum256([]byte(id+"\x00"))) {
+				t.Fatalf("missing uninitialized inventory marker: %v %v", rows, err)
+			}
+		} else if err == nil {
+			t.Fatalf("accepted %s", fault)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

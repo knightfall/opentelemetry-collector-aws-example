@@ -177,6 +177,7 @@ export type Recovery = {
   expiresAt: number;
   bootId?: string;
   inspectionVolumeId?: string;
+  drainedRoutes?: readonly ('a' | 'b')[];
   replayVolumeId?: string;
   inspectionDigest?: string;
   startId?: string;
@@ -239,6 +240,7 @@ export type StartPermit = Slot & {
   recoveryGeneration?: number;
   credentialDigest?: string;
   invocationId?: string;
+  pid?: number;
   processStart?: string;
   probeId?: string;
   markerVerdict?: 'PASS' | 'FAIL';
@@ -285,6 +287,7 @@ export type MountReceipt = {
   actionId?: string;
   freeBytes?: number;
   deviceBytes?: number;
+  filesystemBytes?: number;
 };
 export type SenderEvidence = {
   startId: string;
@@ -334,6 +337,7 @@ export type ReaderEvidence = {
     decodable: boolean;
     digest: string;
     itemDigest: string;
+    uninitialized?: true | undefined;
   }[];
 };
 export type HostInspection = {

@@ -126,6 +126,7 @@ export async function joiningGuards(
   role: Destination,
   sampledAt: number,
   now: number,
+  lastClosure = 0,
 ) {
   const { id } = installed;
   const [pending, lock, block] = await Promise.all([
@@ -151,6 +152,7 @@ export async function joiningGuards(
       window &&
       window.routeGeneration === routes.routeGeneration &&
       Number.isSafeInteger(window.openedAt) &&
+      lastClosure <= window.openedAt &&
       window.openedAt <= sampledAt &&
       Number.isSafeInteger(window.expiresAt) &&
       window.expiresAt > now &&
