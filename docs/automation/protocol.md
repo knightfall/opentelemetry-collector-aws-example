@@ -108,6 +108,8 @@ const invokeInput = {
 
 Each child uses its own `workId`, for example `update-ingress` and `drain-i-0123456789abcdef0`. The parent records the immutable child input and required generation before invocation. A child validates its work row and parent's phase. The parent waits durably and checks both the child's service status and its fenced result. A returned `BLOCKED` outcome stops progress even if Lambda reports a successful invocation.
 
+Create the child and its immutable membership receipt in one transaction. The receipt binds the child to the parent, input, inherited claims, deadline, target and exact invocation bytes. A missing work row with an existing receipt prevents recreation. Give a new dispatcher 15 seconds to record its execution ARN while continuing hook heartbeats. After expiry, use only [independent observation](../implementation/reconciliation.md#inspect-work-and-recovery). Keep unresolved operations and their storage protected.
+
 ## Ledger and fencing
 
 Use the retained table `otel-example-control` in the selected account and Region. The partition and sort keys `pk` and `sk` are strings. Examples below use DynamoDB DocumentClient values. Use the base table with consistent reads for decisions. Indexes or a scheduled inventory may discover candidates but cannot authorise changes.
@@ -133,6 +135,9 @@ Use the retained table `otel-example-control` in the selected account and Region
 | `HOOKTOKEN#example` | `ATTEMPT#termination-0042` | Encrypted token, hook and group, instance ID, transition, observed wait and terminal disposition. Only the hook action handler can use the token. |
 | `DEPLOY#example` | `HOOK#i-0123456789abcdef0#terminate` | Hook attempt identifier, observed wait state, deadline and last heartbeat. No token |
 | `OP#example#deploy-r0042-01` | `WORK#root#1` | Function, canonical invocation bytes, name, ARN, phase, progress and outcome |
+| `OP#example#deploy-r0042-01` | `CHILD#1#update-ingress` | Child attempt, work ID and fingerprint of the immutable dispatch |
+| `OP#example#deploy-r0042-01` | `OBSERVATION#root#1` | Execution ARN and first consecutive failed status read, if unresolved |
+| `OP#example#deploy-r0042-01` | `STATUS#root#1` | Independently verified terminal service status, attempt, time and any incident reason |
 | `OP#example#deploy-r0042-01` | `ACTION#stage-001` | Immutable action intent, expected identity, generation, attempt, deadline, service IDs and observed disposition |
 
 Use one row per work attempt and external action. Avoid a growing array of commands on the parent. A stable action ID identifies one intended effect. A later observation uses a new ID. Reserve an action ID for one target only.
@@ -174,6 +179,8 @@ Persist `:before`, `:until` and the attempt for each renewal. On a lost response
 
 Expiry alone never permits takeover. Confirm the previous execution is stopped or irreversibly fenced, inspect outstanding commands and external effects, and persist recovery proof. Use a transaction that checks that proof and updates the lease against the exact observed values. A failed comparison forces a new read. A live writer, conflicting attachment or ambiguous in-flight mutation leaves the resource blocked. A resumed old attempt cannot use a newer generation belonging to the same operation.
 
+When replaying a release, skip renewal only for the claim being released. Check its complete receipt, including whether completion was committed with the release. Check the current work, its parent and every outer claim again. A matching receipt permits the original step to return without rerunning completion or touching a successor.
+
 ### Record one side effect
 
 For `stage-001`, create the row below with `TransactWriteItems`. Use a conditional `Put` on the action key plus separate `ConditionCheck` items for the rollout and host locks, the parent work phase and the current attempt. Do not check and update the same item twice in a transaction. [DynamoDB transaction rules](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis.html) apply.
@@ -209,6 +216,8 @@ Action Update expression SET #phase = :to, #result = :sanitizedResult
 
 Transition `PREPARED → ISSUING` under the same checks **before** the API call. For a host action, write its `INTENT#…` projection in the same transaction and change or close that projection atomically on every subsequent transition. Include only the verb, bound identifiers, generations, approved parameters, phase, applicable permit IDs and deadline. A fenced attempt seeing `ISSUING` must reconcile before another call. Save the returned service ID and advance to `OBSERVING`. Move to `VERIFIED` only with independent evidence. Use `BLOCKED` for ambiguous effects and `FAILED` for proven failures. Include the equivalent volume generation check for storage actions. A new attempt must not repurpose an old record to authorise a different effect.
 
+Keep the conditional claim and service call in one durable step. If a parent renewal wins before the claim, retry with fresh authority. If the claim is already recorded, inspect the original effect. Record the acknowledgement in a separate conditional step so retrying that write cannot repeat the call. Stop polling at the earliest applicable cutoff and reserve 20 seconds before the work deadline for a terminal record. After the polling window, accept only a matching receipt already committed or preserve uncertainty. A blocked action retains its outstanding lease entry. Close the exact host projection only under the original live claims. Preserve the projection if ownership or identity is uncertain.
+
 ## Start permits and route changes
 
 Apply this gate to **every** Collector and forwarder start. Launch hooks, reboot, process failure, Standby activation, rollback, scale-out and isolated replay all use it. No implicit restart is allowed. A committed revision, a previous successful start or the absence of `PENDING` grants no permission to start.
@@ -231,6 +240,8 @@ Apply this gate to **every** Collector and forwarder start. Launch hooks, reboot
    For serving fleets select one `PENDING` condition matching the observed state. Only an isolated replay replaces all `PENDING` and `GRANT` checks with the recovery checks below. Never accept either state in the same request. Here `#rg` means `routeGeneration`. Bind `:expected` only to an eligible opening state. A conflicting transaction requires a full re-evaluation. On a lost reply read the exact permit, slot and WAL row before doing anything else.
 4. The controller publishes a non-secret permit with `state = STARTING`, `instanceId`, `unit`, `startId`, `bootId`, `challenge`, `operationId`, `hostGeneration`, `routeGeneration`, pending grant generation and approval ID when applicable, revision, approved graph digest, route set, applicable volume identity and an absolute 120-second start deadline. For an empty EBS Collector include a unique synthetic `probeId`. During launch, the post-preparation launcher polls the assigned slot and permit every 5 seconds. The launch observer issues inspection as soon as SSM is online, keeps hook heartbeats independent and blocks on failure within the 10-minute registration budget. Do not wait for the service to be healthy before issuing its permit.
 5. Immediately before exec the [host helper](../deployment/ubuntu.md#service-ordering) checks the live permit, slot, current generation, route set and ownership, then durably consumes the local challenge once. Confirm the actual boot, systemd invocation, process, graph and listeners by a fresh inspection. Require the corresponding broker evidence for a joined group. For an empty EBS start, the root `otel-admission.service` sends a synthetic probe only through the dedicated main-only loopback receiver after the first scrape. Keep network access closed. For empty EBS verify the [bound marker verdict](../specifications/collector.md#empty-ebs-marker-verification) against a fresh inspection. Commit `PASS` with `RUNNING` before local admission. The admission service checks that binding, controls the local firewall and provides the readiness receipt. Verify opening with a subsequent `inspect` before launch completion. On workers capable of immediate sends require the [sender accounting](../specifications/monitoring.md#sender-accounting) handshake before dispatch. Conditionally move `STARTING → RUNNING` only under that same route generation and matching slot. Release the short operation leases after verification. Keep the slot until verified exit. A consumed or lost permit cannot start a second process.
+
+If the `RUNNING` transition commits but the checkpoint is lost, compare the entire permit and slot. Check routes, grants, current release or replay authority and the bound WAL or broker baseline. Reinspect the live boot, systemd invocation, PID, process start time, graph and readiness. Recheck the conditional guards after inspection. Reject a replaced, expired or revoked writer even if the earlier inspection passed.
 
 ### Isolated replay permits
 
@@ -284,6 +295,8 @@ The 120-second Lambda invocation budget covers one bounded slice of the durable 
 | Deadline or polling budget exhausted | Stop scheduling new changes, preserve or compensate through verified state, then escalate. An expired attempt cannot extend its own business deadline. |
 
 Use a 120-second command intent window, a 5-minute observation budget per command, a 10-minute registration budget, a 15-minute local drain deadline and a 12-hour volume modification observation budget. The earliest applicable deadline wins. A late volume change remains under scheduled observation. Reconciliation must never grant a new drain window to an existing hook. Cap each durable execution at 20,000 scheduled operations or 64 MiB of accumulated checkpoint payload, whichever arrives first. Persist progress and stop safely before the [service quota](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html). Keep heartbeat duties active until transferred or completed.
+
+Reserve the last 32 operations and 2 MiB for finishing the worker. Charge every retry, yield and wait to the same budget as its step. Even a final retry must fit within both absolute limits.
 
 Use a 72-hour parent deployment execution and a 24-hour execution per refresh or SSM child. Before changing capacity project each sequential host's registration, target deregistration, drain, shutdown, activation, readiness and warmup, plus checkpoint, bake, reconciliation and rollback windows. Check both wall time and scheduled operation limits, including renewals and watchdog work. Reject a plan that cannot fit with margin or split it into approved bounded work attempts with persisted inventory. Never reset a business deadline. Stop progression before exhausting any budget, preserve the fence and hand off outstanding work to the independent reconciler.
 
