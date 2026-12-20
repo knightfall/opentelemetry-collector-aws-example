@@ -396,6 +396,7 @@ it.each(['early', 'applied'] as const)(
     expect(applied).toBe(point === 'applied' ? 1 : 0);
     expect((await db.get(hookKey(selector))).value).toMatchObject({
       phase: 'COMPLETING',
+      completingAt: expect.any(Number),
       decision: 'CONTINUE',
     });
   },

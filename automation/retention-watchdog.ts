@@ -45,7 +45,14 @@ const hex = (v?: string) => /^[0-9a-f]{64}$/.test(v ?? '');
 const ready = (status: unknown) =>
   !!status && typeof status === 'object' && 'accepted' in status && status.accepted === true;
 
-async function evidence(s: Scope, db: Store, h: Hook, decision: Decision, aws: WatchServices) {
+async function evidence(
+  s: Scope,
+  db: Store,
+  h: Hook,
+  decision: Decision,
+  aws: WatchServices,
+  now: number,
+) {
   const { value: r, ...receipt } = await required<DrainReceipt>(
     db,
     deployment(s.id, 'DRAIN#' + h.instanceId + '#' + h.attemptId),
@@ -127,10 +134,20 @@ async function evidence(s: Scope, db: Store, h: Hook, decision: Decision, aws: W
         !w.mount &&
         w.unmountedAt &&
         w.unmountedAt >= w.lastDispositionAt &&
-        w.unmountedAt <= at &&
-        (await aws.detached(r.volumeId)),
+        w.unmountedAt <= at,
       'UNRESOLVED_WAL',
     );
+    const state = await aws.detached(r.volumeId, id, w.az);
+    if (state === 'detaching') {
+      // This is still unverified. A later independent sweep must see the
+      // exact volume available and unattached before granting any credit.
+      requireEvidence(
+        h.completedAt && now < Math.min(h.deadline, h.completedAt + 180),
+        'UNRESOLVED_WAL',
+      );
+      return null;
+    }
+    requireEvidence(state === true, 'UNRESOLVED_WAL');
     guards.push(check(wal));
   }
   return guards;
@@ -186,7 +203,15 @@ async function reconcileHook(
     }
   } else if (h.phase === 'COMPLETING') {
     // A lost response remains uncertain. Never infer an acknowledgement from fleet size.
-    requireEvidence(now < h.deadline && waited && age <= 30, 'HOOK_COMPLETION_UNKNOWN');
+    requireEvidence(
+      now < h.deadline &&
+        waited &&
+        h.completingAt &&
+        h.completingAt >= h.lastHeartbeat &&
+        h.completingAt <= now &&
+        now - h.completingAt <= 30,
+      'HOOK_COMPLETION_UNKNOWN',
+    );
     return;
   }
   const ref = reference({ deploymentId: s.id, operationId: h.attemptId });
@@ -263,7 +288,8 @@ async function reconcileHook(
     );
     return;
   }
-  const proof = launch ? [] : await evidence(s, db, h, d, aws);
+  const proof = launch ? [] : await evidence(s, db, h, d, aws, now);
+  if (!proof) return;
   await db.write([
     check(op),
     check(worker),

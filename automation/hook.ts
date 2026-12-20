@@ -246,7 +246,7 @@ async function action(s: Scope, db: Store, attemptId: string, complete: boolean)
   );
   decisionAllowed(h, proof.value, clock());
   const { decision } = proof.value;
-  const claiming: Hook = { ...h, phase: 'COMPLETING', decision };
+  const claiming: Hook = { ...h, phase: 'COMPLETING', decision, completingAt: clock() };
   await db.write([check(op), check(secret), check(proof), put(current, claiming)]);
   // On a lost reply the watchdog must verify the service's disposition. No blind reissue.
   await fleet(s).send(

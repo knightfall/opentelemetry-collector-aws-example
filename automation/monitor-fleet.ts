@@ -30,7 +30,7 @@ export type WatchServices = {
       | { kind: 'heartbeat'; deploymentId: string; attemptId: string },
   ) => Promise<unknown>;
   status: (arn: string, target: WorkRow) => Promise<string>;
-  detached: (volume: string) => Promise<boolean>;
+  detached: (volume: string, owner: string, az: string) => Promise<boolean | 'detaching'>;
   suspend: (role: Role) => Promise<void>;
 };
 
@@ -145,15 +145,29 @@ export function watchServices(s: Scope): WatchServices {
     inventory: (role, known) => inventory(s, role, known),
     status: (arn, target) => serviceStatus(s, arn, target),
     action: (request) => invokeControl(s, 'hook', request),
-    async detached(volume) {
+    async detached(volume, owner, az) {
       const v = await describeVolume(s, volume);
-      return (
-        v.State === 'available' &&
-        v.Attachments?.length === 0 &&
-        v.KmsKeyId === env('WAL_KEY_ARN') &&
-        tag(v.Tags, 'StorageRole') === 'wal' &&
-        tag(v.Tags, 'Fleet') === 'ingress'
-      );
+      if (
+        !az ||
+        v.AvailabilityZone !== az ||
+        v.KmsKeyId !== env('WAL_KEY_ARN') ||
+        tag(v.Tags, 'StorageRole') !== 'wal' ||
+        tag(v.Tags, 'Fleet') !== 'ingress'
+      )
+        return false;
+      if (v.State === 'available' && v.Attachments?.length === 0) return true;
+      const a = v.Attachments?.[0];
+      if (
+        v.State === 'in-use' &&
+        v.Attachments?.length === 1 &&
+        a?.State === 'detaching' &&
+        a.InstanceId === owner &&
+        a.VolumeId === volume &&
+        a.Device === '/dev/sdf' &&
+        a.DeleteOnTermination === false
+      )
+        return 'detaching';
+      return false;
     },
     async suspend(role) {
       const before = await group(s, role);

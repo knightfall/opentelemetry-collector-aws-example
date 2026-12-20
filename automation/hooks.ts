@@ -29,6 +29,7 @@ export type Hook = HookSelector & {
   maxGap: number;
   phase: 'WAITING' | 'COMPLETING' | 'ACKNOWLEDGED' | 'ABANDONED' | 'MISSED';
   decision?: 'CONTINUE' | 'ABANDON';
+  completingAt?: number;
   completedAt?: number;
   verified?: boolean;
 };
