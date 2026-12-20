@@ -3,5 +3,13 @@
   "compilerOptions": {
     "declaration": true
   },
-  "include": ["lib/**/*.ts", "bin/**/*.ts"]
+  "include": [
+    "lib/**/*.ts",
+    "bin/**/*.ts",
+    "tools/**/*.ts",
+    "automation/**/*.ts",
+    "collector/**/*.ts",
+    "examples/**/*.ts",
+    "scripts/**/*.ts"
+  ]
 }

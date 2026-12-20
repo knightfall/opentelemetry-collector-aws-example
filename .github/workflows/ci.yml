@@ -25,8 +25,11 @@ jobs:
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      - run: npm ci --no-audit --no-fund
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run test:quality
       - run: npm run build
       - run: npm run test:unit
       - run: npm run synth
