@@ -15,6 +15,7 @@ import {
   reconcileOwnership,
   type BrokerProof,
   type Callback,
+  type DispositionContext,
   type GroupRow,
   type Ownership,
   type Position,
@@ -45,7 +46,13 @@ export function brokerOutcomeKey(p: Position, epoch: number, offset: string, att
 
 // An assignment mismatch closes access immediately. Only a real revoke or a positive process
 // fence can seal the epoch. The original callback receipt must stop granting at the same instant.
-async function close(db: Store, owner: Ownership, row: Present<GroupRow>, now: number) {
+async function close(
+  db: Store,
+  owner: Ownership,
+  row: Present<GroupRow>,
+  now: number,
+  controls: Change[] = [],
+) {
   if (owner.status === 'closing' || owner.status === 'revoking' || owner.status === 'sealed')
     return;
   const [current, receipt] = await Promise.all([
@@ -61,12 +68,41 @@ async function close(db: Store, owner: Ownership, row: Present<GroupRow>, now: n
   );
   await db.write([
     check(row),
+    ...controls,
     put(current, { ...current.value, status: 'closing', updatedAt: now }),
     put(receipt, {
       fingerprint: receipt.value.fingerprint,
       response: { status: 'hold', epoch: owner.epoch },
     }),
   ]);
+}
+
+// A newer observation of the same assignment or a record claim can
+// race grant confirmation. Only retry the local writer check. An old
+// Kafka sample can never close against a newer group version.
+async function recheckGrant(ctx: DispositionContext, owner: Ownership, now: number) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const row = await required<GroupRow>(ctx.db, groupKey(owner.event));
+    const observations: Change[] = [];
+    try {
+      await binding(ctx, owner.event, now, observations);
+      return;
+    } catch (failure) {
+      try {
+        await close(
+          ctx.db,
+          owner,
+          row,
+          now,
+          observations.filter((c) => c.before.key.sk !== row.key.sk),
+        );
+      } catch (error) {
+        if (error instanceof Blocked && error.code === 'CONFLICT' && attempt < 2) continue;
+        throw error;
+      }
+      throw failure;
+    }
+  }
 }
 
 // Only an independently verified, immutable receipt for this exact attempt can settle it.
@@ -290,23 +326,11 @@ async function partition(
         ]);
         return true;
       } catch (error) {
-        if (error instanceof Blocked && error.code === 'CONFLICT') {
-          // An ordinary claim can change the owner during proof publication.
-          // Recheck the start and route before deciding whether to fence it.
-          if (expected.status === 'granted') {
-            try {
-              await binding(ctx, expected.event, now);
-            } catch (failure) {
-              await close(db, expected, row, now);
-              throw failure;
-            }
-          }
-        } else if (
-          error instanceof Blocked
-            ? !['EVENT_SUPERSEDED', 'OBSERVATION_SUPERSEDED'].includes(error.code)
-            : expected.status === 'granted'
-        )
-          await close(db, expected, row, now);
+        const code = error instanceof Blocked ? error.code : undefined;
+        if (code === 'EVENT_SUPERSEDED' || code === 'OBSERVATION_SUPERSEDED') throw error;
+        if (expected.status === 'granted' && code !== 'GRANT_REPLACED')
+          await recheckGrant(ctx, expected, now);
+        else if (code && code !== 'CONFLICT') await close(db, expected, row, now);
         throw error;
       }
     }

@@ -18,7 +18,7 @@ import {
   type DispositionRequest,
   type DispositionResponse,
 } from './partition.js';
-import { check, put, required, type Store, type Present } from './store.js';
+import { check, put, required, type Store, type Present, type Change } from './store.js';
 
 export type Caller = { roleId: string; instanceId: string };
 export type Assignment = Extract<DispositionRequest, { operation: 'assign' | 'revoke' }>;
@@ -158,7 +158,12 @@ function validate(ctx: DispositionContext, p: DispositionRequest) {
   );
   return route as Route;
 }
-export async function binding(ctx: DispositionContext, e: Assignment, now = clock()) {
+export async function binding(
+  ctx: DispositionContext,
+  e: Assignment,
+  now = clock(),
+  guards: Change[] = [],
+) {
   const route = validate(ctx, e);
   const {
     db,
@@ -171,6 +176,9 @@ export async function binding(ctx: DispositionContext, e: Assignment, now = cloc
     required<Routes>(db, deployment(s.id, 'ROUTES')),
     required<GroupRow>(db, groupKey(e)),
   ]);
+  // A failed validation also needs the observed versions when closing
+  // an existing grant. Do not apply an obsolete failure to a newer start.
+  guards.push(check(slot), check(permit), check(routes), check(group));
   for (const state of [slot.value, permit.value])
     requireEvidence(
       state.state === 'RUNNING' &&
@@ -189,7 +197,6 @@ export async function binding(ctx: DispositionContext, e: Assignment, now = cloc
       routes.value.phase !== 'CLOSED',
     'ROUTE_FENCED',
   );
-  const guards = [check(slot), check(permit), check(routes), check(group)];
   const allowed = routes.value.allowed.includes(route);
   requireEvidence(
     allowed ||
@@ -210,6 +217,8 @@ export async function binding(ctx: DispositionContext, e: Assignment, now = cloc
       expiresAt: number;
     }>(db, deployment(s.id, 'CONTINUITY#' + id + '#' + e.startId), 'CONTINUITY_REQUIRED');
     const c = continuity.value;
+    const continuityIndex = guards.length;
+    guards.push(check(continuity));
     requireEvidence(
       c.bootId === e.bootId &&
         c.from === p.routeGeneration &&
@@ -228,6 +237,7 @@ export async function binding(ctx: DispositionContext, e: Assignment, now = cloc
         deployment(s.id, 'PENDING'),
         'ROUTE_FENCED',
       );
+      guards.push(check(pending));
       requireEvidence(
         Array.isArray(c.retiring) &&
           c.retiring.includes(route) &&
@@ -235,12 +245,12 @@ export async function binding(ctx: DispositionContext, e: Assignment, now = cloc
           pending.value.disabled.includes(route),
         'ROUTE_FENCED',
       );
-      guards.push(check(pending));
     }
     // A fleet sweep can run after the route fence but before this
     // partition's generation has advanced. Permit that one predecessor.
     predecessor = c.previous;
-    guards.push(check(continuity, now));
+    // Successful grants also require that continuity has not expired.
+    guards[continuityIndex] = check(continuity, now);
   }
   const g = group.value;
   requireEvidence(

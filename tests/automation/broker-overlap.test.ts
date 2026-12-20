@@ -483,6 +483,60 @@ it.each(['before', 'after', 'publishing'])(
   },
 );
 
+it.each(['new observation', 'record claim'] as const)(
+  'closes only the exact stopped epoch despite a concurrent %s',
+  async (race) => {
+    const t = await fixture(1, false);
+    const write = t.db.write.bind(t.db);
+    const claim = {
+      ...assign(0),
+      operation: 'claim' as const,
+      epoch: 1,
+      offset: '3',
+      attemptId: 'overlap',
+    };
+    let granted = false,
+      claimed = false;
+    vi.spyOn(t.db, 'write').mockImplementation(async (changes) => {
+      if (
+        race === 'record claim' &&
+        !claimed &&
+        changes.some((c) => c.after && 'status' in c.after && c.after.status === 'closing')
+      ) {
+        claimed = true;
+        expect(await dispatchRecord(t.ctx, claim)).toEqual({ status: 'send', epoch: 1 });
+      }
+      await write(changes);
+      if (
+        !granted &&
+        changes.some((c) => c.after && 'status' in c.after && c.after.status === 'granted')
+      ) {
+        granted = true;
+        if (race === 'new observation') expect(await t.sweep()).toEqual({ gaps: 0, lag: 2 });
+        const stopped = { ...start, state: 'STOPPING', stopRequestedAt: 105, stopExpiresAt: 195 };
+        await write([
+          {
+            before: await t.db.get(key('SLOT#' + caller.instanceId + '#collector')),
+            after: stopped,
+          },
+          { before: await t.db.get(key('START#' + caller.instanceId + '#start')), after: stopped },
+        ]);
+      }
+    });
+    t.observer.mockResolvedValue(t.sample(105));
+    await t.sweep();
+    expect(granted).toBe(true);
+    const [, owner, receipt] = await t.snapshot();
+    expect(owner.value).toMatchObject({ status: 'closing', epoch: 1 });
+    expect(receipt.value).toMatchObject({ response: { status: 'hold', epoch: 1 } });
+    if (race === 'record claim') {
+      expect(claimed).toBe(true);
+      expect(owner.value).toMatchObject({ open: '3' });
+    }
+    await expect(dispatchRecord(t.ctx, claim)).rejects.toThrow('OWNER_FENCED');
+  },
+);
+
 it('holds the new grant when its confirmation cannot read the start', async () => {
   const t = await fixture(1, false);
   const write = t.db.write.bind(t.db),
