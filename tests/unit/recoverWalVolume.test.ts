@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import { hash } from '../../automation/contracts.js';
+import { parseResult } from '../../automation/host-result.js';
 import type { Interval } from '../../automation/readJournal.js';
 import {
   bindDestinations,
@@ -173,7 +174,38 @@ it('accepts a structurally idle file only with independent proof it was never wr
       Buffer.from(JSON.stringify(values)),
       rows.map((row) => row.id),
     );
-  const report = { ...reader, ...read(raw) };
+  const expected = { ...reader, ...read(raw) };
+  const host = {
+    deploymentId: 'example',
+    operationId: projection.operationId,
+    instanceId: projection.instanceId,
+    actionId: 'inspect-copy',
+    hostGeneration: projection.hostGeneration,
+    verb: 'inspect' as const,
+  };
+  const inspected = (evidence: unknown) =>
+    parseResult(
+      host,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: 'OK',
+        actionId: host.actionId,
+        instanceId: host.instanceId,
+        hostGeneration: host.hostGeneration,
+        inspection: {
+          bootId,
+          sampledAt: 123,
+          collector: { state: 'STOPPED' },
+          forwarder: { state: 'ABSENT' },
+          reader: evidence,
+        },
+      }),
+    ).inspection!.reader!;
+  const report = inspected(expected);
+  expect(report).toEqual(expected);
+  expect(() => inspected({ ...expected, queues: [{ ...empty, uninitialized: false }] })).toThrow(
+    'HOST_RESULT',
+  );
   const proof = baseline.map((q) =>
     queueId(q.route, q.signal) === id
       ? { ...q, admitted: '0', delivered: '0', neverWritten: true as const }
