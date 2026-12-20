@@ -152,7 +152,7 @@ export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApprov
       'UNQUALIFIED_READER',
     );
     const ref = { key: reader.objectKey, versionId: reader.versionId, sha256: reader.sha256 };
-    const pin = historicalPin(s.binaryDigest, reader.goVersion, original.storage.layout);
+    const pin = historicalPin(original.collector, reader.goVersion, original.storage.layout);
     verifyReaderLock(
       reader,
       s.revision,

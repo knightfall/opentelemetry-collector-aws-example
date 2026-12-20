@@ -20,10 +20,20 @@ export function reviewedWalBinary(sha: string) {
   return reviewed.some(({ collector }) => collector.binarySha256 === sha);
 }
 
-export function historicalPin(binary: string, goVersion: string, layout: number) {
+type Binary = Pick<CollectorLock, 'name' | 'archiveSha256' | 'binarySha256'>;
+
+export function matchesCollector(observed: Binary, reviewed: CollectorLock) {
+  return (
+    observed.binarySha256 === reviewed.binarySha256 &&
+    observed.archiveSha256 === reviewed.archiveSha256 &&
+    observed.name === reviewed.name
+  );
+}
+
+export function historicalPin(binary: Binary, goVersion: string, layout: number) {
   const pin = reviewed.find(
     (entry) =>
-      entry.collector.binarySha256 === binary &&
+      matchesCollector(binary, entry.collector) &&
       entry.goVersion === goVersion &&
       entry.layout === layout,
   );
@@ -34,7 +44,7 @@ export function historicalPin(binary: string, goVersion: string, layout: number)
 export function registeredPin(runtime?: WalRuntime) {
   if (runtime === undefined) return original;
   const { collector, reader } = runtime;
-  const pin = historicalPin(collector.binarySha256, reader.goVersion, reader.layout);
+  const pin = historicalPin(collector, reader.goVersion, reader.layout);
   if (!isDeepStrictEqual(collector, pin.collector)) throw new Error('WAL runtime mismatch');
   return pin;
 }

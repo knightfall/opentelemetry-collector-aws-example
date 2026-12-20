@@ -47,11 +47,8 @@ export function installedManifest(revision: string, digest: string, role: HostRo
   const value = parseManifest(bytes, role === 'wal-replay' ? 'retained' : 'active');
   const lock =
     role === 'wal-replay' && value.offlineReader
-      ? historicalPin(
-          value.collector.binarySha256,
-          value.offlineReader.goVersion,
-          value.storage.layout,
-        ).collector
+      ? historicalPin(value.collector, value.offlineReader.goVersion, value.storage.layout)
+          .collector
       : COLLECTOR_LOCK;
   requireProof(
     value.revision === revision &&

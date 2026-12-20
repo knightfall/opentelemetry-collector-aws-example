@@ -15,7 +15,7 @@ import {
   type Role,
   type Settings,
 } from '../configuration/schema.js';
-import { verifyReaderLock } from './collector-lock.js';
+import { READER_TOOLCHAIN, verifyReaderLock } from './collector-lock.js';
 import { historicalPin } from './wal-lock.js';
 
 export function sha256(bytes: Uint8Array): string {
@@ -283,9 +283,8 @@ export function parseManifest(
     if (!m.offlineReader || !('extension' in m.storage) || m.templates.egress || m.variantBindings)
       throw new Error('Invalid WAL release');
     const toolchain =
-      use === 'retained'
-        ? historicalPin(m.collector.binarySha256, m.offlineReader.goVersion, m.storage.layout)
-            .goVersion
+      use === 'retained' && m.offlineReader.goVersion !== READER_TOOLCHAIN
+        ? historicalPin(m.collector, m.offlineReader.goVersion, m.storage.layout).goVersion
         : undefined;
     verifyReaderLock(m.offlineReader, m.revision, m.storage.layout, undefined, toolchain);
   } else {

@@ -120,6 +120,53 @@ it.each(['ebs', 'msk'] as const)(
     await expect(store.put(ref.key, Buffer.from('conflicting'))).rejects.toThrow();
   },
 );
+it('authenticates the old archive and compatibility on refresh without allowing a fast binary change', async () => {
+  const { stage, put, source, target, input, now, plan, lock } = fixture('ebs');
+  const first = await stage();
+  put('active.yaml', source);
+  // A different reviewed archive can have the same extracted executable.
+  vi.resetModules();
+  vi.doMock('../../lib/releases/collector-lock.js', async (original) => ({
+    ...(await original<typeof import('../../lib/releases/collector-lock.js')>()),
+    COLLECTOR_LOCK: lock,
+  }));
+  try {
+    const { stagePackage: stageNew } = await import('../../lib/releases/package.js');
+    const { registeredPin } = await import('../../lib/releases/wal-lock.js');
+    const store = await target();
+    const bytes = await store.get({
+      key: first.candidate.manifestKey,
+      versionId: first.candidate.versionId,
+      sha256: first.candidate.sha256,
+    });
+    const old = parseManifest(bytes);
+    const newer = { ...lock, binarySha256: sha256(Buffer.from('candidate')) };
+    const candidate = (strategy: string) => {
+      put(
+        'plan.json',
+        JSON.stringify({
+          ...plan,
+          revision: 'r0042',
+          expectedRevision: 'r0041',
+          active: first.candidate,
+          flags: { strategy },
+        }),
+      );
+      return stageNew(input, target, { now, lock: newer });
+    };
+    await expect(candidate('ssm')).rejects.toThrow();
+    await expect(candidate('instance-refresh')).resolves.toMatchObject({
+      expectedRevision: 'r0041',
+    });
+    expect(registeredPin({ collector: lock, reader: old.offlineReader! }).collector).toEqual(lock);
+    expect(
+      registeredPin({ collector: COLLECTOR_LOCK, reader: old.offlineReader! }).collector,
+    ).toEqual(COLLECTOR_LOCK);
+  } finally {
+    vi.doUnmock('../../lib/releases/collector-lock.js');
+    vi.resetModules();
+  }
+});
 it('rechecks the pinned predecessor and carries forward switches omitted by the caller', async () => {
   const { stage, put, source, output } = fixture('ebs');
   const first = await stage({ flags: { otlpUrlEnabled: 'false' } });

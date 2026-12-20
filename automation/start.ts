@@ -33,6 +33,7 @@ import {
 
 export type FleetRole = Role | 'replay';
 export type StartPlan = {
+  observationOnly?: true;
   walRuntime?: StartPermit['walRuntime'];
   revision: string;
   routes: Destination[];
@@ -50,13 +51,19 @@ export async function startPlan(
   revision: string,
   choice?: string,
   recovery?: Recovery,
+  purpose: 'start' | 'observe-predecessor' = 'start',
 ) {
   return w.read('resolve-unit-graphs', async (now) => {
     const row = await releaseFor(w.s, w.db, revision);
     const context = { deploymentId: w.s.id, mode: w.s.mode, now: now * 1000 };
     const store = s3Objects(env('ARTIFACT_BUCKET'), new S3Client(config(w.s)));
+    const observe = purpose === 'observe-predecessor';
+    requireEvidence(
+      !observe || (role === 'ingress' && w.s.mode === 'ebs' && !recovery),
+      'INVALID_OBSERVATION',
+    );
     const manifest =
-      role === 'replay'
+      role === 'replay' || observe
         ? await loadWalRelease(row, context, store)
         : await loadRelease({ schemaVersion: 1, ...row }, context, store);
     const variant = role === 'egress' ? variants.find((v) => v === choice) : undefined;
@@ -80,13 +87,14 @@ export async function startPlan(
       (variant ? manifest.templates.egress?.[variant]?.sha256 : manifest.templates.ingress.sha256);
     requireEvidence(graphDigest && routes.length > 0, 'NO_GRAPH');
     const plan: StartPlan = {
+      ...(observe && { observationOnly: true }),
       revision,
       graphDigest,
       routes: routes.map((r) => r.role),
       schema: manifest.artifacts.schema.sha256,
       ...(variant ? { variant } : {}),
     };
-    if (role === 'ingress' && manifest.offlineReader) {
+    if (!observe && role === 'ingress' && manifest.offlineReader) {
       plan.walRuntime = {
         releaseDigest: row.candidate.sha256,
         binaryDigest: manifest.collector.binarySha256,
@@ -427,6 +435,7 @@ export async function startUnits(
   mode: 'launch' | 'activate' | 'replay',
   recovery?: Recovery,
 ) {
+  requireEvidence(!plan.observationOnly, 'OBSERVATION_ONLY');
   let x = initial;
   const order: Unit[] = plan.forwarder ? ['forwarder', 'collector'] : ['collector'];
   let started: StartPermit | undefined;
