@@ -1,5 +1,13 @@
 # Change history
 
+## Blueprint v3.3 · implementation and qualification
+
+- Implement the six CDK stacks, Collector templates, release tools, TypeScript durable handlers, Ubuntu runtime, offline reader, CloudWatch monitoring, bounded storage growth and qualification suites against [the approved backlog](docs/tasks/README.md).
+- Wire [direct publisher and CDK switches](docs/implementation/switches.md). Add process-bound, per-route drain evidence, original deadlines, queued work coverage and guarded recovery on independent copies.
+- Charge root and WAL I/O separately. Include immutable [MSK attempt receipts](docs/decisions/README.md#adr-12) in transactional capacity and retention estimates. Re-check every measured input for the new shape.
+- Record the [production hold](docs/release/well-architected.md). The stock Collector failed qualification on persistent queue loss and broker retry and expiry scenarios. Neither a successful synth nor an accepted deployment request authorizes use of these bytes.
+- Keep the [offline CI workflow](.github/workflows/ci.yml) to one read-only pull request job. Keep AWS evidence and authorization separate.
+
 ## Implementation · T01
 
 - Link [48 issues and their prerequisites](docs/tasks/README.md#issue-index) to the approved blueprint at [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6).

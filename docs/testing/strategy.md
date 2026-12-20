@@ -1,6 +1,6 @@
 # Test strategy
 
-This is the acceptance contract for the implementation. The [scenario catalogue](scenarios.md) specifies the checks to build and the evidence each must produce. A scenario starts as **unverified**. See the [offline checks](../../README.md#run-the-cdk-example-offline) and [local emulator results](../implementation/emulators.md) for available coverage. An API contract or a synthesized template cannot prove an AWS deployment.
+This is the acceptance contract for the implementation. The [scenario catalogue](scenarios.md) specifies the checks to build and the evidence each must produce. A scenario starts as **unverified**. This document makes no claim that a test runner, deployment or passing result already exists.
 
 The main question is whether every accepted record that was eligible for a destination can still reach it after a fault. A healthy process, successful deployment or shrinking queue alone cannot answer that question. Record what entered the system, what each destination received and what remains recoverable.
 
@@ -68,25 +68,29 @@ Capture time-aligned [Collector metrics](https://opentelemetry.io/docs/collector
 
 ## Run order and evidence
 
-Scope the planned `test:unit` command to `tests/unit`, `tests/quality` and `tests/durable`, `test:cdk` to `tests/infrastructure` and `test:integration` to `tests/integration` and `tests/resilience` with local fixtures. Forward a task’s filename filter to the runner. Zero selected tests must fail. Keep live `tests/aws` behind a separate environment gate.
+Use the [task index](../tasks/README.md) to choose a focused test. For example, `npm run test:durable -- growth` selects the growth workflow in `tests/durable`. Each Vitest command must select at least one test. Run local fixture suites serially to avoid collisions on the forwarder ports.
 
-### Planned developer commands
+### Developer commands
 
-T01–T04 establish the following package script contract. Add each test target with its implementation. A missing suite must be reported as outstanding until delivered. These commands are the intended interface for the future package.
+Use Linux amd64, [Node](../../.nvmrc), the [locked npm dependencies](../../package-lock.json), OpenSSL and ShellCheck. The [implementation record](../implementation/status.md) links each suite to the affected tasks. Commands in this table do not require AWS credentials.
 
-| Command | Required result |
+| Command | Result and prerequisites |
 | --- | --- |
-| `npm ci` | Reproduce the checked-in dependency graph on Node.js 24 |
-| `npm run build` | Build the TypeScript library and example app with the pinned compiler |
-| `npm run format:check`, `npm run lint`, `npm run typecheck` | Prettier check, type-aware ESLint with zero warnings, ShellCheck and strict TypeScript without emitted files |
-| `npm run test:unit`, `npm run test:cdk` | Vitest behavior, lease and durable replay checks plus positive and negative template assertions |
-| `npm run cdk:nag`, `npm run synth` | Run the AWS Solutions pack and strict, offline synthesis across all four deployment variants |
-| `npm run test:collector` | Verify the pinned binary and validate role and switch combinations |
-| `npm run test:emulator`, `npm run test:integration` | Probe the selected emulators and execute the local Compose delivery and fault cases |
-| `npm run test:host` | Run the isolated Ubuntu VM checks on a capable host. Refuse to operate on local system disks. |
-| `npm run docs:validate` | Verify links, identifiers, acyclic dependencies, reciprocal task associations and evidence references |
+| `npm ci --ignore-scripts --no-audit --no-fund` | Reproduce the checked-in graph before disconnecting networking. |
+| `npm run build` and `npm run bundle` | Compile the library and example app, then bundle the TypeScript handlers under `dist/lambda` before synthesis. |
+| `npm run format:check`, `npm run lint`, `npm run typecheck` | Prettier, type-aware ESLint with zero warnings, ShellCheck and strict TypeScript. |
+| `npm run test:offline` | Aggregate `test:unit`, `test:quality`, `test:automation`, `test:durable`, `test:cdk`, `test:monitoring`, `test:operator`, `test:sandbox` and `test:capacity`. The CDK tests live under `tests/infrastructure`. The other suffixes match their directories under `tests`. |
+| `npm run cdk:nag` and `npm run synth:matrix` | Exercise the AWS Solutions pack and synthesize the four variants with strict checks and lookups disabled. `npm run synth` alone selects the default example. |
+| `bash docker/offline.sh` | Bundle handlers, run the offline tests except the separately executed host toolchain checks, summarize Nag results and synthesize in a network-isolated container. Requires the pinned Node image and a compatible Docker CLI. |
+| `npm run test:collector` | Validate 16 configurations after [preparing the verified binary](../implementation/host.md#build-and-verify). |
+| `npm run test:emulator` | Run the [AWS Emulator and MiniStack](../implementation/emulators.md) probes on loopback with isolated temporary state. |
+| `npm run test:integration` or `bash docker/check.sh delivery` | Run [real component tests](../implementation/delivery.md#delivery-checks) using prepared fixtures. Compose confines the processes to an isolated network and disposable volumes. Native execution retains local reports. |
+| `npm run test:resilience` | Run queue, Kafka, rollout and packaged failure cases. Prepare the local binaries, offline Go dependencies and Lambda bundle first. These tests intentionally create outages in disposable fixtures. |
+| `npm run test:timing` | Measure heartbeat spacing with a real clock. Keep the simulated replay tests separate. |
+| `npm run test:host` | Boot the [Ubuntu VM](../implementation/host.md) on a capable machine. Never pass a host disk to the fixture. |
+| `npm run docs:validate` | Check links, identifiers, dependency order, all 48 task and evidence links, targeted test commands and the documented durable SDK against the lockfile. |
 
-Maintain a separate manual job for authorized AWS tests. No standard local script may obtain deployment credentials.
+The [pull request job](../../.github/workflows/ci.yml) executes the fast checks with read-only repository access. Run resource-intensive rehearsals separately and attach sanitized evidence. [Live qualification](../implementation/qualification.md) requires a separately authorized account, budget and cleanup authority. The instructions under [tests/live](../../tests/live/README.md) describe that boundary.
 
 ### Gate sequence
 

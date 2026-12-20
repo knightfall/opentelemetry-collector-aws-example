@@ -11,7 +11,7 @@ Work on a topic branch. Submit every change through a pull request and squash-me
 1. Open the assigned file, for example [T30](docs/tasks/T30.md). If you only have a title, use the [index](docs/tasks/README.md#issue-index). Check the assigned issue, approved revision, local diff and previous handoff.
 2. Check **Needs** against the actual files and completed issues. If a required interface is missing, name the prerequisite and stop that part. Never invent its behaviour.
 3. Read **Issue criteria** for this ID, the **Read first** section and the specific R and V sections for the current check. Follow further links only to resolve a dependency. Read one heading at a time.
-4. Pick one observable outcome. Write the failing test, make the smallest change in the proposed files, then rerun it. Check available scripts first. Report an absent command or zero selected tests. Keep the issue open until all required evidence exists.
+4. Pick one observable outcome. Write the failing test, make the smallest change in the linked files, then rerun it. Check available scripts first. Report an absent command or zero selected tests. Keep the issue open until all required evidence exists.
 
 See the [worked session](docs/tasks/walkthrough.md) for an example prompt, bounded reading command and restart point.
 

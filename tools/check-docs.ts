@@ -128,6 +128,20 @@ export function audit(documents: Map<string, string>) {
   const scenarios = sections([doc('testing/scenarios')], 'V', 23);
   const decisions = sections([doc('decisions/README')], 'ADR-', 12);
   checkLinks(documents);
+  // A link can resolve and still direct an operator to a different task.
+  const evidence = doc('implementation/status');
+  const linked = new Set<string>();
+  for (const [, task, target] of evidence.matchAll(/\[(T\d\d)\]\(\.\.\/tasks\/(T\d\d)\.md\)/g)) {
+    requireThat(task && task === target && tasks.has(task), 'Invalid evidence link for ' + task);
+    linked.add(task);
+  }
+  for (const id of tasks.keys()) requireThat(linked.has(id), 'Missing evidence link for ' + id);
+  const lock = JSON.parse(readFileSync('package-lock.json', 'utf8')) as {
+    packages: Record<string, { version?: string }>;
+  };
+  const version = lock.packages['node_modules/@aws/durable-execution-sdk-js']?.version;
+  const documented = /durable execution SDK ([\d.]+)\b/.exec(doc('automation/workflows'))?.[1];
+  requireThat(version && documented === version, 'Reconcile the documented durable execution SDK');
   for (const [id, decision] of decisions) {
     if (/^\*\*Superseded/i.test(decision.split('\n')[2] ?? '')) {
       requireThat(
@@ -166,8 +180,16 @@ export function audit(documents: Map<string, string>) {
   requireThat(issues.size === tasks.size && wave.size === tasks.size, 'Missing issue or wave');
   for (const [id, body] of tasks) {
     const guide = doc('tasks/' + id);
-    // Remaining implementation guides still describe future test targets.
-    if (!guide.includes('Planned local check — ')) validateCommand(id, guide);
+    validateCommand(id, guide);
+    const files = /^- \*\*Files\*\* — (.+)$/m.exec(guide)?.[1];
+    requireThat(files, id + ' missing implementation files');
+    for (const reference of files.split(', ')) {
+      const label = /^\[`([^`]+)`\]/.exec(reference)?.[1];
+      requireThat(
+        label && reference === '[`' + label + '`](../../' + label + ')',
+        id + ' mismatched file reference ' + reference,
+      );
+    }
     const needs = dependencies.get(id) ?? [];
     for (const dep of needs) {
       requireThat(

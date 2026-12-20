@@ -1,6 +1,6 @@
 # Blueprint v3.3 · EC2 Collector service
 
-**Status** — implementation update to v3.2, approved at [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6). The [task index](tasks/README.md#issue-index) tracks implementation and test evidence. Operational behavior remains a design target until qualified.
+**Status** — this revision records the implementation against v3.2, approved at [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6). The [task index](tasks/README.md#issue-index) tracks implementation and test evidence. The [release hold](implementation/status.md) lists the Collector failures and missing AWS evidence. The behavior described below remains a design target until qualified.
 
 The example serves platform engineers who need to accept OpenTelemetry signals inside a VPC and continue buffering while destinations are unavailable. It covers one AWS account and Region per deployment. A consumer supplies the source networks, certificates, destination services, credential references and measurements. The example provisions the AWS collecting and buffering infrastructure, including MSK when selected.
 
@@ -77,7 +77,7 @@ For exact input and output, start with the [worked r0041 → r0042 change](speci
 
 ## Implementation decisions
 
-The published example is offline only. [ADR-11](decisions/README.md#adr-11) now specifies item-level evidence for the WAL and [ADR-12](decisions/README.md#adr-12) records the immutable Kafka attempt history. The [sizing contract](sizing/capacity.md) includes serialized journal work, combined root and WAL I/O, per-attempt storage and transaction units. Reprice and remeasure when either record format changes.
+The [runtime gate](../collector/render/guards.ts) is active on every role. The [qualification record](release/well-architected.md) separates working local delivery fixtures from deployable versions. [ADR-11](decisions/README.md#adr-11) now specifies item-level evidence for the WAL and [ADR-12](decisions/README.md#adr-12) records the immutable Kafka attempt history. The [sizing contract](sizing/capacity.md) includes serialized journal work, combined root and WAL I/O, per-attempt storage and transaction units. Reprice and remeasure when either record format changes.
 
 ## Review and release gates
 
