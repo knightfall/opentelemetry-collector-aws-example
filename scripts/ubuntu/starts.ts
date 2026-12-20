@@ -19,6 +19,7 @@ import {
   type Wal,
 } from './contract.js';
 import { request } from './ipc.js';
+import { replayOrigin, requireQueueGeneration } from './replay-scope.js';
 import { recheckCredentials } from './stage.js';
 import { verifySource } from './storage.js';
 import { assertIsolated } from './isolation.js';
@@ -68,11 +69,15 @@ async function currentPermit(cloud: HostCloud, item: Candidate, startId: string)
       policy.deploymentId === cloud.cfg.deploymentId,
     'START_SCOPE',
   );
+  // Validate the immutable recovery fields while all staging files are
+  // still in place. Never discover a bad generation after installFiles.
+  const origin = recovery && replayOrigin(recovery);
   if (recovery) {
     verifySource(await cloud.required('WAL#' + recovery.sourceVolumeId), recovery);
     verifyReconciliation(recovery, item.mount);
     requireProof(
-      recovery.credentialDigest === recoveryCredentialDigest(recovery) &&
+      (item.startId === undefined || isDeepStrictEqual(item.replayOrigin, origin)) &&
+        recovery.credentialDigest === recoveryCredentialDigest(recovery) &&
         recovery.hostGeneration === permit.hostGeneration &&
         recovery.attempt === hostLease.attempt &&
         recovery.workId === hostLease.workId &&
@@ -119,9 +124,18 @@ async function currentPermit(cloud: HostCloud, item: Candidate, startId: string)
     requireProof(manifest.offlineReader?.sha256 === recovery.readerDigest, 'RECOVERY_READER');
   if (unit === 'collector') {
     requireProof(
-      !item.mount || (permit.queueGeneration && permit.queueGeneration > 0),
-      'QUEUE_GENERATION',
+      Number.isSafeInteger(permit.routeGeneration) &&
+        permit.routeGeneration > 0 &&
+        (item.startId === undefined ||
+          (permit.routeGeneration === item.routeGeneration &&
+            permit.baselineRef === item.baselineRef)),
+      'ROUTE_BINDING',
     );
+    if (item.mount) {
+      requireQueueGeneration(wal?.queueGeneration, permit.queueGeneration);
+      if (item.startId !== undefined)
+        requireQueueGeneration(item.queueGeneration, permit.queueGeneration);
+    }
     if (role === 'ebs-ingress')
       requireProof(
         permit.schemaDigest === item.schemaDigest &&
@@ -138,7 +152,7 @@ async function currentPermit(cloud: HostCloud, item: Candidate, startId: string)
   requireRuntimeGuards(role, manifest.collector.binarySha256, policy.runtimeProof);
   assertIsolated();
   if (item.mount) verifiedMount(item.mount);
-  return { permit, manifest, recovery };
+  return { permit, manifest, recovery, origin };
 }
 
 function verifyContent(item: Candidate, role: HostRole) {
@@ -184,7 +198,7 @@ export async function installUnit(
   );
   if (unit === 'collector') requireForwarder(item, await inspectUnit(cloud, 'forwarder'), role);
   verifyContent(item, role);
-  const { permit } = await currentPermit(cloud, item, startId);
+  const { permit, origin } = await currentPermit(cloud, item, startId);
   await confirm();
   const expiresAt = Math.min(permit.expiresAt, deadline);
   requireProof(expiresAt > now() + 5, 'NO_START_BUDGET');
@@ -194,7 +208,16 @@ export async function installUnit(
     if (name.includes('/')) checkedDirectory(parent + name.split('/')[0], 0o755);
     atomic(parent + name, content, 0o644);
   }
-  state.installed = { ...item, startId };
+  state.installed = {
+    ...item,
+    startId,
+    ...(unit === 'collector' && {
+      routeGeneration: permit.routeGeneration,
+      ...(permit.baselineRef !== undefined && { baselineRef: permit.baselineRef }),
+      ...(item.mount && { queueGeneration: permit.queueGeneration }),
+    }),
+    ...(origin && { replayOrigin: origin }),
+  };
   delete state.staged;
   delete state.absentRevision;
   update(unit, state);

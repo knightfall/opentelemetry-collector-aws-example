@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { decimalOffset } from '../../automation/partition.js';
+import { streamPermission } from './replay-scope.js';
 import { requireProof } from './authority.js';
 import { activity, intake, mark, unsettled, type Activity } from './activity.js';
 import type { Destination, HostRole, SenderEvidence, Signal } from './contract.js';
@@ -67,6 +68,7 @@ export type Generation = {
   invocationId: string;
   routes: readonly Destination[];
   baselineRef: string;
+  replayQueues?: readonly string[];
 };
 type RecordPosition = { requestId: string; signal: Signal; at: number; sequence: number };
 type Outcome = z.infer<typeof outcome>;
@@ -141,12 +143,16 @@ export function senderWrite(
 // invalidates this generation. A new process cannot resurrect an unsealed journal.
 export class SenderJournal {
   private readonly state: Journal;
+  private readonly permitted: ReturnType<typeof streamPermission>;
   constructor(
     generation: Generation,
     private readonly persist: (state: Journal, event?: Event) => void,
     private readonly invalidate?: () => void,
   ) {
-    armSchema.extend({ deploymentId: id }).parse(generation);
+    // Only the privileged observer supplies a replay set. The ARM frame stays closed.
+    armSchema
+      .extend({ deploymentId: id, replayQueues: z.array(z.string()).max(9).optional() })
+      .parse(generation);
     this.state = {
       generation: copy(generation),
       sequence: 0,
@@ -164,6 +170,11 @@ export class SenderJournal {
       records: Object.create(null),
       dispatches: Object.create(null),
     };
+    this.permitted = streamPermission(
+      generation.role === 'wal-replay',
+      this.state.generation.routes,
+      this.state.generation.replayQueues,
+    );
   }
   private save(event?: Event) {
     requireProof(Buffer.byteLength(JSON.stringify(this.state)) <= 512 << 10, 'SENDER_FULL');
@@ -293,7 +304,7 @@ export class SenderJournal {
       requireProof(
         !current &&
           (producer || !s.sealed) &&
-          s.generation.routes.includes(event.route) &&
+          this.permitted(event.route, event.signal) &&
           !Object.values(s.dispatches).some(
             (d) =>
               d.identity === event.identity && d.route === event.route && d.signal === event.signal,

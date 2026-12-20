@@ -67,6 +67,7 @@ export type Pending = {
 export type Wal = {
   volumeId: string;
   owner: string;
+  queueGeneration?: number;
   releaseDigest?: string;
   binaryDigest?: string;
   readerDigest?: string;

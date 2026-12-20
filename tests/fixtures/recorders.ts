@@ -5,7 +5,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 import protobuf from 'protobufjs';
 import { loadTargets, startForwarder } from '../../collector/forwarder/server.js';
-import { countItems } from '../../collector/forwarder/protobuf.js';
+import { metricFamilies } from '../../collector/schema/ddl.js';
 import type { Target } from '../../collector/forwarder/url.js';
 import { signals, type Signal } from '../../lib/configuration/schema.js';
 import type { Variant } from '../../lib/releases/manifest.js';
@@ -13,7 +13,14 @@ import { LocalRun, localhost } from './local.js';
 import { FaultProxy } from './proxy.js';
 
 type Optional = 'a' | 'b';
-export type SinkReceipt = { signal: Signal; id: string; count: number; time: number };
+type MetricFamily = (typeof metricFamilies)[number];
+export type SinkReceipt = {
+  signal: Signal;
+  id: string;
+  count: number;
+  time: number;
+  families?: readonly MetricFamily[];
+};
 export type Reply =
   | 'success'
   | 'timeout'
@@ -24,31 +31,72 @@ export type Reply =
   | 'malformed'
   | 'drop-after-write'
   | 'delay';
-const envelope = protobuf
-  .parse(
-    `syntax = "proto3";
+const wire = protobuf.parse(
+  `syntax = "proto3";
 message Value { string stringValue=1; }
 message Attr { string key=1; Value value=2; }
 message Resource { repeated Attr attributes=1; }
-message Entry { Resource resource=1; }
+message Scope { repeated bytes records=2; }
+message Entry { Resource resource=1; repeated Scope scopes=2; }
 message Request { repeated Entry entries=1; }
+message Points { repeated bytes points=1; }
+message Metric {
+ string name=1;
+ repeated Points gauge=5; repeated Points sum=7; repeated Points histogram=9;
+ repeated Points exponentialHistogram=10; repeated Points summary=11;
+}
 `,
-  )
-  .root.lookupType('Request');
+).root;
+const envelope = wire.lookupType('Request');
+const metric = wire.lookupType('Metric');
+
+function resources(data: Uint8Array) {
+  const msg = envelope.toObject(envelope.decode(data)) as {
+    entries?: {
+      resource?: { attributes?: { key: string; value?: { stringValue?: string } }[] };
+      scopes?: { records?: Uint8Array[] }[];
+    }[];
+  };
+  if (!msg.entries?.length) throw new Error('Missing synthetic resource');
+  return msg.entries.map((entry) => {
+    const keys = entry.resource?.attributes?.filter((a) => a.key === 'example.probe.id');
+    const id = keys?.[0]?.value?.stringValue;
+    if (keys?.length !== 1 || !id || !/^[a-f0-9]{32}$/.test(id))
+      throw new Error('Unrecognized synthetic payload');
+    return { id, scopes: entry.scopes };
+  });
+}
 
 export function readIds(data: Uint8Array) {
-  const msg = envelope.toObject(envelope.decode(data)) as {
-    entries?: { resource?: { attributes?: { key: string; value?: { stringValue?: string } }[] } }[];
+  return resources(data).map((entry) => entry.id);
+}
+
+// Decode each metric's wire type and each data point independently. A
+// duplicate cannot replace a different family or supply another ID's point.
+function pointFamilies(record: Uint8Array): MetricFamily[] {
+  const decoded = metric.toObject(metric.decode(record)) as {
+    name?: string;
+    [key: string]: unknown;
   };
-  const ids =
-    msg.entries?.map(
-      (item) =>
-        item.resource?.attributes?.find((attr) => attr.key === 'example.probe.id')?.value
-          ?.stringValue,
-    ) ?? [];
-  if (!ids.length || ids.some((id) => !id || !/^[a-f0-9]{32}$/.test(id)))
-    throw new Error('Unrecognized synthetic payload');
-  return ids as string[];
+  const groups = metricFamilies.flatMap((family) => {
+    const field = family === 'exponential_histogram' ? 'exponentialHistogram' : family;
+    const values = decoded[field] as { points?: Uint8Array[] }[] | undefined;
+    return (values ?? []).map((value) => ({ family, count: value.points?.length }));
+  });
+  const group = groups[0];
+  if (groups.length !== 1 || !group?.count || decoded.name !== 'example.probe.' + group.family)
+    throw new Error('Invalid synthetic metric');
+  return Array<MetricFamily>(group.count).fill(group.family);
+}
+
+export function readSinkReceipts(signal: Signal, data: Uint8Array, time: number): SinkReceipt[] {
+  return resources(data).map(({ id, scopes }) => {
+    const records = scopes?.flatMap((scope) => scope.records ?? []);
+    if (!records?.length) throw new Error('Empty synthetic resource');
+    if (signal !== 'metrics') return { signal, id, count: records.length, time };
+    const families = records.flatMap(pointFamilies);
+    return { signal, id, count: families.length, time, families };
+  });
 }
 export class Recorder {
   credential = randomBytes(18).toString('hex');
@@ -96,31 +144,20 @@ export class Recorder {
             res.writeHead(401).end();
             return;
           }
-          let ids: string[], count: number;
+          let entries: SinkReceipt[];
           try {
             const body = Buffer.concat(data);
             const payload =
               req.headers['content-encoding'] === 'gzip'
                 ? gunzipSync(body, { maxOutputLength: 4194304 })
                 : body;
-            ids = readIds(payload);
-            count = countItems(signal, payload);
+            entries = readSinkReceipts(signal, payload, Date.now());
           } catch {
             res.writeHead(400).end();
             return;
           }
-          if (count % ids.length !== 0) {
-            res.writeHead(400).end();
-            return;
-          }
-          const entries = ids.map((id) => ({
-            signal,
-            id,
-            count: count / ids.length,
-            time: Date.now(),
-          }));
           this.attempts.push(...entries);
-          const action = this.byId.get(ids[0]!) ?? this.reply;
+          const action = this.byId.get(entries[0]!.id) ?? this.reply;
           const proto = { 'content-type': 'application/x-protobuf' };
           const success = () => {
             this.accepted.push(...entries);
