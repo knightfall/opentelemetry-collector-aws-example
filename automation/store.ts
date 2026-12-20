@@ -11,7 +11,13 @@ import { Blocked, requireEvidence } from './contracts.js';
 export type Key = { pk: string; sk: string | number | bigint };
 export type Snapshot<T = unknown> = { key: Key; stamp: string | null; value: T | undefined };
 export type Present<T> = Snapshot<T> & { value: T };
-export type Change = { before: Snapshot; after?: object | null; validAfter?: number };
+type Grant = { epoch: number; caller: object; event: object; status: string };
+export type Change = {
+  before: Snapshot;
+  after?: object | null;
+  validAfter?: number;
+  closeGrant?: Pick<Grant, 'epoch' | 'event' | 'caller'> & { at: number };
+};
 export interface Store {
   get<T = unknown>(key: Key): Promise<Snapshot<T>>;
   list<T>(pk: string, prefix: string, limit?: number): Promise<Present<T>[]>;
@@ -21,6 +27,27 @@ export const check = (before: Snapshot, validAfter?: number): Change =>
   validAfter === undefined ? { before } : { before, validAfter };
 export const put = (before: Snapshot, after: object): Change => ({ before, after });
 export const remove = (before: Snapshot): Change => ({ before, after: null });
+// The grant can be closed while the writer records progress. Replace
+// only the status, time and version, leaving every offset/attempt intact.
+export function closeGrant(before: Present<Grant>, at: number): Change {
+  const { epoch, caller, event, status } = before.value;
+  requireEvidence(
+    status === 'granted' &&
+      before.stamp &&
+      before.key.sk === -1 &&
+      /^DISPOSITION#[^#]+#[a-f0-9]{64}$/.test(before.key.pk) &&
+      Number.isSafeInteger(epoch) &&
+      epoch > 0 &&
+      Number.isSafeInteger(at) &&
+      at > 0,
+    'INVALID_GRANT_CLOSURE',
+  );
+  return {
+    before,
+    after: { status: 'closing', updatedAt: at },
+    closeGrant: { epoch, caller, event, at },
+  };
+}
 export async function required<T>(
   db: Store,
   key: Key,
@@ -112,8 +139,43 @@ export class DynamoStore implements Store {
     } while (cursor);
     return result;
   }
-  private mutation({ before, after, validAfter }: Change): Transaction {
+  private mutation({ before, after, validAfter, closeGrant: grant }: Change): Transaction {
     const Key = this.key(before.key);
+    if (grant) {
+      requireEvidence(
+        this.sortKey === 'offset' &&
+          before.key.sk === -1 &&
+          before.stamp &&
+          /^DISPOSITION#[^#]+#[a-f0-9]{64}$/.test(before.key.pk),
+        'INVALID_GRANT_CLOSURE',
+      );
+      return {
+        Update: {
+          TableName: this.table,
+          Key,
+          ConditionExpression:
+            'attribute_exists(#stamp) AND #status = :granted AND #epoch = :epoch AND #caller = :caller AND #event = :event',
+          UpdateExpression: 'SET #status = :closing, #time = :now, #stamp = :stamp',
+          ExpressionAttributeNames: {
+            '#stamp': '_stamp',
+            '#status': 'status',
+            '#time': 'updatedAt',
+            '#epoch': 'epoch',
+            '#caller': 'caller',
+            '#event': 'event',
+          },
+          ExpressionAttributeValues: {
+            ':granted': 'granted',
+            ':closing': 'closing',
+            ':epoch': grant.epoch,
+            ':event': grant.event,
+            ':caller': grant.caller,
+            ':now': grant.at,
+            ':stamp': randomUUID(),
+          },
+        },
+      };
+    }
     const names: Record<string, string> = {};
     const values: Record<string, string | number> = {};
     let condition = 'attribute_not_exists(pk)';

@@ -52,7 +52,16 @@ it('matches every journaled queue including disabled work before permitting a di
       queues.map((q) => ({ ...q, pending: '2' })),
       ['main', 'a'],
     ),
-  ).toThrow();
+  ).toThrow('JOURNAL_MISMATCH');
+});
+it('never parks a balanced ClickHouse backlog even if main was mistakenly authorized', () => {
+  expect(() =>
+    journalDisposition(
+      permit,
+      queues.map((q) => ({ ...q, delivered: '5', pending: '2' })),
+      ['main', 'a'],
+    ),
+  ).toThrow('DELIVERY_INCOMPLETE');
 });
 it('accepts only an explicit disable applying to an old writer', () => {
   const fence = {

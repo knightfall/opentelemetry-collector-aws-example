@@ -108,3 +108,33 @@ it('cannot qualify the stock binary by supplying a deployment flag', () => {
     ]),
   ).toThrow('COLLECTOR_NOT_QUALIFIED');
 });
+
+it('retains historical drain receipts without assigning them to a new writer', async () => {
+  const db = await fixture();
+  const key = sk('WAL#' + p.volumeId);
+  const digest = '8'.repeat(64);
+  const inactive = { a: { startId: 'first', operationId: 'drain', digest } };
+  const interval = sk('INTERVAL#' + p.volumeId + '#first');
+  await db.seed(interval, { digest });
+  await db.seed(key, {
+    ...(await db.get<object>(key)).value,
+    disposition: 'CLEAN_EMPTY',
+    revision: 'r0001',
+    startId: 'first',
+    gateDigest: '4'.repeat(64),
+    journalDigest: digest,
+    lastDispositionAt: 60,
+    drainedRoutes: inactive,
+  });
+  await db.write(await reserveUnit(db, 'example', p, 100));
+  const opened = (await db.get(key)).value;
+  expect(opened).toMatchObject({
+    startId: p.startId,
+    revision: p.revision,
+    disposition: 'OPEN',
+    drainedRoutes: inactive,
+  });
+  for (const k of ['journalDigest', 'gateDigest', 'lastDispositionAt'])
+    expect(opened).not.toHaveProperty(k);
+  expect((await db.get(interval)).value).toEqual({ digest });
+});

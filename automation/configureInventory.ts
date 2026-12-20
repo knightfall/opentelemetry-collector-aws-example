@@ -108,6 +108,33 @@ export async function publishInventory(
           isDeepStrictEqual(current.value.mskDestinations, inventory.mskDestinations)),
       'MSK_DESTINATIONS',
     );
+  } else if (current.value && inventory.phase === 'serving') {
+    // A live disk may already have grown to the ceiling, or a resize may
+    // have been issued. That cannot be reversed by republishing a policy.
+    const old = current.value.policies.find((p) => p.role === 'ebs-ingress');
+    const next = inventory.policies.find((p) => p.role === 'ebs-ingress');
+    const {
+      fleets: { ingress },
+      buffer,
+    } = current.value;
+    for (const pin of [next?.template, next?.previousTemplate]) {
+      if (!pin) continue;
+      const prior = [old?.template, old?.previousTemplate].find(
+        (p) => p?.id === pin.id && p.version === pin.version,
+      );
+      // Before the first serving publication hosts can already be running.
+      // Older inventories recorded the exact fleet version and buffer only.
+      const sameLegacyTemplate =
+        !old?.template && ingress.templateId === pin.id && ingress.version === pin.version;
+      const approved =
+        prior?.capacity?.wal?.maxWalGiB ??
+        (sameLegacyTemplate && buffer.durability === 'ebs' ? buffer.maxWalGiB : undefined);
+      if (approved !== undefined)
+        requireEvidence(
+          (pin.capacity.wal?.maxWalGiB ?? 0) >= approved,
+          'WAL_CEILING_REQUIRES_VERSION',
+        );
+    }
   }
   const [pending, lock] = await Promise.all([
     db.get(deployment(id, 'PENDING')),

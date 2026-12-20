@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "kind": "dispose",
+  "deploymentId": "example",
+  "approvalId": "disposal-0042",
+  "document": {
+    "key": "approvals/disposal/disposal-0042.json",
+    "versionId": "synthetic-object-version",
+    "sha256": "e32f267078e5e85a0c831cc7235108021e200e59c77d9491165084aa1616ec54"
+  }
+}

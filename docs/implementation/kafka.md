@@ -8,6 +8,8 @@ Use Node.js 24, `npm ci`, the verified Collector binary and the [local component
 
 ```bash
 npm run test:automation -- broker-overlap broker-reconcile partition
+npm run test:unit -- msk-startup
+npm run test:cdk -- msk-alarms
 npm run test:monitoring -- broker
 npm run test:integration -- kafka
 npm run test:resilience -- kafka
@@ -37,11 +39,27 @@ The 2026-12-20 local checks used synthetic data. The expiry probe was repeated s
 
 ## Controller and guard evidence
 
+The [startup test](../../tests/unit/msk-startup.test.ts) runs host supervision and inspection with local service doubles. The worker registers its sender and disposition channels while the permit still says `STARTING`. The supervisor reads internal health and metrics directly. SSM reports readiness only after a fresh idle scrape, an uninterrupted sender handshake and a live disposition channel for the same process. The controller requires `RUNNING` before granting work. Retrying the assignment after confirmation lets the fixture deliver one seven-item batch before the next scrape. A sender dispatch count cannot substitute for the receiver's item total. A changed process, stale scrape, unexplained initial activity or lost channel keeps the start blocked.
+
+The [observer](../../automation/broker.ts) checks the topic and complete assignment on both sides of each sample. When a concurrent append and commit overtake the first log end read, it rechecks the end once after the commit. The original five-second budget still applies. A still-out-of-range commit reaches the partition fence. An unstable assignment supplies no observation. Classic group descriptions cannot detect every intervening reassignment to the same member.
+
+The [callback tests](../../tests/automation/broker-reconcile.test.ts) exercise authorized requests, conflicting IDs, unconfirmed writes and a missed notification. A committed callback returns its pending receipt while the minute sweep can still grant or seal it. The handler limits the wake-up request to 750 milliseconds and logs only `ASSIGNMENT_WAKE_UNAVAILABLE` on failure. A pending callback that never received a grant can seal at epoch zero with no ownership history. The [concurrency tests](../../tests/automation/broker-overlap.test.ts) stop a writer before the grant, immediately afterwards and during proof publication. The controller checks the live slot, start, route and partition version in the grant transaction. Failed confirmation closes only that grant and its receipt, leaving a replacement assignment intact. These tests use synthetic broker and ledger responses.
+
 The [rollback checks](offsets.md#rollback-before-the-ingress-change) cover a stopped optional reader while producers still use the original flags. Monitoring continues to account for retained lag, sealed offsets and retention risk through the approved restart window. Those checks use synthetic controller inputs. The broker experiments above concern the live local Kafka clients.
 
 The [overlap tests](../../tests/automation/broker-overlap.test.ts) suspend a broker request while a newer observation, assignment or revocation changes the ledger. Each reconciliation pins the relevant group versions and callback identities before observing Kafka. An assignment wakeup validates the entire membership map and processes just its own partition. The scheduled sweep processes every partition. A delayed observation, including one with the same timestamp, cannot revoke a newer grant, seal a different assignment or replace its proof. The control transaction checks the sampled partition version. A superseded sweep omits lag, trend and any zero-gap report. Genuine gaps remain visible.
 
 The [record gate](../../collector/render/partition-delivery.ts) and [disposition controller](../../automation/dispositions.ts) run together with synthetic identities and an in-memory ledger. The harness supplies callbacks that Contrib 0.167.0 cannot emit. A lost claim response leaves the offset in flight before any upstream attempt. A failed settlement leaves it in flight after one attempt. Both cases prevent a subsequent grant. A recorded success can be marked again on a new epoch without resending. Under a synthetic 75-record concentration the gate made 375 ledger reads and 150 write transactions spanning 375 item changes. The owner and offset partition accounted for 300 reads and 300 changes. The rest used attempt keys. There were zero control-record reads and checks during claim and settlement. These are logical operation counts. Actual request latency, throttling, physical partition placement, contention and billed units still require [capacity qualification](../sizing/capacity.md#synchronous-disposition-budget).
+
+When a stopped writer loses its binding during grant confirmation, re-read the group and control records under their current versions. Retry a conflicting closure at most twice. Close the exact event and epoch, keep any in-flight attempt for reconciliation and hold the callback in the same transaction. The retry applies only to local writer validation. Stale Kafka observations cannot close a newer group.
+
+Use a [transactional update](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html) for the granted ownership row. Its condition matches the granted status, caller, assignment event and epoch. Only status, update time and version change. Concurrent record progress cannot overwrite the fence or exhaust its version checks. Only the MSK reconciler receives `UpdateItem` in `TransactWriteItems`, restricted to the disposition table and this deployment's partition prefix with a 64-character suffix. The controller also checks that the sort key is `-1`. Claims and settlements keep their existing partition-local cost.
+
+## Broker alarm checks
+
+The [CDK checks](../../tests/infrastructure/msk-alarms.test.ts) synthesize created and imported VPCs, three and six brokers, provisioning phases and the WAL control. They verify the [replica, storage and coverage alarms](../specifications/monitoring.md#msk-replica-and-disk-alarms), including query scope, thresholds, periods and SNS alarm and recovery actions. They do not execute the queries or deliver notifications.
+
+In an approved sandbox, use [V17](../testing/scenarios.md#v17-monitoring-and-notification) and [V21](../testing/scenarios.md#v21-live-msk-recovery) to verify query results against each broker. Record time to alert and recovery for replica loss, disk pressure, a missing series and a broker replacement. Check the actual operator subscription and storage headroom. Keep live notification and recovery evidence open until observed.
 
 ## Respond to a hold or a lost offset
 

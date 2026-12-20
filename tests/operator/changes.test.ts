@@ -138,3 +138,37 @@ describe('operator arguments', () => {
       expect(() => parse(argv)).toThrow();
   });
 });
+it('reviews and dispatches retained disposal through separate aliases with no policy override', async () => {
+  const review = {
+    ...approval,
+    kind: 'dispose',
+    document: { ...approval.document, key: 'approvals/disposal/review-1.json' },
+  };
+  const request = {
+    ...base,
+    kind: 'dispose',
+    operationId: 'dispose-one',
+    priorAttemptId: 'old-one',
+    role: 'ingress',
+    approvalId: review.approvalId,
+    instanceId: 'i-0123456789abcdef0',
+  };
+  expect(plan(scope, review).alias).toBe(prefix + 'approveRelease:live');
+  expect(() => plan(scope, { ...review, document: approval.document })).toThrow();
+  expect(() => plan(scope, { ...request, force: true })).toThrow();
+  const proposal = plan(scope, request);
+  expect(proposal.alias).toBe(prefix + 'reconciler:live');
+  const name = nameFor(scope, 'drainCollector', reference(request));
+  const reply = {
+    operationId: request.operationId,
+    executionArn: prefix + 'drainCollector:7/durable-execution/' + name + '/run1',
+    disposition: 'ACCEPTED',
+  };
+  await expect(submit(scope, request, proposal.sha256, async () => reply)).resolves.toEqual(reply);
+  await expect(
+    submit(scope, request, proposal.sha256, async () => ({
+      ...reply,
+      executionArn: reply.executionArn.replace('drainCollector', 'recoverWalVolume'),
+    })),
+  ).rejects.toThrow('SUBMISSION_UNKNOWN');
+});

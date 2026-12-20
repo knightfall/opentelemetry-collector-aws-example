@@ -151,6 +151,16 @@ describe.each(['ebs', 'msk'] as const)('%s least privilege', (mode) => {
       expect(
         JSON.stringify(grants(role, 'lambda:InvokeFunction')).includes('observeKafka:live'),
       ).toBe(mode === 'msk');
+      expect(
+        grants(role, 'lambda:InvokeFunction')
+          .flatMap((row) => row.Resource)
+          .filter((r) => r.includes('readJournal')),
+      ).toEqual(
+        mode === 'ebs' && role === 'deployConfiguration'
+          ? ['arn:aws:lambda:ap-southeast-2:111122223333:function:otel-example-readJournal:live']
+          : [],
+      );
+      expect(actions(role)).not.toContain('execute-api:Invoke');
       expect(actions(role).includes('autoscaling:UpdateAutoScalingGroup')).toBe(
         role === 'deployConfiguration',
       );
@@ -303,6 +313,23 @@ it.each(['BatchWriteItem', 'TransactWriteItems', 'Scan', 'PutItem'])(
   },
 );
 
+it('rejects assignment updates outside an exact partition pattern or transaction', () => {
+  const statement = (partition: string, operation: string) => ({
+    Effect: 'Allow' as const,
+    Action: ['dynamodb:UpdateItem'],
+    Resource: ['arn:aws:dynamodb:ap-southeast-2:111122223333:table/dispositions'],
+    Condition: {
+      StringEquals: { 'dynamodb:EnclosingOperation': operation },
+      'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [partition] },
+      Null: { 'dynamodb:LeadingKeys': 'false' },
+    },
+  });
+  const prefix = 'DISPOSITION#example#';
+  for (const partition of ['DEPLOY#example', prefix + '*', prefix + '?'.repeat(63)])
+    expect(() => assertGrants([statement(partition, 'TransactWriteItems')])).toThrow();
+  expect(() => assertGrants([statement(prefix + '?'.repeat(64), 'UpdateItem')])).toThrow();
+});
+
 it('requires an exact OIDC environment and account-owned provider', () => {
   const props = syntheticEnvironment();
   props.liveCi = {
@@ -353,10 +380,15 @@ it.each(['ebs', 'msk'] as const)(
       'dispatchDeployment',
       ...(mode === 'msk' ? ['dispositions'] : ['recoverWalVolume']),
     ]) {
-      expect(actions(role)).not.toContain('dynamodb:UpdateItem');
+      const updates = grants(role, 'dynamodb:UpdateItem');
+      if (role === 'reconciler' && mode === 'msk') {
+        expect(updates).toHaveLength(1);
+        expect(JSON.stringify(updates)).toContain('DISPOSITION#example#' + '?'.repeat(64));
+        expect(JSON.stringify(updates)).not.toContain('DEPLOY#');
+      } else expect(updates).toHaveLength(0);
       const puts = grants(role, 'dynamodb:PutItem');
       expect(puts.length).toBeGreaterThan(0);
-      for (const mutation of [...puts, ...grants(role, 'dynamodb:DeleteItem')]) {
+      for (const mutation of [...puts, ...updates, ...grants(role, 'dynamodb:DeleteItem')]) {
         expect(mutation.Condition?.StringEquals?.['dynamodb:EnclosingOperation']).toBe(
           'TransactWriteItems',
         );
@@ -407,13 +439,7 @@ it.each(['ebs', 'msk'] as const)(
     const distinct = rules.SeparateChangeAuthorities!.Assertions.map((row) =>
       JSON.stringify(row.Assert),
     );
-    const writers = [
-      'publisher',
-      'reviewer',
-      'deployer',
-      'inventoryAdmin',
-      ...(mode === 'ebs' ? ['recoveryOperator'] : []),
-    ];
+    const writers = ['publisher', 'reviewer', 'deployer', 'inventoryAdmin', 'recoveryOperator'];
     for (let i = 0; i < writers.length; i++) {
       for (const other of writers.slice(i + 1)) {
         expect(
@@ -426,6 +452,69 @@ it.each(['ebs', 'msk'] as const)(
           ),
         ).toBe(true);
       }
+    }
+  },
+);
+
+it.each(['ebs', 'msk'] as const)(
+  'restricts approved disposal to the deployment fleets in %s',
+  (mode) => {
+    const { grants, actions } = roles(syntheticEnvironment(mode));
+    expect(grants('recoveryOperator', 'lambda:InvokeFunction').flatMap((r) => r.Resource)).toEqual([
+      expect.stringMatching('reconciler:live$'),
+    ]);
+    expect(
+      actions('recoveryOperator').some(
+        (a) => a.startsWith('autoscaling:') || a.startsWith('dynamodb:'),
+      ),
+    ).toBe(false);
+    expect(
+      grants('drainCollector', 'autoscaling:TerminateInstanceInAutoScalingGroup').flatMap(
+        (r) => r.Resource,
+      ),
+    ).toEqual(
+      (mode === 'ebs' ? ['ingress'] : ['ingress', 'egress']).map((role) =>
+        expect.stringMatching('autoScalingGroupName/otel-example-' + role + '$'),
+      ),
+    );
+    for (const actor of ['drainCollector', 'reconciler']) {
+      expect(JSON.stringify(grants(actor, 'dynamodb:GetItem'))).toContain('APPROVAL#example');
+      expect(JSON.stringify(grants(actor, 'dynamodb:PutItem'))).not.toContain('APPROVAL#');
+    }
+    expect(actions('drainCollector')).not.toContain('autoscaling:SetDesiredCapacity');
+    expect(actions('drainCollector')).not.toContain('autoscaling:CompleteLifecycleAction');
+  },
+);
+
+it.each(['ebs', 'msk'] as const)(
+  'limits %s named execution discovery to each observer and its exact functions',
+  (mode) => {
+    const { grants, roles: all } = roles(syntheticEnvironment(mode));
+    const lifecycle = ['drainCollector', 'refreshCollectors'];
+    for (const { Properties: role } of all) {
+      const name = role.RoleName.replace(/^otel-example-/, '');
+      const targets =
+        name === 'retention-watchdog'
+          ? lifecycle
+          : name === 'reconciler'
+            ? [
+                ...lifecycle,
+                'deployConfiguration',
+                'updateCollectors',
+                ...(mode === 'ebs' ? ['recoverWalVolume', 'expandWalVolume'] : []),
+              ]
+            : [];
+      const resources = grants(name, 'lambda:ListDurableExecutionsByFunction').flatMap(
+        (row) => row.Resource,
+      );
+      expect(resources.sort()).toEqual(
+        targets
+          .map(
+            (workflow) =>
+              'arn:aws:lambda:ap-southeast-2:111122223333:function:otel-example-' + workflow,
+          )
+          .sort(),
+      );
     }
   },
 );

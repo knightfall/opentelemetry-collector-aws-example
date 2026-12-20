@@ -13,7 +13,7 @@ export type HostCapacity = {
   wal?: { walGiB: number; maxWalGiB: number; iops: number; throughputMiBps: number };
 };
 export type HostTemplate = { id: string; version: number; capacity: HostCapacity };
-export type CapacityCheck = 'launch' | 'attached' | 'recovery';
+export type CapacityCheck = 'launch' | 'attached' | 'recovery' | 'detached';
 
 export const rootDisk = { deviceName: '/dev/sda1', size: 32, iops: 3000, throughput: 125 } as const;
 const dataDevice = '/dev/sdf';
@@ -82,7 +82,7 @@ export async function readHostVolumes(
   return !result.NextToken && result.Volumes?.length === ids.length ? result.Volumes : [];
 }
 
-function approvedCapacity(instance: Instance, policy: HostPolicy) {
+export function approvedCapacity(instance: Instance, policy: HostPolicy) {
   const id = tag(instance.Tags, 'aws:ec2launchtemplate:id');
   const version = tag(instance.Tags, 'aws:ec2launchtemplate:version');
   if (!id || !version || !policy.template) return undefined;
@@ -158,6 +158,9 @@ export function matchesHostCapacity(
   )
     return false;
   const wal = capacity.wal;
+  // Disposal verifies the retained host after WAL isolation. Even a valid
+  // attached data disk must block this transition.
+  if (check === 'detached') return mappings.length === 1;
   // Only the fenced standby transition may observe ingress between attachments.
   if (mappings.length === 1) return !wal || check === 'recovery';
   const v = disk(dataDevice, false);

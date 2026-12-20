@@ -6,8 +6,13 @@ import * as aws from '../../automation/aws.js';
 import * as commands from '../../automation/ssm.js';
 import * as health from '../../automation/drain.js';
 import { drain } from '../../automation/drainCollector.js';
-import { deployment } from '../../automation/contracts.js';
+import { Blocked, deployment, hash } from '../../automation/contracts.js';
 import { initialHook } from '../../automation/hooks.js';
+import { drainedEvidence } from '../../automation/recovery-history.js';
+import { reserveUnit } from '../../automation/registry.js';
+import { settleDisk } from '../../automation/shutdown.js';
+import { queueId } from '../../collector/render/routes.js';
+import { signals } from '../../lib/configuration/schema.js';
 import { harness } from './harness.js';
 
 beforeAll(() => LocalDurableTestRunner.setupTestEnvironment({ skipTime: true }));
@@ -51,6 +56,92 @@ const p: StartPermit = {
   challenge: 'used',
 };
 const offline: UnitInspection = { state: 'STOPPED', queuedJob: false, slot: null, listeners: [] };
+
+it('pins the last A interval through a clean stop and restart without A', async () => {
+  const old: StartPermit = { ...p, routes: ['main', 'a'], state: 'STOPPED' };
+  const digest = hash('closed');
+  const source = { volumeId, owner: instanceId, uuid: bootId, queueGeneration: 1 };
+  const t = await harness(
+    'drainCollector',
+    { kind: 'drain', instanceId, role: 'ingress', targetRevision: 'r0002', parked: [] },
+    async (w) => {
+      await settleDisk(
+        w,
+        old,
+        { bootId, mount, sampledAt: w.at, collector: offline, forwarder: offline },
+        { gateDigest: hash('gate'), parked: [], times: [] },
+        false,
+      );
+      return w.success('DRAINED');
+    },
+  );
+  await t.seed('WAL#' + volumeId, {
+    ...source,
+    startId: old.startId,
+    revision: old.revision,
+    disposition: 'OPEN',
+    parked: [],
+    mount,
+  });
+  await t.seed('START#' + instanceId + '#first', old);
+  await t.seed('ROUTES', {
+    allowed: ['main'],
+    ingress: ['main'],
+    routeGeneration: 2,
+    phase: 'OPEN',
+  });
+  vi.spyOn(aws, 'invokeControl').mockImplementation(async (_s, _name, request) => ({
+    ...request,
+    writerFenced: true,
+    from: '1',
+    through: '10',
+    complete: true,
+    gaps: 0,
+    unknown: 0,
+    permanent: 0,
+    digest,
+    queues: old.routes.flatMap((route) =>
+      signals.map((signal) => ({
+        route,
+        signal,
+        admitted: '1',
+        delivered: '1',
+        pending: '0',
+        itemDigest: hash(queueId(route, signal) + '\0'),
+      })),
+    ),
+  }));
+  expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED' });
+  const next: StartPermit = {
+    ...p,
+    startId: 'second',
+    state: 'STARTING',
+    operationId: 'update',
+    routeGeneration: 2,
+    revision: 'r0002',
+    volumeGeneration: 2,
+    challenge: hash('next'),
+    graphDigest: hash('r0002'),
+    expiresAt: t.now() + 80,
+  };
+  await t.db.write(await reserveUnit(t.db, 'example', next, t.now()));
+  const opened = (await t.db.get<WalRecord>(deployment('example', 'WAL#' + volumeId))).value!;
+  const disk = { ...opened, ...source, startId: next.startId };
+  const rows = await drainedEvidence(t.db, 'example', disk, ['main']);
+  expect(rows).toHaveLength(3);
+  expect(rows.every((row) => row.route === 'a' && row.pending === '0')).toBe(true);
+  expect(opened).not.toHaveProperty('journalDigest');
+  await expect(
+    drainedEvidence(t.db, 'example', { ...disk, queueGeneration: 2 }, ['main']),
+  ).rejects.toThrow('JOURNAL_IDENTITY');
+  await expect(drainedEvidence(t.db, 'example', disk, ['main', 'a'])).rejects.toThrow(
+    'DRAINED_ROUTE_CONFLICT',
+  );
+  await t.seed('START#' + instanceId + '#first', { ...old, state: 'RUNNING' });
+  await expect(drainedEvidence(t.db, 'example', disk, ['main'])).rejects.toThrow(
+    'DRAINED_ROUTE_CONFLICT',
+  );
+}, 30000);
 
 async function setup(
   fault?:
@@ -452,6 +543,148 @@ it.each(['park', 'uncovered', 'completed', 'regressed'] as const)(
           : { disposition: 'CLEAN_EMPTY', parked: [] },
       );
       expect(t.effects.indexOf('journal')).toBeGreaterThan(t.effects.indexOf('stop'));
+    }
+  },
+  30000,
+);
+
+it.each(['before', 'accepted', 'contradiction'] as const)(
+  'preserves the original decision after a lost completion reply (%s)',
+  async (point) => {
+    const t = await setup();
+    const invoke = vi.mocked(aws.invokeControl).getMockImplementation()!;
+    const key = deployment(t.s.id, 'HOOK#' + instanceId + '#terminate');
+    let issued = 0;
+    vi.mocked(aws.invokeControl).mockImplementation(async (s, name, request) => {
+      if (name === 'hook' && 'kind' in request && request.kind === 'complete') {
+        issued++;
+        if (point !== 'before') {
+          const h = await t.db.get(key);
+          await t.db.seed(key, {
+            ...(h.value as object),
+            completingAt: t.now(),
+            completedAt: t.now(),
+            decision: point === 'accepted' ? 'CONTINUE' : 'ABANDON',
+            phase: point === 'accepted' ? 'ACKNOWLEDGED' : 'ABANDONED',
+          });
+        }
+        throw new Blocked('HOOK_UNKNOWN');
+      }
+      return invoke(s, name, request);
+    });
+    expect(await t.invoke()).toMatchObject(
+      point === 'accepted'
+        ? { status: 'SUCCEEDED' }
+        : { status: 'BLOCKED', reasonCode: 'HOOK_UNKNOWN' },
+    );
+    expect(issued).toBe(1);
+    expect(
+      (await t.db.get(deployment(t.s.id, 'HOOK_DECISION#test-operation'))).value,
+    ).toMatchObject({ decision: 'CONTINUE', gate: 'DRAINED' });
+  },
+  30000,
+);
+
+it.each(['expired', 'writer', 'already-stopping', 'deadline'] as const)(
+  'resamples a stale final window only before a stop and with the same writer (%s)',
+  async (fault) => {
+    const t = await setup();
+    if (fault === 'deadline')
+      await t.seed('INVENTORY', { ...t.s, policy: { drainTimeoutSeconds: 50 } });
+    vi.mocked(health.targets).mockImplementation(async () => {
+      if (t.effects.filter((e) => e === 'inspect').length === 3) {
+        t.advance(16);
+        if (fault === 'writer')
+          await t.seed('START#' + instanceId + '#first', { ...p, invocationId: 'other' });
+        if (fault === 'already-stopping')
+          await t.seed('STOP#' + instanceId + '#first', { gateDigest: 'other' });
+      }
+      return true;
+    });
+    const outcome = await t.invoke();
+    if (fault === 'expired') {
+      expect(outcome).toMatchObject({ status: 'SUCCEEDED', phase: 'DRAINED' });
+      expect(t.effects.slice(0, 7)).toEqual([...Array<string>(6).fill('inspect'), 'stop']);
+      expect(t.effects.filter((e) => e === 'stop')).toHaveLength(1);
+      expect((await t.db.get(deployment(t.s.id, 'LOCK#WAL#' + volumeId))).value).toEqual({
+        generation: 2,
+      });
+    } else {
+      expect(outcome).toMatchObject({ status: 'BLOCKED' });
+      expect(t.effects).not.toContain('stop');
+    }
+  },
+  30000,
+);
+
+it.each(['settles', 'starts', 'gap', 'unexplained', 'regression', 'active'] as const)(
+  'requires independent journal and sender agreement after a parked call moves (%s)',
+  async (fault) => {
+    const t = await setup('park');
+    const invoke = vi.mocked(aws.invokeControl).getMockImplementation()!;
+    const observe = vi.mocked(commands.inspect).getMockImplementation()!;
+    vi.mocked(commands.inspect).mockImplementation(async (...args) => {
+      const x = await observe(...args);
+      const moved = await args[0].read('test-racing-call', async () =>
+        t.effects.includes('coverage'),
+      );
+      const q = x.drain!.queues.find((q) => q.destination === 'a' && q.signal === 'logs')!;
+      if (fault === 'starts' && !moved) {
+        q.inFlight = 0;
+        q.pendingBytes = 100;
+      }
+      if (fault !== 'starts' && fault !== 'unexplained' && moved) q.inFlight = 0;
+      return x;
+    });
+    vi.mocked(aws.invokeControl).mockImplementation(async (s, name, request) => {
+      const response = await invoke(s, name, request);
+      if (name !== 'readJournal') return response;
+      const result = response as {
+        queues: {
+          route: string;
+          signal: string;
+          persistedItems: string;
+          dispatchedCalls: number;
+          delivered: string;
+          pending: string;
+        }[];
+        through: string;
+      };
+      const item = result.queues.find(
+        (q) => q.route === (fault === 'active' ? 'main' : 'a') && q.signal === 'logs',
+      )!;
+      if ('kind' in request && request.kind === 'park-coverage') {
+        if (fault === 'gap') result.queues.pop();
+        if (fault === 'regression' && t.effects.filter((e) => e === 'coverage').length > 1)
+          result.through = '4';
+        if (fault !== 'starts') {
+          item.persistedItems = fault === 'active' ? '1' : '0';
+          item.dispatchedCalls = fault === 'active' ? 1 : 0;
+        }
+      } else if (fault === 'settles') {
+        item.delivered = '1';
+        item.pending = '0';
+      }
+      return response;
+    });
+    const outcome = await t.invoke();
+    if (fault === 'settles' || fault === 'starts') {
+      expect(outcome).toMatchObject({ status: 'SUCCEEDED', phase: 'DRAINED' });
+      expect(t.effects.slice(0, 9)).toEqual([
+        'inspect',
+        'inspect',
+        'inspect',
+        'coverage',
+        'inspect',
+        'inspect',
+        'inspect',
+        'coverage',
+        'stop',
+      ]);
+      expect(t.effects.filter((e) => e === 'stop')).toHaveLength(1);
+    } else {
+      expect(outcome).toMatchObject({ status: 'BLOCKED' });
+      expect(t.effects).not.toContain('stop');
     }
   },
   30000,

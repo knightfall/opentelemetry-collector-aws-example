@@ -76,8 +76,8 @@ async function fixture() {
         names.forEach((name) => alarms.delete(name));
       },
     },
-    async size() {
-      return 343;
+    async capacity() {
+      return { size: 343, maxWalGiB: 700 };
     },
     async pressure(w) {
       const identity = canonical([diskBinding(w).identity, await api.alarms.dimensions(w)]);
@@ -92,6 +92,9 @@ async function fixture() {
       };
     },
     async departed() {
+      return true;
+    },
+    async detached() {
       return true;
     },
     async verifyLock(w) {
@@ -172,9 +175,16 @@ it('replaces alarms only when the mapping generation advances', async () => {
   expect(alarms.size).toBe(6);
   expect([...alarms.keys()].every((name) => name.includes('-g5-'))).toBe(true);
 });
+it('reports an old template limit before dispatching growth under a larger fleet ceiling', async () => {
+  const { api, dispatch, calls } = await fixture();
+  api.ceiling = 1200;
+  api.capacity = async () => ({ size: 515, maxWalGiB: 700 });
+  expect((await reconcileWal(s, dispatch, api)).WalGrowthCapped).toBe(1);
+  expect(calls).toHaveLength(0);
+});
 it('reports a cap even with no pressure and observes an old in-flight change without dispatch', async () => {
   const { db, api, dispatch, calls } = await fixture();
-  api.size = async () => 515;
+  api.capacity = async () => ({ size: 515, maxWalGiB: 700 });
   expect((await reconcileWal(s, dispatch, api)).WalGrowthCapped).toBe(1);
   await db.seed(walKey, { ...wal, growth: { operationId: 'original', phase: 'REQUESTED' } });
   api.monitorChange = async () => {
@@ -292,6 +302,61 @@ it.each([
   await reconcileWal(s, dispatch, api);
   expect(calls).toHaveLength(0);
 });
+async function snapshotted() {
+  const t = await fixture();
+  t.api.ceiling = 400;
+  await reconcileWal(s, t.dispatch, t.api);
+  expect(t.alarms.size).toBe(6);
+  const { mount: _mount, ...source } = wal;
+  const frozen = {
+    ...source,
+    disposition: 'PARKED' as const,
+    parked: ['a' as const],
+    protectedBy: 'standby',
+    unmountedAt: 860,
+    snapshotId: 'snap-1234567890abcdef0',
+    lockExpiresAt: 1000 + 30 * 86400,
+  };
+  await t.db.seed(walKey, frozen);
+  const slot = await t.db.get(key('SLOT#' + id + '#collector'));
+  await t.db.write([{ before: slot, after: null }]);
+  t.api.departed = async () => false;
+  return { ...t, frozen };
+}
+it('retires exact alarms on a detached standby source after snapshot and retries a failed deletion', async () => {
+  const { api, alarmCalls, alarms, db, dispatch, calls } = await snapshotted();
+  const remove = api.alarms.remove;
+  api.alarms.remove = async () => {
+    throw new Error('interrupted');
+  };
+  expect((await reconcileWal(s, dispatch, api)).BlockedRecoveries).toBe(1);
+  expect(alarms.size).toBe(6);
+  api.alarms.remove = remove;
+  expect((await reconcileWal(s, dispatch, api)).BlockedRecoveries).toBe(0);
+  expect(alarms.size).toBe(0);
+  expect((await db.get(key('ALARMS#' + disk))).value).toMatchObject({
+    retiredAt: 1000,
+    generation: 4,
+  });
+  await reconcileWal(s, dispatch, api);
+  expect(alarmCalls.deletes).toHaveLength(1);
+  expect(calls).toEqual([]);
+});
+it.each(['attached', 'remapped', 'unlocked', 'mounted'] as const)(
+  'keeps existing alarms for an unresolved %s source',
+  async (failure) => {
+    const { api, alarms, dispatch, db, frozen } = await snapshotted();
+    if (failure === 'attached') api.detached = async () => false;
+    if (failure === 'remapped') await db.seed(walKey, { ...frozen, mappingGeneration: 5 });
+    if (failure === 'unlocked')
+      api.verifyLock = async () => {
+        throw new Error('missing lock');
+      };
+    if (failure === 'mounted') await db.seed(walKey, { ...frozen, mount });
+    expect((await reconcileWal(s, dispatch, api)).BlockedRecoveries).toBe(1);
+    expect(alarms.size).toBe(6);
+  },
+);
 it('reports each unresolved locked source at seven days, preserving all copies', async () => {
   const { api, db, dispatch, parked, calls } = await closed();
   await db.seed(walKey, {
@@ -304,6 +369,93 @@ it('reports each unresolved locked source at seven days, preserving all copies',
     throw new Error('wrong snapshot owner');
   };
   expect((await reconcileWal(s, dispatch, api)).BlockedRecoveries).toBe(1);
+  expect(calls).toEqual([]);
+});
+
+it.each(['STARTING', 'STOPPING'] as const)(
+  'keeps disk alarms through a bounded %s transition and defers growth',
+  async (state) => {
+    const { db, api, dispatch, calls, alarms } = await fixture();
+    const slot = { instanceId: id, unit: 'collector', state, startId: 'writer' };
+    const permitKey = key('START#' + id + '#writer');
+    const permit = {
+      ...slot,
+      volumeId: disk,
+      bootId: 'boot',
+      filesystemUuid: 'uuid',
+      revision: 'r0001',
+      queueGeneration: 1,
+      expiresAt: 1100,
+      ...(state === 'STOPPING' ? { stopRequestedAt: 970, stopExpiresAt: 1060 } : {}),
+    };
+    await db.seed(key('SLOT#' + id + '#collector'), slot);
+    await db.seed(permitKey, permit);
+    const results = await Promise.all([
+      reconcileWal(s, dispatch, api),
+      reconcileWal(s, dispatch, api, signal),
+    ]);
+    expect(results.map((r) => r.WalAlarmGaps)).toEqual([0, 0]);
+    expect(alarms.size).toBe(6);
+    for (const bad of [
+      { expiresAt: 1000, stopExpiresAt: 1000 },
+      { expiresAt: 1121, stopExpiresAt: 1061 },
+      { queueGeneration: 2 },
+      { bootId: 'stale' },
+      { state: 'RUNNING' },
+    ]) {
+      await db.seed(permitKey, { ...permit, ...bad });
+      expect((await reconcileWal(s, dispatch, api)).WalAlarmGaps).toBeGreaterThan(0);
+    }
+    expect(calls).toEqual([]);
+  },
+);
+it('keeps alarms while the exact retired writer settles and never grants growth without a slot', async () => {
+  const { db, api, dispatch, calls, alarms } = await fixture();
+  const slot = await db.get(key('SLOT#' + id + '#collector'));
+  await db.write([{ before: slot, after: null }]);
+  const identity = {
+    unit: 'collector',
+    instanceId: id,
+    startId: 'writer',
+    bootId: 'boot',
+    volumeId: disk,
+    revision: 'r0001',
+    queueGeneration: 1,
+    invocationId: 'a'.repeat(32),
+  };
+  await db.seed(key('START#' + id + '#writer'), {
+    ...identity,
+    state: 'STOPPED',
+    filesystemUuid: 'uuid',
+    processStart: '1234',
+    stopRequestedAt: 970,
+    stopExpiresAt: 1060,
+  });
+  const exitKey = key('EXIT#' + id + '#writer');
+  const stopKey = key('STOP#' + id + '#writer');
+  const decision = { operationId: 'drain', startId: 'writer', gateDigest: 'b'.repeat(64) };
+  const stop = { ...identity, ...decision, at: 970, phase: 'STOP_ALLOWED' };
+  const exit = { ...decision, digest: 'd'.repeat(64), at: 985 };
+  await db.seed(stopKey, stop);
+  expect((await reconcileWal(s, dispatch, api)).WalAlarmGaps).toBe(1);
+  await db.seed(exitKey, exit);
+  expect((await reconcileWal(s, dispatch, api)).WalAlarmGaps).toBe(0);
+  expect(alarms.size).toBe(6);
+  for (const change of [
+    { at: 955 },
+    { at: 1010 },
+    { gateDigest: 'a'.repeat(64) },
+    { operationId: 'other' },
+  ]) {
+    await db.seed(exitKey, { ...exit, ...change });
+    expect((await reconcileWal(s, dispatch, api)).WalAlarmGaps).toBe(1);
+  }
+  await db.seed(exitKey, exit);
+  await db.seed(stopKey, { ...stop, queueGeneration: 4 });
+  expect((await reconcileWal(s, dispatch, api)).WalAlarmGaps).toBe(1);
+  await db.seed(stopKey, stop);
+  api.now = () => 1060;
+  expect((await reconcileWal(s, dispatch, api)).WalAlarmGaps).toBe(1);
   expect(calls).toEqual([]);
 });
 

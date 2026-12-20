@@ -64,6 +64,7 @@ const mount = z.strictObject({
   actionId: identifier.optional(),
   freeBytes: count.optional(),
   deviceBytes: positive.optional(),
+  filesystemBytes: positive.optional(),
 });
 const reader = z.strictObject({
   status: z.enum(['STARTED', 'EXITED', 'FAILED']),
@@ -84,6 +85,7 @@ const reader = z.strictObject({
         decodable: z.boolean(),
         digest,
         itemDigest: digest,
+        uninitialized: z.literal(true).optional(),
       }),
     )
     .max(9)

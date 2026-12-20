@@ -9,8 +9,27 @@ This [T19](../tasks/T19.md) implementation follows the [approved baseline](https
 | Trigger | Authority and result |
 | --- | --- |
 | Verified termination with a detached parked disk | The reconciler dispatches `preserve` using the exact acknowledged termination and drain receipts. It records the original and a completed, encrypted snapshot under compliance lock without cooling off. It never launches a worker. |
+| Interrupted stop, unmount or preservation | Use a new reviewed recovery document with `"preserveOnly": true`. This narrower operation ends at a verified locked snapshot. It cannot start a worker, authorize delivery or take over an existing preservation attempt. |
 | Isolated managed host in Standby | The rollout delegates `replace-standby` under its host and rollout leases. The child verifies both stopped units, closed slots, the absent mount and removal from both targets before ordinary detach. It protects the predecessor, creates an empty encrypted gp3 volume, checks the size, IOPS and throughput against the grown disk and approved plan, then enrolls and reboots the host once. A new boot, new UUID, mount receipt, staged revision and post-mount metrics are required for `NEW_EMPTY`. Only the parent can request activation. |
 | Explicit review of a retained or orphaned source | A reviewer and recovery operator follow the procedure below. The controller uses the source AZ and a restricted replay host outside the serving fleet. A blocked rollout stays blocked. Parking a route or re-enabling it alone cannot authorize delivery. |
+
+## Preserve an interrupted source
+
+Use the review and dispatch procedure below with a fresh operation and approval ID. Resolve competing claims and isolate the former owner from its group and both targets. For a detached, parked and unmounted disk with no snapshot, use `ORDERLY` and match the original gate and journal. For an interrupted stop, unmount or detach, use `COMPUTE_STOPPED` and treat the image as crash-consistent. An attached disk requires positive EC2 evidence of a stopped or terminated instance and the exact non-root mapping before ordinary detach. If unmount completed, verify that it followed final settlement, the mount record is absent and the journal still matches.
+
+For a retired writer, match the separate `STOP` authorization and `EXIT` receipt to the stopped writer, invocation, boot, revision, gate, volume and queue generation. Both service slots must be closed before detach. If the host stopped between service exits, require positive compute evidence and the exact registered pair of start IDs. The claim can retire that one forwarder atomically, preserving the Collector exit receipt.
+
+For a lost owner whose slot is still present, the watchdog can retain a positive `TERMINATED#<instance>` observation after EC2 forgets the instance. Match deployment, account, Region, role, instance and observation time. An absent instance alone proves nothing. A conflicting slot, failed isolation or missing evidence blocks the claim.
+
+After `PRESERVED`, keep the original and locked image. Replay requires a separate review, a new operation ID and a fresh approval without `preserveOnly`. Match the original evidence digest again. An ambiguous prior snapshot request requires incident reconciliation before any further mutation.
+
+### Lost host during a resize
+
+If XFS was measured while EC2 was still optimizing, the attachment baseline may equal the recorded extension time. Require that exact match, the original mapping generation and a later measurement. An optimization poll waits for an active drain lease to release. An expired lease remains fenced. After a matching preservation claim, the poll records `PRESERVATION_OWNS_GROWTH` without changing the captured measurement or recreating the released reservation.
+
+Keep the outstanding growth intent, including its original phase. Verify the mapping, volume, prior and target sizes, start time and EC2 status against that intent. The device must be at the exact target and the modification must be optimizing or completed. Check this again before snapshot creation. A live or conflicting maintenance owner blocks the claim. Retire a matching failed reservation only when the locked snapshot is recorded. Preserve the observed modification time with that image so later recovery does not depend on EC2 history retention.
+
+Neither preservation nor replay repeats the resize. On each disposable copy, compare the reported device size and XFS block count with the known old and target capacities. A previously confirmed extension must match its measured geometry. Block an unexplained intermediate size, a changed mount or missing geometry. Never grow or repair the original to make the check pass.
 
 ## Prepare a recovery review
 
@@ -62,6 +81,10 @@ npm run operator -- plan --account 111122223333 --region ap-southeast-2 \
 3. Watch the [original operation and effects](reconciliation.md#inspect-work-and-recovery). Check status and business outcome separately. A lost response requires reconciliation of the original name, token, tags, service effects and journal. Never issue a second command to test whether the first one worked.
 
 ## Match journal and reader identities
+
+On a reused disk the active writer has its own interval. The [start transaction](../../automation/registry.ts) clears the prior gate, journal digest and disposition timestamp. The [closed interval](../../automation/shutdown.ts) for a clean in-place stop leaves a pointer per optional destination. For each inactive pointer the [recovery check](../../automation/recovery-history.ts) reads the stopped writer and the immutable interval, checks the volume, filesystem UUID, queue generation and digest, then requires zero pending items. The reader must report exactly the active and proven inactive queue files. Re-enabling a destination removes its inactive pointer.
+
+A newly created default bucket with no entries has no `qmv0` record. The [reader](../../scripts/ubuntu/wal-reader/main.go) marks it `uninitialized: true` and `decodable: false`. The controller accepts it only with an independent [never-written attestation](../specifications/durability.md#idle-signals-and-retired-exporters). Existing journal services can omit this optional field. In that case an uninitialized file holds the recovery. The reader cannot certify the absence of earlier writes.
 
 The qualified writer must record each stable identity at admission, preserve it across splitting, retries and replay, and associate it with the original queue and writer. A request can contain many records, data points or spans. Use the following byte-level agreement for each queue.
 

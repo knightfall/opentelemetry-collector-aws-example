@@ -28,6 +28,30 @@ type Trend = {
   positions: Position[];
 };
 
+// A closing reader can settle work after the last nonempty lag sweep.
+// Bind this one transition to the exact pre-freeze trend and verified seal.
+function finalCommit(row: GroupRow, prior: Snapshot<Trend>, generation: number) {
+  const receipt = row.closure,
+    previous = prior.value;
+  return (
+    receipt &&
+    previous &&
+    prior.stamp &&
+    priorSeal(row) &&
+    receipt.lagStamp === prior.stamp &&
+    receipt.epoch === row.lastSealedEpoch &&
+    receipt.offset === row.expectedNextOffset &&
+    Number.isSafeInteger(receipt.at) &&
+    receipt.at >= previous.at &&
+    Number.isSafeInteger(receipt.routeGeneration) &&
+    receipt.routeGeneration > 0 &&
+    receipt.routeGeneration < generation &&
+    (previous.enabled
+      ? previous.routeGeneration === receipt.routeGeneration - 1
+      : previous.routeGeneration === receipt.routeGeneration)
+  );
+}
+
 // The earliest possible append of the first outstanding record can be bounded
 // by an older end offset. Keep that observation until the commit crosses it.
 // Never turn the timestamp of a first positive lag sample into a known age.
@@ -110,7 +134,15 @@ export async function progress(
   const restoring = joining && destination && route.value.ingress.includes(destination);
   const guards =
     joining && destination
-      ? await joiningGuards(db, installed, route.value, destination, at, measuredAt)
+      ? await joiningGuards(
+          db,
+          installed,
+          route.value,
+          destination,
+          at,
+          measuredAt,
+          Math.max(...rows.map(({ value }) => value.closure?.at ?? 0)),
+        )
       : [];
   const enabled = allowed && !joining;
   const generation = route.value.routeGeneration;
@@ -146,16 +178,19 @@ export async function progress(
           !r.ownerEpoch &&
           !r.ownerVerifiedAt &&
           r.lastSealedEpoch !== undefined &&
-          (!restoring || priorSeal(r)) &&
+          (priorSeal(r) || (!restoring && r.lastSealedEpoch === 0 && !r.hadOwner && r.createdBy)) &&
           (((r.frozen || restoring) && r.routeGeneration === generation - 1) ||
             (!r.frozen &&
               r.routeGeneration === generation &&
-              (!restoring || r.joiningOffset === r.expectedNextOffset) &&
+              r.joiningOffset === r.expectedNextOffset &&
               r.lastSealedEpoch === r.joiningEpoch)) &&
           !(previous?.enabled && previous.routeGeneration === generation) &&
           (!previous ||
             previous.positions[i]?.next === r.expectedNextOffset ||
-            (restoring && previous.empty === false && previous.routeGeneration < generation)),
+            (previous.empty === false &&
+              ((restoring &&
+                previous.routeGeneration === generation - (previous.enabled ? 2 : 1)) ||
+                finalCommit(r, prior, generation)))),
         'JOIN_UNSEALED',
       );
     } else if (r.frozen || (installed.phase === 'serving' && route.value?.phase === 'OPEN'))

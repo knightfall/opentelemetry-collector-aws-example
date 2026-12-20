@@ -18,6 +18,14 @@ The [Go probe](../../tests/fixtures/wal/probe.sh) builds with its own module and
 
 ## Pinned Collector observations
 
+The [reader crash test](../../scripts/ubuntu/wal-reader/collector_test.go) passed two rounds with all three signals, logs alone and no input. The unused files had a structurally empty default bucket. The [controller tests](../../tests/unit/recoverWalVolume.test.ts) require separate proof before clearing one. The [drain test](../../tests/durable/drain.test.ts) retained a stopped A writer's audit across a local simulated restart without A. These checks cover offline inspection. They do not resolve the dispatch losses below.
+
+```bash
+OTELCOL_BINARY="$PWD/.local/bin/otelcol-contrib" go -C scripts/ubuntu/wal-reader test -mod=readonly -tags integration -count=2 -run TestRealCollectorCrashCopy .
+npm run test:unit -- recoverWalVolume
+npm run test:durable -- drain
+```
+
 The [crash tests](../../tests/integration/wal.test.ts) send one unique log through OTLP/HTTP Protobuf per boundary. A is held. The active Collector is interrupted, the source is sealed and one copy is inspected offline. A separate fresh copy opens only queues with inventory. Repeat the read on another source copy and verify the same counts and digests. Count independent ClickHouse rows and authenticated receiver receipts by identity.
 
 | Interruption | ClickHouse | URL A | Header B |
@@ -48,9 +56,15 @@ The [public Go queue and storage harness](../../tests/fixtures/wal/probe/queue_t
 
 ## Resuming a resize
 
-The [12 growth cases](../../tests/durable/growth.test.ts) resume after the original request, usable block device, XFS extension and first fresh filesystem measurement. The worker waits for both EC2 views to converge within its original deadline. A target of 600 GiB conflicts with the recorded 515 GiB expansion. A different volume generation blocks a change even if it appears during the final status poll. The pressure and alarm paths never issue a second modification to resolve uncertainty.
+The [growth cases](../../tests/durable/growth.test.ts) resume after the original request, usable block device, XFS extension and first fresh filesystem measurement. The worker waits for both EC2 views to converge within its original deadline. A target of 600 GiB conflicts with the recorded 515 GiB expansion. A different volume generation blocks a change even if it appears during the final status poll. The pressure and alarm paths never issue a second modification to resolve uncertainty.
 
 The [WAL monitor](../../automation/monitor-wal.ts) tolerates an absent change or the previous completed modification for less than 120 seconds immediately after an authorized request. The [alarm cases](../../tests/monitoring/wal.test.ts) exercise both sides of that boundary. The grace period only affects reporting. The host cannot grow the filesystem without confirmed device geometry. If a draining host delegates the extension, the [earlier of the two deadlines](../../automation/growth-queue.ts) applies. The [drain tests](../../tests/durable/drain.test.ts) deny a 95-second remaining window and reject an expired owner even when its state still reads `RUNNING`.
+
+Keep the six attachment alarms in service while the exact collector slot and permit agree on a bounded transition. Verify the boot, writer, queue generation, disk and filesystem. A start permit has at most 120 seconds remaining. A stop permit expires within 90 seconds of the request. Expired or mismatched evidence raises a gap. Only a confirmed running writer can trigger new growth.
+
+The collector slot may already be retired while the last journal read runs. Keep monitoring in the original stop window only with matching stop authorization and exit receipts, an absent slot and the exact stopped permit. The window cannot be renewed by a sweep.
+
+The sweep retries alarm retirement for an isolated source even after its snapshot has been recorded. Recheck snapshot protection, the detached disk and the original binding generation. The old instance can still be in Standby. Record retirement only after the exact alarms are absent in CloudWatch. A subsequent sweep can safely finish an interrupted retirement.
 
 ## What remains open
 

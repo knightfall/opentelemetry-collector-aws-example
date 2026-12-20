@@ -75,6 +75,31 @@ const inventory: Inventory = {
     rollbackRevision: null,
   },
 };
+it.each(['serving', 'bootstrap', 'legacy'] as const)(
+  'does not invalidate a grown %s WAL by lowering the limit of the same template',
+  async (source) => {
+    const db = new MemoryStore();
+    const request = { schemaVersion: 1 as const, deploymentId: s.id, expectedDigest: null };
+    const serving = { ...inventory, phase: 'serving' as const };
+    const prior = structuredClone(source === 'bootstrap' ? inventory : serving);
+    if (source === 'legacy') Reflect.deleteProperty(prior.policies[0]!, 'template');
+    const receipt = await publishInventory(db, prior, request, 100);
+    const changed = structuredClone(serving);
+    const template = changed.policies[0]!.template;
+    template.capacity.wal!.maxWalGiB = 400;
+    if (changed.buffer.durability === 'ebs') changed.buffer.maxWalGiB = 400;
+    const update = { ...request, expectedDigest: receipt.digest };
+    await expect(publishInventory(db, changed, update, 101)).rejects.toThrow(
+      'WAL_CEILING_REQUIRES_VERSION',
+    );
+    expect((await db.get(deployment(s.id, 'HOST_POLICY#ebs-ingress'))).value).toEqual(
+      prior.policies[0],
+    );
+    template.version = 2;
+    changed.policies[0]!.previousTemplate = { ...serving.policies[0]!.template, amiId: plan.amiId };
+    await expect(publishInventory(db, changed, update, 102)).resolves.toHaveProperty('digest');
+  },
+);
 it('installs a trusted inventory once and blocks changes under an open rollout', async () => {
   const db = new MemoryStore();
   const request = { schemaVersion: 1 as const, deploymentId: s.id, expectedDigest: null };
@@ -591,7 +616,9 @@ it('carries approved compute through a refresh and checks real mappings on every
   });
   expect(row.value?.policies[1]?.template.capacity).toEqual({ ...capacity, instanceType: next });
   const observe = () => inspectInstance(s, instanceId, 'ingress', 'launch');
-  await expect(observe()).resolves.toMatchObject({ templateVersion: 1 });
+  const dispose = () => inspectInstance(s, instanceId, 'ingress', 'detached');
+  await expect(dispose()).rejects.toThrow('HOST_CAPACITY_DRIFT');
+  await expect(observe()).resolves.toMatchObject({ templateVersion: 1, maxWalGiB: wal.maxWalGiB });
   for (const change of [
     { instanceType: next },
     { instanceType: 't3.nano' },
@@ -610,6 +637,11 @@ it('carries approved compute through a refresh and checks real mappings on every
   expect(reads).toBe(count);
   actual.devices = devices.slice(0, 1);
   await expect(observe()).rejects.toThrow('HOST_CAPACITY_DRIFT');
+  await expect(inspectInstance(s, instanceId, 'ingress')).rejects.toThrow('HOST_CAPACITY_DRIFT');
+  await expect(dispose()).resolves.toMatchObject({ id: instanceId });
+  actual.instanceType = 't3.nano';
+  await expect(dispose()).rejects.toThrow('HOST_CAPACITY_DRIFT');
+  actual.instanceType = plan.instanceType;
   await expect(inspectInstance(s, instanceId, 'ingress', 'recovery')).resolves.toMatchObject({
     id: instanceId,
   });

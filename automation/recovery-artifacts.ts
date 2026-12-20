@@ -17,6 +17,7 @@ import { bounded, config, env } from './aws.js';
 import { inventoryOf, type Installed } from './configureInventory.js';
 import { deployment, hash, operation, requireEvidence } from './contracts.js';
 import { requireQualified } from './qualification.js';
+import { drainedEvidence } from './recovery-history.js';
 import type { RecoveryApproval } from './recovery-approval.js';
 import { bindDestinations, type Selection } from './recovery-evidence.js';
 import { authorization } from './recovery-source.js';
@@ -33,6 +34,7 @@ export async function replayAuthority(
   now: number,
   plan?: { templateId: string; templateVersion: number; generation: number; ami: string },
 ) {
+  requireEvidence(!a.preserveOnly, 'PRESERVATION_ONLY');
   const inventory = await inventoryOf(w.db, w.s);
   requireQualified(inventory.policies, false);
   const generation = inventory.fleets.ingress.templateGeneration;
@@ -171,7 +173,8 @@ export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApprov
         a.routes.every((r) => roles.includes(r)),
       'WRITER_MISMATCH',
     );
-    return { permit, roles, reader: ref, graph: original.templates.ingress };
+    const drained = await drainedEvidence(w.db, w.s.id, s, roles);
+    return { permit, roles, drained, reader: ref, graph: original.templates.ingress };
   });
   const baseline = await finalJournal(w, context.permit, s.volumeId);
   requireEvidence(
@@ -183,6 +186,7 @@ export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApprov
     const audit = await w.db.get(operation(w.ref, 'BASELINE'));
     const receipt = {
       baseline,
+      ...(context.drained.length ? { drained: context.drained } : {}),
       snapshotId: s.snapshotId,
       sourceVolumeId: s.volumeId,
       uuid: s.uuid,
@@ -204,7 +208,7 @@ export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApprov
       put(audit, receipt),
     ];
   });
-  return { roles: context.roles, graph: context.graph, baseline };
+  return { roles: context.roles, graph: context.graph, drained: context.drained, baseline };
 }
 
 async function render(w: Run, original: ObjectRef, queues: string[]) {

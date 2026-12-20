@@ -5,7 +5,8 @@ import { ModifyVolumeCommand, DescribeVolumesModificationsCommand } from '@aws-s
 import { expand } from '../../automation/expandWalVolume.js';
 import { growthKey } from '../../automation/growth-queue.js';
 import { GiB, type GrowthIntent, type WalRecord } from '../../automation/growth.js';
-import { deployment } from '../../automation/contracts.js';
+import { deployment, hash } from '../../automation/contracts.js';
+import { actionKey } from '../../automation/intents.js';
 import { harness, example } from './harness.js';
 import * as disks from '../../automation/compute.js';
 import * as metrics from '../../automation/metrics.js';
@@ -55,7 +56,16 @@ const wal: WalRecord = {
 };
 async function setup(
   prior?: GrowthIntent,
-  firstRead: 'ready' | 'absent' | 'device-pending' | 'conflict' | 'remapped' = 'ready',
+  firstRead:
+    | 'ready'
+    | 'absent'
+    | 'device-pending'
+    | 'conflict'
+    | 'remapped'
+    | 'no-history'
+    | 'guard'
+    | 'changed-history'
+    | 'after-service' = 'ready',
 ) {
   const test = await harness('expandWalVolume', input, expand);
   await test.seed('INVENTORY', {
@@ -81,6 +91,7 @@ async function setup(
     launchedAt: 1,
     root: 'vol-00000000000000000',
     wal: volumeId,
+    maxWalGiB: 700,
   });
   vi.spyOn(disks, 'describeVolume').mockImplementation(async () => ({
     VolumeId: volumeId,
@@ -164,6 +175,26 @@ async function setup(
     if (cmd instanceof DescribeVolumesModificationsCommand) {
       const view = observed.length ? 'ready' : firstRead;
       observed.push(view);
+      if ((firstRead === 'no-history' && size === 343) || (view === 'no-history' && prior)) {
+        throw Object.assign(new Error('No history'), {
+          name: 'InvalidVolumeModification.NotFound',
+        });
+      }
+      if (firstRead === 'guard' && observed.length === 2)
+        throw Object.assign(new Error('No access'), { name: 'UnauthorizedOperation' });
+      if (firstRead === 'changed-history' && observed.length === 2)
+        return {
+          VolumesModifications: [
+            {
+              VolumeId: volumeId,
+              StartTime: new Date(test.now() * 1000),
+              ModificationState: 'completed',
+              TargetSize: size,
+            },
+          ],
+        };
+      if (firstRead === 'after-service' && size !== 343)
+        throw Object.assign(new Error('Unavailable'), { name: 'AccessDenied' });
       if (view === 'absent') return { VolumesModifications: [] };
       if (view === 'remapped')
         await test.seed('WAL#' + volumeId, { ...wal, mappingGeneration: 2, growth: prior });
@@ -196,6 +227,67 @@ it('reconciles a lost EBS response and grows XFS on a new fenced generation exac
   });
 }, 30000);
 
+it.each(['planning', 'issue', 'missing'] as const)(
+  'respects the predecessor WAL ceiling during %s before any modification',
+  async (phase) => {
+    const t = await setup();
+    const read = t.instance.getMockImplementation()!;
+    let count = 0;
+    t.instance.mockImplementation(async (...args) => {
+      const host = await read(...args);
+      if (phase === 'missing') {
+        const { maxWalGiB: _missing, ...without } = host;
+        return without;
+      }
+      return { ...host, maxWalGiB: phase === 'issue' && ++count === 1 ? 700 : 500 };
+    });
+    expect(await t.invoke()).toMatchObject(
+      phase === 'missing'
+        ? { status: 'BLOCKED', reasonCode: 'MISSING_CEILING' }
+        : { status: 'NO_OP', phase: 'RESIZE_NOT_ISSUED' },
+    );
+    expect(t.effects).toEqual([]);
+    expect((await t.db.get(growthKey(example.id, volumeId))).value).toBeUndefined();
+    expect(
+      (await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value,
+    ).not.toHaveProperty('owner');
+    if (phase !== 'missing')
+      expect(metrics.emit).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ WalGrowthCapped: 1 }),
+      );
+    expect((await t.db.get(deployment(example.id, 'WAL#' + volumeId))).value).not.toHaveProperty(
+      'growth',
+    );
+  },
+  30000,
+);
+it('keeps the growth reservation when an existing resize could have been issued', async () => {
+  const t = await setup();
+  const read = t.instance.getMockImplementation()!;
+  t.instance.mockImplementation(async (...args) => ({ ...(await read(...args)), maxWalGiB: 500 }));
+  const label = 'resize-' + volumeId;
+  const id =
+    label +
+    '-' +
+    hash(JSON.stringify([example.id, t.ref.operationId, t.ref.workId, t.ref.attempt, label])).slice(
+      0,
+      32,
+    );
+  const key = actionKey(t.ref, id);
+  await t.db.seed(key, { phase: 'ISSUING' });
+  expect(await t.invoke()).toMatchObject({ status: 'BLOCKED', reasonCode: 'GROWTH_FENCED' });
+  expect(t.effects).toEqual([]);
+  expect((await t.db.get(key)).value).toEqual({ phase: 'ISSUING' });
+  expect((await t.db.get(growthKey(example.id, volumeId))).value).toHaveProperty(
+    'growthOperationId',
+    t.ref.operationId,
+  );
+  expect((await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value).toHaveProperty(
+    'owner',
+    t.ref.operationId,
+  );
+}, 30000);
 const interrupted = {
   operationId: 'test-operation',
   size: 343,
@@ -224,7 +316,7 @@ it.each(['REQUESTED', 'USABLE', 'EXTENDED', 'MEASURED'] as const)(
   },
 );
 
-it.each(['absent', 'device-pending'] as const)(
+it.each(['absent', 'device-pending', 'no-history'] as const)(
   'waits on %s readback without issuing another resize',
   async (first) => {
     const t = await setup({ ...interrupted, phase: 'REQUESTED' }, first);
@@ -232,6 +324,77 @@ it.each(['absent', 'device-pending'] as const)(
     expect(t.observed.slice(0, 2)).toEqual([first, 'ready']);
     expect(t.effects).toEqual(['xfs']);
   },
+);
+
+it('treats explicit missing history as empty only for a verified disk', async () => {
+  const t = await setup(undefined, 'no-history');
+  expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'FILESYSTEM_VERIFIED' });
+  expect(t.effects).toEqual(['modify', 'xfs']);
+});
+
+it('withdraws a reservation when modification history changes after the budget check', async () => {
+  const t = await setup(undefined, 'changed-history');
+  expect(await t.invoke()).toMatchObject({ status: 'NO_OP', phase: 'RESIZE_NOT_ISSUED' });
+  expect(t.effects).toEqual([]);
+  expect((await t.db.get(growthKey(example.id, volumeId))).value).toBeUndefined();
+  const disk = (await t.db.get<WalRecord>(deployment(example.id, 'WAL#' + volumeId))).value!;
+  expect(disk.growth).toBeUndefined();
+});
+
+it.each(['guard', 'after-service'] as const)(
+  'settles only provably unissued growth on a %s error',
+  async (phase) => {
+    const t = await setup(undefined, phase);
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED', reasonCode: 'ACCESS_DENIED' });
+    const record = (await t.db.get<WalRecord>(deployment(example.id, 'WAL#' + volumeId))).value!;
+    const slot = (await t.db.get(growthKey(example.id, volumeId))).value;
+    const lock = (await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value;
+    if (phase === 'guard') {
+      expect(t.effects).toEqual([]);
+      expect(record.growth).toBeUndefined();
+      expect(slot).toBeUndefined();
+      expect(lock).not.toHaveProperty('owner');
+    } else {
+      expect(t.effects).toEqual(['modify']);
+      expect(record.growth).toMatchObject({ phase: 'REQUESTED', target: 515 });
+      expect(slot).toBeDefined();
+      expect(lock).toHaveProperty('owner');
+    }
+  },
+);
+
+it.each(['HOST#' + instanceId, 'WAL#' + volumeId])(
+  'takes over %s only after exact settlement of its expired owner',
+  async (resource) => {
+    for (const valid of [false, true]) {
+      const t = await setup();
+      const prior = {
+        owner: 'previous',
+        workId: 'root',
+        attempt: 1,
+        generation: 1,
+        claimId: 'old',
+        expiresAt: t.now() - 120,
+        outstanding: [],
+      };
+      await t.seed('LOCK#' + resource, prior);
+      await t.seed('FENCE#' + resource + '#1', {
+        resource,
+        prior: valid ? prior : { ...prior, claimId: 'stale' },
+        observedAt: t.now() - 90,
+        executionStopped: true,
+        commandsSettled: true,
+        effectsVerified: true,
+        proofDigest: 'a'.repeat(64),
+      });
+      expect(await t.invoke()).toMatchObject(
+        valid ? { status: 'SUCCEEDED' } : { status: 'BLOCKED', reasonCode: 'UNPROVEN_FENCE' },
+      );
+      expect(t.effects).toEqual(valid ? ['modify', 'xfs'] : []);
+      vi.restoreAllMocks();
+    }
+  },
+  30000,
 );
 
 it('preserves an unresolved resize without extending the original deadline', async () => {

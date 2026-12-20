@@ -7,7 +7,14 @@ import {
 } from '@aws-sdk/client-auto-scaling';
 import { DescribeInstancesCommand } from '@aws-sdk/client-ec2';
 import { fleet, group, groupName } from './admission.js';
-import { bounded, env, invokeControl, serviceStatus, type Scope } from './aws.js';
+import {
+  bounded,
+  env,
+  findNamedExecution,
+  invokeControl,
+  serviceStatus,
+  type Scope,
+} from './aws.js';
 import { compute, describeVolume, tag } from './compute.js';
 import { instanceId, requireEvidence, type Role } from './contracts.js';
 import { hookNames, type HookSelector } from './hooks.js';
@@ -15,6 +22,7 @@ import { hookNames, type HookSelector } from './hooks.js';
 export type FleetView = {
   role: Role;
   retention: boolean;
+  desired?: number;
   suspended: boolean;
   refreshing: boolean;
   // Keep EC2 inventory separate. A missing ASG entry is not evidence of termination.
@@ -30,7 +38,8 @@ export type WatchServices = {
       | { kind: 'heartbeat'; deploymentId: string; attemptId: string },
   ) => Promise<unknown>;
   status: (arn: string, target: WorkRow) => Promise<string>;
-  detached: (volume: string) => Promise<boolean>;
+  lookup: (target: WorkRow) => Promise<string | undefined>;
+  detached: (volume: string, owner: string, az: string) => Promise<boolean | 'detaching'>;
   suspend: (role: Role) => Promise<void>;
 };
 
@@ -137,23 +146,47 @@ async function inventory(s: Scope, role: Role, known: string[]): Promise<FleetVi
         r.Status ?? '',
       ),
   );
-  return { role, retention, suspended, refreshing, states, machines, members };
+  return {
+    role,
+    retention,
+    suspended,
+    refreshing,
+    states,
+    machines,
+    members,
+    ...(g.DesiredCapacity === undefined ? {} : { desired: g.DesiredCapacity }),
+  };
 }
 
 export function watchServices(s: Scope): WatchServices {
   return {
     inventory: (role, known) => inventory(s, role, known),
     status: (arn, target) => serviceStatus(s, arn, target),
+    lookup: (target) => findNamedExecution(s, target),
     action: (request) => invokeControl(s, 'hook', request),
-    async detached(volume) {
+    async detached(volume, owner, az) {
       const v = await describeVolume(s, volume);
-      return (
-        v.State === 'available' &&
-        v.Attachments?.length === 0 &&
-        v.KmsKeyId === env('WAL_KEY_ARN') &&
-        tag(v.Tags, 'StorageRole') === 'wal' &&
-        tag(v.Tags, 'Fleet') === 'ingress'
-      );
+      if (
+        !az ||
+        v.AvailabilityZone !== az ||
+        v.KmsKeyId !== env('WAL_KEY_ARN') ||
+        tag(v.Tags, 'StorageRole') !== 'wal' ||
+        tag(v.Tags, 'Fleet') !== 'ingress'
+      )
+        return false;
+      if (v.State === 'available' && v.Attachments?.length === 0) return true;
+      const a = v.Attachments?.[0];
+      if (
+        v.State === 'in-use' &&
+        v.Attachments?.length === 1 &&
+        a?.State === 'detaching' &&
+        a.InstanceId === owner &&
+        a.VolumeId === volume &&
+        a.Device === '/dev/sdf' &&
+        a.DeleteOnTermination === false
+      )
+        return 'detaching';
+      return false;
     },
     async suspend(role) {
       const before = await group(s, role);

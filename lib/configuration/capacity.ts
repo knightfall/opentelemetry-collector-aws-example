@@ -1,3 +1,4 @@
+import { offsetRetentionMinutes, workerMemoryMiB } from '../constructs/broker-policy.js';
 import type { BufferPlan } from '../types.js';
 import { estimateCost } from './cost.js';
 import { capacityEvidence, type CapacityEvidence } from './evidence.js';
@@ -179,15 +180,12 @@ function brokerPlan(s: Input<'msk'>, e: Evidence<'msk'>, catchUpSeconds: number,
   const groups = s.routes.length * signals.length;
   const assignments = partitions * groups;
   const retention = msk.retentionHours * 3600;
-  const required =
-    s.sizing.outageHours * 3600 +
-    e.detectionSeconds +
-    e.repairSeconds +
-    catchUpSeconds +
-    e.marginSeconds;
-  const maxDisabledSeconds =
-    Math.min(retention, e.offsetRetentionHours * 3600) - (required - s.sizing.outageHours * 3600);
-  if (required >= Math.min(retention, e.offsetRetentionHours * 3600))
+  // Offset evidence can shorten the known window. Broker storage must still
+  // accommodate the entire topic lifetime, even when commits expire sooner.
+  const horizon = Math.min(retention, e.offsetRetentionHours * 3600, offsetRetentionMinutes * 60);
+  const reserve = e.detectionSeconds + e.repairSeconds + catchUpSeconds + e.marginSeconds;
+  const maxDisabledSeconds = horizon - reserve;
+  if (s.sizing.outageHours * 3600 >= maxDisabledSeconds)
     throw new Error('CAPACITY_INVALID retention');
   const weights = Object.values(s.sizing.signalWeights);
   const hottest = Math.max(...weights) / weights.reduce((sum, n) => sum + n, 0);
@@ -217,10 +215,13 @@ function brokerPlan(s: Input<'msk'>, e: Evidence<'msk'>, catchUpSeconds: number,
   const limiterDemandMiB =
     assignments * (e.encodedBatchMiB * e.batchesPerAssignment + e.decodedAndRetryMiB) +
     e.baselineMiB;
-  const softLimitMiB = e.hardLimitMiB - e.spikeMiB;
+  const { hard, spike } = workerMemoryMiB;
+  if (e.hardLimitMiB !== hard || e.spikeMiB !== spike)
+    throw new Error('CAPACITY_INVALID worker softLimitMiB evidence differs from deployed limiter');
+  const softLimitMiB = hard - spike;
   if (limiterDemandMiB >= softLimitMiB) throw new Error('CAPACITY_INVALID worker softLimitMiB');
-  limit('spikeMiB', e.peakGrowthPerSecondMiB, e.spikeMiB);
-  limit('workerMiB', e.hardLimitMiB + e.otherRssMiB + e.systemMiB, e.workerMiB);
+  limit('spikeMiB', e.peakGrowthPerSecondMiB, spike);
+  limit('workerMiB', hard + e.otherRssMiB + e.systemMiB, e.workerMiB);
   const peakSignal = Math.max(...Object.values(e.recordsPerSecond)) * factor;
   const minimumPartitions = Math.ceil(
     (peakSignal * e.meanFullCycleMs) / 1000 / e.operatingFraction,

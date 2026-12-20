@@ -50,6 +50,8 @@ export const recoveryDocument = operationSchema.extend({
     .max(3)
     .refine((r) => r.length === new Set(r).size),
   writerFence: z.enum(['ORDERLY', 'COMPUTE_STOPPED']),
+  // A narrower, separately approved operation. It can never launch a worker.
+  preserveOnly: z.literal(true).optional(),
   issuedAt: z.int().positive(),
   expiresAt: z.int().positive(),
 });

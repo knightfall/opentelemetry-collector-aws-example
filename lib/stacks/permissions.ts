@@ -32,11 +32,9 @@ function operators(scope: Stack, props: Environment, store: Storage) {
   const deployer = new Grants(props);
   deployer.invoke(['dispatchDeployment']);
   assigned('deployer', deployer);
-  if (!store.msk) {
-    const recovery = new Grants(props);
-    recovery.invoke(['reconciler']);
-    assigned('recoveryOperator', recovery);
-  }
+  const recovery = new Grants(props);
+  recovery.invoke(['reconciler']);
+  assigned('recoveryOperator', recovery);
   const inventory = new Grants(props);
   inventory.invoke(['configureInventory']);
   assigned('inventoryAdmin', inventory);

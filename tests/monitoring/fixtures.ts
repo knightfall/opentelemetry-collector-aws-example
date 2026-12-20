@@ -48,6 +48,9 @@ export function services() {
     async status() {
       return 'RUNNING';
     },
+    async lookup() {
+      return undefined;
+    },
     async validateStorage() {
       throw new Error('storage unverified');
     },

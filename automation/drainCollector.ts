@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { Destination, HostInspection, StartPermit } from '../scripts/ubuntu/contract.js';
 import { serveGrowth, growthKey } from './growth-queue.js';
 import { group } from './admission.js';
@@ -11,11 +12,20 @@ import {
   requireEvidence,
   type Role,
 } from './contracts.js';
+import { disposeRetained } from './dispose-retained.js';
 import { ingressWindow, sameProcess, targets } from './drain.js';
-import { completeHook, hookKey, type Hook } from './hooks.js';
+import { preserveHook, completeHook, hookKey, type Hook } from './hooks.js';
 import { currentUnit, pendingKey, type Rollout } from './registry.js';
 import { durable, type Run } from './runtime.js';
-import { approvedParks, protectPark, settleDisk, stopUnits, type StopGate } from './shutdown.js';
+import {
+  approvedParks,
+  confirmProgress,
+  protectPark,
+  settleDisk,
+  stopUnits,
+  type MovingCoverage,
+  type StopGate,
+} from './shutdown.js';
 import { inspect } from './ssm.js';
 import { check, put, required, type Change } from './store.js';
 import { captureAssignments, proveWithdrawal } from './withdrawal.js';
@@ -57,11 +67,19 @@ const busy = new Set([
   'MISSING_DRAIN_SAMPLE',
   'DRAIN_WINDOW',
 ]);
-async function localGate(w: Run, p: StartPermit, parked: Destination[], deadline: number) {
+async function localGate(
+  w: Run,
+  p: StartPermit,
+  parked: Destination[],
+  deadline: number,
+  start: number,
+  movement?: MovingCoverage,
+) {
   const samples: HostInspection[] = [];
-  for (let i = 0; i < 90 && w.at < deadline; i++) {
+  for (let i = start; i < 90 && w.at < deadline; i++) {
     const x = await inspect(w, p.instanceId, 'ingress', 'drain-' + i, deadline);
     sameProcess(p, x);
+    if (i === start && movement) confirmProgress(x, movement, parked);
     if (p.volumeId && (await serveGrowth(w, p, x, deadline))) {
       samples.length = 0;
       await w.wait(10, deadline);
@@ -89,7 +107,7 @@ async function localGate(w: Run, p: StartPermit, parked: Destination[], deadline
             continue;
           }
         }
-        return { x, gate };
+        return { x, gate, next: i + 1 };
       } catch (e) {
         if (!(e instanceof Blocked) || !busy.has(e.code)) throw e;
       }
@@ -123,16 +141,48 @@ async function shutdown(
   parked: Destination[],
   deadline: number,
 ) {
-  const { x, gate: window } = await localGate(w, p, parked, deadline);
-  const gate = await protectPark(w, p, x, window, deadline);
-  requireEvidence(await isolated(w, p.instanceId, 'ingress', hook), 'DEREGISTRATION_LOST');
-  requireEvidence(w.at < deadline, 'DRAIN_TIMEOUT');
-  const exited = await stopUnits(w, 'ingress', p, x, gate, w.deadline);
-  const receipt =
-    w.s.mode === 'ebs'
-      ? await settleDisk(w, p, exited, gate, hook)
-      : { disposition: 'PRODUCER_SETTLED' };
-  return { ...receipt, gateDigest: gate.gateDigest };
+  let movement: MovingCoverage | undefined, through: string | undefined;
+  let start = 0;
+  // At most 30 complete windows fit the 90-sample budget. Releasing the WAL
+  // lets priority growth proceed while the host remains isolated and leased.
+  while (start < 90 && w.at < deadline) {
+    const { x, gate: window, next } = await localGate(w, p, parked, deadline, start, movement);
+    start = next;
+    movement = undefined;
+    try {
+      const gate = await protectPark(w, p, x, window, deadline, through);
+      if ('result' in gate) {
+        movement = gate;
+        through = gate.result.through;
+      } else {
+        through = gate.coverage?.through;
+        requireEvidence(await isolated(w, p.instanceId, 'ingress', hook), 'DEREGISTRATION_LOST');
+        requireEvidence(w.at < deadline, 'DRAIN_TIMEOUT');
+        const exited = await stopUnits(w, 'ingress', p, x, gate, w.deadline, deadline);
+        const receipt =
+          w.s.mode === 'ebs'
+            ? await settleDisk(w, p, exited, gate, hook)
+            : { disposition: 'PRODUCER_SETTLED' };
+        return { ...receipt, gateDigest: gate.gateDigest };
+      }
+    } catch (e) {
+      if (!(e instanceof Blocked && e.code === 'STALE_DRAIN')) throw e;
+    }
+    await w.read(
+      'verify-retryable-window',
+      async () => {
+        const [writer, stop] = await Promise.all([
+          currentUnit(w.db, w.s.id, p.instanceId, 'collector'),
+          w.db.get(deployment(w.s.id, 'STOP#' + p.instanceId + '#' + p.startId)),
+        ]);
+        requireEvidence(!stop.value && isDeepStrictEqual(p, writer), 'WRITER_CHANGED');
+        return true;
+      },
+      deadline,
+    );
+    if (p.volumeId) await w.unlock();
+  }
+  throw new Blocked('DRAIN_TIMEOUT');
 }
 type LocalWindow = { startId: string; instanceId: string; openedAt: number; deadline: number };
 async function localDeadline(w: Run, p: StartPermit, role: Role, hook: boolean) {
@@ -257,21 +307,27 @@ async function runDrain(w: Run) {
       }),
     ];
   });
-  if (hook) await completeHook(w, 'DRAINED', hash(canonical(result)));
-  return w.success('DRAINED', p.revision);
+  return {
+    digest: hook ? hash(canonical(result)) : undefined,
+    outcome: w.success('DRAINED', p.revision),
+  };
 }
 export async function drain(w: Run) {
+  if (w.input.kind === 'drain' && w.input.disposal) return disposeRetained(w);
+  let result;
   try {
-    return await runDrain(w);
+    result = await runDrain(w);
   } catch (e) {
     if (
       e instanceof Blocked &&
       w.input.kind === 'drain' &&
       w.input.hookAttempt === w.ref.operationId
     ) {
-      await completeHook(w, 'PRESERVE', hash(canonical([w.ref, e.code])));
+      await preserveHook(w, hash(canonical([w.ref, e.code])));
     }
     throw e;
   }
+  if (result.digest) await completeHook(w, 'DRAINED', result.digest);
+  return result.outcome;
 }
 export const handler = durable('drainCollector', drain);
