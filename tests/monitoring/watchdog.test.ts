@@ -163,6 +163,41 @@ it('keeps a completed launch unverified through one status throttle without fenc
   expect(suspensions).toEqual([]);
 });
 
+it.each(['serving', 'pending', 'stale'] as const)(
+  'uses a fresh worker status window after delayed launch verification (%s)',
+  async (state) => {
+    const { db, aws, hook, worker, ingress, suspensions } = await launched();
+    const opKey = key('OP#' + hook.attemptId);
+    const completed = (await db.get<object>(opKey)).value!;
+    const { outcome: _outcome, ...running } = worker.value!;
+    const progress = state === 'stale' ? 1019 : 1188;
+    await db.seed(worker.key, { ...running, phase: 'RUNNING', updatedAt: progress });
+    await db.seed(opKey, { ...completed, phase: 'RUNNING', updatedAt: progress });
+    expect((await watch(s, db, aws, 1189)).HookIncidents).toBe(0);
+    if (state === 'pending') ingress.states.set(id, 'Pending:Proceed');
+    const updatedAt = state === 'stale' ? 1019 : 1198;
+    await db.seed(worker.key, { ...worker.value, updatedAt });
+    await db.seed(opKey, { ...completed, updatedAt });
+    aws.status = throttle;
+    expect((await watch(s, db, aws, 1199)).HookIncidents).toBe(state === 'serving' ? 0 : 1);
+    if (state !== 'serving') {
+      expect((await db.get(key('BLOCK'))).value).toMatchObject({
+        reasonCode: 'HOOK_OBSERVATION_UNKNOWN',
+      });
+      return;
+    }
+    aws.status = async () => 'SUCCEEDED';
+    expect((await watch(s, db, aws, 1214)).HookIncidents).toBe(0);
+    expect((await db.get(hookKey(hook))).value).toMatchObject({ verified: true });
+    expect((await db.get(key('BLOCK'))).value).toBeUndefined();
+    expect((await db.get(key('PENDING'))).value).toEqual({
+      grantGeneration: 4,
+      grantsState: 'OPEN',
+    });
+    expect(suspensions).toEqual([]);
+  },
+);
+
 it.each(['window', 'work', 'hook'] as const)(
   'bounds missed hook status reads by the original %s without extending worker progress',
   async (limit) => {

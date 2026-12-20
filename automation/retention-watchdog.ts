@@ -271,7 +271,10 @@ async function reconcileHook(
     }
   }
   requireEvidence(matchesExecution(w, executionArn), 'HOOK_WORKER_IDENTITY');
-  const status = await hookStatus(s, db, aws, row, op, worker, executionArn, now);
+  const final = launch
+    ? state === 'InService' && view.members.has(id) && view.machines.get(id) === 'running'
+    : !state && !view.members.has(id) && view.machines.get(id) === 'terminated';
+  const status = await hookStatus(s, db, aws, row, op, worker, executionArn, now, final);
   if (typeof status !== 'string') {
     report.RetentionCheckSuccess = 0;
     if (status.fenced) report.HookIncidents++;
@@ -317,9 +320,6 @@ async function reconcileHook(
       hex(d.digest),
     'HOOK_DECISION_MISMATCH',
   );
-  const final = launch
-    ? state === 'InService' && view.members.has(id) && view.machines.get(id) === 'running'
-    : !state && !view.members.has(id) && view.machines.get(id) === 'terminated';
   if (!final) {
     requireEvidence(
       now - h.completedAt < 180 && !state?.endsWith(':Retained'),

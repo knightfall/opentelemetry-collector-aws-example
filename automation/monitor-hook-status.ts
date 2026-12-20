@@ -25,6 +25,7 @@ export async function hookStatus(
   worker: Present<WorkRow>,
   executionArn: string,
   now: number,
+  transitionComplete: boolean,
 ) {
   const h = row.value,
     w = worker.value;
@@ -77,7 +78,14 @@ export async function hookStatus(
     )
       return { fenced: false };
     const guards = [check(current), check(op), check(worker)];
-    const through = Math.min(h.deadline, w.deadline, (h.completedAt ?? w.updatedAt) + 180);
+    // A launch can spend up to ten minutes checking serving health after
+    // InService. The transition limit applies only until the fleet confirms it.
+    const through = Math.min(
+      h.deadline,
+      w.deadline,
+      w.updatedAt + 180,
+      !transitionComplete && h.completedAt ? h.completedAt + 180 : Infinity,
+    );
     try {
       if (now >= through || (since !== undefined && now - since >= observationSeconds)) {
         await fence(
