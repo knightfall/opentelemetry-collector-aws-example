@@ -21,10 +21,12 @@ export const actionRequest = operationSchema
   .pick({ deploymentId: true })
   .extend({ kind: z.enum(['heartbeat', 'complete']), attemptId: identifier });
 export type HookSelector = z.infer<typeof selector>;
+export type WatchInventory = { ids: string[]; observedAt: number; states?: Record<string, string> };
 export type Hook = HookSelector & {
   attemptId: string;
   startedAt: number;
   deadline: number;
+  firstHeartbeat?: number;
   lastHeartbeat: number;
   maxGap: number;
   phase: 'WAITING' | 'COMPLETING' | 'ACKNOWLEDGED' | 'ABANDONED' | 'MISSED';

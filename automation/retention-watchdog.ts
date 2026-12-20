@@ -34,6 +34,7 @@ import {
   type Decision,
   type Hook,
   type HookSelector,
+  type WatchInventory,
 } from './hooks.js';
 import { emit } from './metrics.js';
 import { blockKey, fence, sweep, visit, type Incident } from './monitor-guard.js';
@@ -299,7 +300,6 @@ async function reconcileHook(
   ]);
 }
 
-type WatchInventory = { ids: string[]; observedAt: number };
 async function monitorRole(
   s: Scope,
   db: Store,
@@ -409,9 +409,11 @@ async function monitorRole(
     ]),
   ].sort();
   requireEvidence(ids.length <= 1024, 'INVENTORY_LIMIT');
-  if (!past.value || canonical(past.value.ids) !== canonical(ids)) {
+  if (!past.value || past.value.observedAt < now) {
     try {
-      await db.write([put(past, { ids, observedAt: now })]);
+      await db.write([
+        put(past, { ids, states: Object.fromEntries(view.states), observedAt: now }),
+      ]);
     } catch (error) {
       if (!(error instanceof Blocked && error.code === 'CONFLICT')) throw error;
     }

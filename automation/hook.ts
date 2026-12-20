@@ -39,8 +39,10 @@ import {
   initialHook,
   type Hook,
   type HookSelector,
+  type WatchInventory,
   type Decision,
 } from './hooks.js';
+import { fence } from './monitor-guard.js';
 import { check, put, required, type Store } from './store.js';
 
 type Sealed = HookSelector & {
@@ -139,6 +141,22 @@ async function beat(s: Scope, selector: HookSelector, token?: string) {
   return clock();
 }
 
+async function discoveryBound(s: Scope, db: Store, selector: HookSelector, now: number) {
+  const { value: prior } = await db.get<WatchInventory>(deployment(s.id, 'WATCH#' + selector.role));
+  const state = prior?.states?.[selector.instanceId];
+  requireEvidence(
+    prior?.states &&
+      Number.isSafeInteger(prior.observedAt) &&
+      prior.observedAt <= now &&
+      now - prior.observedAt <= 60 &&
+      (selector.transition === 'terminate'
+        ? state === 'InService' || state === 'Standby'
+        : !state && !prior.ids.includes(selector.instanceId)),
+    'HOOK_START_UNKNOWN',
+  );
+  return prior.observedAt;
+}
+
 async function register(
   s: Scope,
   db: Store,
@@ -155,23 +173,57 @@ async function register(
       !fp || !sealed.value.fingerprint || fp === sealed.value.fingerprint,
       'HOOK_TOKEN_MISMATCH',
     );
-    if (existing.phase !== 'WAITING')
-      return { accepted: existing.phase === 'ACKNOWLEDGED', attemptId: existing.attemptId };
   }
   const received = clock();
-  requireEvidence(
-    issuedAt === undefined || (issuedAt <= received + 5 && issuedAt > received - 300),
-    'STALE_EVENT',
+  requireEvidence(issuedAt === undefined || issuedAt <= received + 5, 'STALE_EVENT');
+  const origin = Math.min(
+    received,
+    issuedAt ?? existing?.startedAt ?? (await discoveryBound(s, db, selector, received)),
+    existing?.startedAt ?? received,
   );
-  const now = await beat(s, selector, token);
   const attemptId =
     existing?.attemptId ??
-    'hook-' + hash(JSON.stringify([s.id, selector.instanceId, selector.transition, fp ?? now]));
+    'hook-' + hash(JSON.stringify([s.id, selector.instanceId, selector.transition, fp ?? origin]));
   const stored = await db.get<Sealed>(sealedKey(s, attemptId));
-  const hook = heartbeat(
-    existing ?? initialHook(selector, attemptId, Math.min(issuedAt ?? now, now)),
-    now,
-  );
+  const initial = initialHook(selector, attemptId, origin);
+  const priorHook = existing ?? initial;
+  const base: Hook = {
+    ...priorHook,
+    startedAt: origin,
+    deadline: Math.min(priorHook.deadline, initial.deadline),
+    maxGap: Math.max(
+      priorHook.maxGap,
+      (priorHook.firstHeartbeat ?? priorHook.lastHeartbeat) - origin,
+    ),
+  };
+  const expired =
+    base.maxGap > 60 ||
+    (base.phase === 'WAITING' && (received - base.lastHeartbeat > 60 || received >= base.deadline));
+  if (!expired && base.phase !== 'WAITING') {
+    if (existing && origin < existing.startedAt) await db.write([put(current, base)]);
+    return { accepted: base.phase === 'ACKNOWLEDGED', attemptId };
+  }
+  // A late event must leave a durable, non-authorizing receipt even if AWS has
+  // expired the wait. Discovery cannot start a fresh clock for the same attempt.
+  const now = expired ? received : await beat(s, selector, token);
+  const maxGap = Math.max(base.maxGap, base.phase === 'WAITING' ? now - base.lastHeartbeat : 0);
+  if (expired || maxGap > 60 || now >= base.deadline) {
+    const missed: Hook = { ...base, phase: 'MISSED', verified: false, maxGap };
+    const changes = [put(current, missed)];
+    if (!stored.value)
+      changes.push(
+        put(stored, { ...selector, attemptId, retiredAt: now, ...(fp ? { fingerprint: fp } : {}) }),
+      );
+    await db.write(changes);
+    await fence(db, s.id, {
+      at: now,
+      reasonCode: 'HEARTBEAT_LOST',
+      instanceId: selector.instanceId,
+      operationId: attemptId,
+    });
+    return { accepted: false, attemptId };
+  }
+  const hook = heartbeat({ ...base, firstHeartbeat: base.firstHeartbeat ?? now }, now);
   const changes = [put(current, hook)];
   if (!existing || (token && !stored.value?.encrypted)) {
     requireEvidence(
