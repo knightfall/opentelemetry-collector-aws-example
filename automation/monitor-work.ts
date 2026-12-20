@@ -27,8 +27,17 @@ import {
   type Dispatch,
 } from './dispatch.js';
 import { hookKey, hookTiming, type Hook } from './hooks.js';
+import { transient } from './history.js';
 import type { Lock } from './leases.js';
-import { check, put, required, type Change, type Present, type Store } from './store.js';
+import {
+  check,
+  put,
+  required,
+  type Change,
+  type Present,
+  type Snapshot,
+  type Store,
+} from './store.js';
 import { approval } from './monitor-recovery.js';
 import { blockKey, fence, visit } from './monitor-guard.js';
 
@@ -54,6 +63,54 @@ export const enabledWorkflows = (s: Scope): Workflow[] => [
   ...(s.mode === 'ebs' ? ['expandWalVolume' as const, 'recoverWalVolume' as const] : []),
 ];
 const reviewKey = (w: WorkRow) => operation(w, 'STATUS#' + w.workId + '#' + w.attempt);
+type StatusWindow = { executionArn: string; since?: number };
+const observationSeconds = 120;
+
+// A service read is independent of a committed worker result. Record the
+// first missed read under its own key so retries cannot manufacture progress
+// or prolong the observation window. A healthy read ends the streak.
+async function readStatus(
+  s: Scope,
+  api: WorkServices,
+  row: Present<WorkRow>,
+  review: Snapshot<Observed>,
+  executionArn: string,
+) {
+  const w = row.value,
+    db = api.dispatch.db;
+  const window = await db.get<StatusWindow>(
+    operation(w, 'OBSERVATION#' + w.workId + '#' + w.attempt),
+  );
+  const since = window.value?.since;
+  requireEvidence(
+    (!window.value || window.value.executionArn === executionArn) &&
+      (since === undefined || (Number.isSafeInteger(since) && since <= api.now() + 5)),
+    'EXECUTION_IDENTITY',
+  );
+  let status: string;
+  try {
+    status = await api.status(executionArn, w);
+  } catch (error) {
+    if (!transient(error) || error instanceof Blocked) throw error;
+    const now = api.now();
+    const guards = [check(row), check(review)];
+    if (now >= w.deadline || (since !== undefined && now - since >= observationSeconds)) {
+      await fence(
+        db,
+        s.id,
+        { at: now, operationId: w.operationId, reasonCode: 'EXECUTION_UNKNOWN' },
+        [...guards, check(window)],
+      );
+    } else if (since === undefined) {
+      await db.write([...guards, put(window, { executionArn, since: now })]);
+    }
+    // Report this sweep as incomplete, even when no permanent incident is warranted.
+    throw new Blocked('STATUS_UNCONFIRMED');
+  }
+  if (since !== undefined)
+    await db.write([check(row), check(review), put(window, { executionArn })]);
+  return status;
+}
 
 // Service success alone does not imply a safe outcome. The worker returns BLOCKED as a
 // normal result. Conversely, retain a committed worker result when Lambda later times out.
@@ -269,7 +326,7 @@ async function observe(
     }
     return false;
   }
-  const status = await api.status(initial.executionArn, initial);
+  const status = await readStatus(s, api, first, prior, initial.executionArn);
   if (status === 'RUNNING') return false;
   // Worker completion and service observation may race. Use fresh, immutable work
   // identity before recording a permanent blocker or accepting a handoff.
@@ -364,7 +421,20 @@ export async function reconcileWork(
             settled = false;
             continue;
           }
-          if (w.deadline <= now || age >= 180 || isTerminal(w.phase))
+          if (error instanceof Blocked && error.code === 'STATUS_UNCONFIRMED') throw error;
+          const invalid =
+            error instanceof Blocked &&
+            [
+              'EXECUTION_IDENTITY',
+              'EXECUTION_SCOPE',
+              'EXECUTION_UNKNOWN',
+              'INVALID_WORK_RECORD',
+              'STATUS_MISMATCH',
+              'SERVICE_CONFLICT',
+              'WORK_CHANGED',
+              'SERVICE_STATUS_UNKNOWN',
+            ].includes(error.code);
+          if (invalid || w.deadline <= now || age >= 180 || isTerminal(w.phase))
             await fence(db, s.id, {
               at: now,
               operationId: op.operationId,

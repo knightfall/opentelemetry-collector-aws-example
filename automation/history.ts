@@ -15,6 +15,7 @@ const temporary = new Set([
   'RequestLimitExceeded',
   'ServiceUnavailable',
   'ServiceUnavailableException',
+  'ServiceException',
   'InternalServerError',
   'InternalServerException',
   'TimeoutError',
