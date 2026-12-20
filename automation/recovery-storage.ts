@@ -162,6 +162,7 @@ export async function sourceRecord(w: Run, source: Source) {
       s.revision === source.revision &&
       s.mappingGeneration === source.mappingGeneration &&
       s.queueGeneration === source.queueGeneration &&
+      canonical(s.drainedRoutes) === canonical(source.drainedRoutes) &&
       s.preservationId === source.preservationId &&
       s.protectedBy === source.protectedBy &&
       s.disposition === source.disposition &&

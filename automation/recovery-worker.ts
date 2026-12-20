@@ -317,6 +317,9 @@ export async function launchWorker(session: Session) {
         manifestDigest: a.manifestDigest,
         readerDigest: a.readerDigest,
         sourceVolumeId: s.volumeId,
+        ...(s.drainedRoutes
+          ? { drainedRoutes: (['a', 'b'] as const).filter((route) => s.drainedRoutes?.[route]) }
+          : {}),
         snapshotId: s.snapshotId,
         filesystemUuid: s.uuid,
         recoveryGeneration: w.lease('WAL#' + s.volumeId).generation,

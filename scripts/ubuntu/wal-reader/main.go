@@ -125,15 +125,16 @@ func decode(signal string, value []byte) (int, int, error) {
 }
 
 type report struct {
-	ID         string `json:"id"`
-	First      uint64 `json:"first"`
-	Next       uint64 `json:"next"`
-	Pending    uint64 `json:"pending"`
-	Dispatched int    `json:"dispatched"`
-	Items      uint64 `json:"items"`
-	Decodable  bool   `json:"decodable"`
-	Digest     string `json:"digest"`
-	ItemDigest string `json:"itemDigest"`
+	ID            string `json:"id"`
+	First         uint64 `json:"first"`
+	Next          uint64 `json:"next"`
+	Pending       uint64 `json:"pending"`
+	Dispatched    int    `json:"dispatched"`
+	Items         uint64 `json:"items"`
+	Decodable     bool   `json:"decodable"`
+	Digest        string `json:"digest"`
+	ItemDigest    string `json:"itemDigest"`
+	Uninitialized bool   `json:"uninitialized,omitempty"`
 }
 
 func readQueue(dir, id string) (result report, err error) {
@@ -175,6 +176,15 @@ func readQueue(dir, id string) (result report, err error) {
 		b := tx.Bucket([]byte("default"))
 		if b == nil {
 			return invalid
+		}
+		// The pinned extension creates the bucket before the first offer. An
+		// empty bucket is an observation only. The independent journal must
+		// still prove the queue has never held work in this volume lineage.
+		if key, _ := b.Cursor().First(); key == nil && b.Sequence() == 0 {
+			result = report{ID: id, Uninitialized: true,
+				Digest:     fmt.Sprintf("%x", sha256.Sum256(nil)),
+				ItemDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(id+"\x00")))}
+			return nil
 		}
 		meta, err := parseMetadata(b.Get([]byte("qmv0")))
 		if err != nil {
@@ -231,8 +241,9 @@ func readQueue(dir, id string) (result report, err error) {
 			items != meta.items || size != meta.size {
 			return invalid
 		}
-		result = report{id, meta.read, meta.write, meta.write - meta.read,
-			len(meta.dispatched), items, true, hex.EncodeToString(hash.Sum(nil)), hex.EncodeToString(identities.Sum(nil))}
+		result = report{ID: id, First: meta.read, Next: meta.write, Pending: meta.write - meta.read,
+			Dispatched: len(meta.dispatched), Items: items, Decodable: true,
+			Digest: hex.EncodeToString(hash.Sum(nil)), ItemDigest: hex.EncodeToString(identities.Sum(nil))}
 		return nil
 	})
 	return result, err
