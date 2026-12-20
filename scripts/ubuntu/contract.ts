@@ -177,6 +177,7 @@ export type Recovery = {
   expiresAt: number;
   bootId?: string;
   inspectionVolumeId?: string;
+  drainedRoutes?: readonly ('a' | 'b')[];
   replayVolumeId?: string;
   inspectionDigest?: string;
   startId?: string;
@@ -335,6 +336,7 @@ export type ReaderEvidence = {
     decodable: boolean;
     digest: string;
     itemDigest: string;
+    uninitialized?: true | undefined;
   }[];
 };
 export type HostInspection = {

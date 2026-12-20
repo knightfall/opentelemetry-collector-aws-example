@@ -85,6 +85,7 @@ const reader = z.strictObject({
         decodable: z.boolean(),
         digest,
         itemDigest: digest,
+        uninitialized: z.literal(true).optional(),
       }),
     )
     .max(9)

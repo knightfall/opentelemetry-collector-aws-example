@@ -134,7 +134,14 @@ export async function reserve(
   return plan;
 }
 
-async function proofFor(db: Store, ref: WorkRef, resource: string, prior: Lock, now: number) {
+export async function proofFor(
+  db: Store,
+  ref: WorkRef,
+  resource: string,
+  prior: Lock,
+  now: number,
+) {
+  requireEvidence(prior.owner && prior.expiresAt && prior.expiresAt <= now, 'LEASE_BUSY');
   const proof = await required<FenceProof>(
     db,
     deployment(ref.deploymentId, 'FENCE#' + resource + '#' + prior.generation),

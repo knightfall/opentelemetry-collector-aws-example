@@ -137,15 +137,23 @@ export async function retireAlarms(
   api: AlarmApi,
   row: Present<WalRecord>,
   now: number,
+  detached?: () => Promise<boolean>,
 ) {
   const previous = await db.get<Binding>(bindingKey(s, row.value));
   const old = previous.value;
   if (!old || old.retiredAt) return;
   requireEvidence(
     !row.value.mount &&
-      row.value.unmountedAt &&
+      (row.value.unmountedAt ||
+        (detached &&
+          row.value.snapshotId &&
+          'writerFence' in row.value &&
+          row.value.writerFence === 'COMPUTE_STOPPED' &&
+          'preservationId' in row.value &&
+          row.value.preservationId)) &&
       old.volumeId === row.value.volumeId &&
       old.generation === row.value.mappingGeneration &&
+      (!detached || (await detached())) &&
       (await db.get(row.key)).stamp === row.stamp,
     'UNRESOLVED_ATTACHMENT',
   );

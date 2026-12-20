@@ -39,6 +39,7 @@ import type { Run } from './runtime.js';
 import { walKey } from './shutdown.js';
 import { inspect } from './ssm.js';
 import { check, put, remove, required, type Change } from './store.js';
+import { verifiedWriterExit } from './writer-exit.js';
 
 export type RecoveryInput = Extract<
   WorkflowInput,
@@ -224,62 +225,11 @@ async function computeStopped(
   );
   return [];
 }
-// EXIT and STOP are written on opposite sides of the actual process exit.
-// Check both when the slot has already been retired but settlement was interrupted.
 async function verifiedExit(w: Run, s: WalRecord, p: StartPermit, now: number) {
-  const [stop, exit] = await Promise.all([
-    required<{
-      phase: string;
-      unit: string;
-      startId: string;
-      bootId: string;
-      operationId: string;
-      invocationId: string;
-      revision: string;
-      queueGeneration: number;
-      volumeId: string;
-      at: number;
-      gateDigest: string;
-    }>(w.db, deployment(w.s.id, 'STOP#' + s.owner + '#' + p.startId)),
-    required<{
-      operationId: string;
-      startId: string;
-      gateDigest: string;
-      digest: string;
-      at: number;
-    }>(w.db, deployment(w.s.id, 'EXIT#' + s.owner + '#' + p.startId)),
-  ]);
-  const a = stop.value,
-    b = exit.value;
-  requireEvidence(
-    p.state === 'STOPPED' &&
-      p.invocationId &&
-      p.processStart &&
-      a.phase === 'STOP_ALLOWED' &&
-      a.unit === 'collector' &&
-      a.bootId === p.bootId &&
-      a.invocationId === p.invocationId &&
-      a.revision === p.revision &&
-      a.volumeId === s.volumeId &&
-      a.queueGeneration === s.queueGeneration &&
-      a.startId === p.startId &&
-      b.startId === p.startId &&
-      a.operationId &&
-      b.operationId === a.operationId &&
-      hex(b.digest) &&
-      hex(a.gateDigest) &&
-      a.gateDigest === b.gateDigest &&
-      s.attachedAt <= a.at &&
-      a.at <= b.at &&
-      b.at <= now &&
-      (s.disposition === 'OPEN' ||
-        (s.protectedBy === b.operationId &&
-          s.gateDigest === b.gateDigest &&
-          s.lastDispositionAt &&
-          b.at <= s.lastDispositionAt)),
-    'EXIT_UNKNOWN',
-  );
-  return [check(stop), check(exit), ...(await closedSlots(w, s.owner))];
+  return [
+    ...(await verifiedWriterExit(w.db, w.s.id, s, p, now)),
+    ...(await closedSlots(w, s.owner)),
+  ];
 }
 async function closeCrashSlots(w: Run, s: WalRecord, writer: StartPermit) {
   const changes: Change[] = [];

@@ -385,6 +385,17 @@ export async function settleDisk(
     requireEvidence(x.bootId === p.bootId && x.collector.state === 'STOPPED', 'EXIT_UNVERIFIED');
     const pending = await w.db.get<Rollout>(pendingKey(w.s.id));
     approvedParks(p, pending.value, result.parked);
+    const drainedRoutes = { ...wal.value.drainedRoutes };
+    if (!terminating && !result.parked.length) {
+      for (const route of p.routes) {
+        if (route !== 'main')
+          drainedRoutes[route] = {
+            startId: p.startId,
+            operationId: interval.operationId,
+            digest: interval.digest,
+          };
+      }
+    }
     return [
       check(pending),
       put(audit, interval),
@@ -392,6 +403,7 @@ export async function settleDisk(
         ...wal.value,
         ...result,
         lastDispositionAt: now,
+        ...(Object.keys(drainedRoutes).length ? { drainedRoutes } : {}),
         journalDigest: interval.digest,
         gateDigest: gate.gateDigest,
         ...(terminating || result.parked.length ? { protectedBy: w.ref.operationId } : {}),

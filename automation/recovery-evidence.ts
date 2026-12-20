@@ -146,8 +146,12 @@ export function verifyInventory(
   roles: readonly Destination[],
   baseline: Interval['queues'],
   approved: Destination[],
+  drained: Interval['queues'] = [],
 ) {
-  const expected = roles.flatMap((route) => signals.map((signal) => queueId(route, signal))).sort();
+  const inactive = [...new Set(drained.map((q) => q.route))];
+  const expected = [...roles, ...inactive]
+    .flatMap((route) => signals.map((signal) => queueId(route, signal)))
+    .sort();
   const rows = reader?.queues;
   requireEvidence(
     reader?.status === 'EXITED' &&
@@ -160,7 +164,10 @@ export function verifyInventory(
       rows &&
       rows.length > 0 &&
       rows.length === expected.length &&
-      baseline.length === expected.length &&
+      baseline.length === roles.length * signals.length &&
+      baseline.every((q) => roles.includes(q.route)) &&
+      drained.length === inactive.length * signals.length &&
+      drained.every((q) => q.route !== 'main' && q.pending === '0') &&
       reader.inventoryDigest &&
       new Set(expected).size === expected.length &&
       approved.every((route) => roles.includes(route)),
@@ -169,7 +176,7 @@ export function verifyInventory(
   // The wire digest uses the Go reader's ordered output, including zero-valued fields.
   // Reconstruct it explicitly because DynamoDB maps do not preserve key order.
   const ordered = rows.map(
-    ({ id, first, next, pending, dispatched, items, decodable, digest, itemDigest }) => ({
+    ({
       id,
       first,
       next,
@@ -179,16 +186,32 @@ export function verifyInventory(
       decodable,
       digest,
       itemDigest,
+      uninitialized,
+    }) => ({
+      id,
+      first,
+      next,
+      pending,
+      dispatched,
+      items,
+      decodable,
+      digest,
+      itemDigest,
+      ...(uninitialized === true ? { uninitialized } : {}),
     }),
   );
   requireEvidence(hash(JSON.stringify(ordered)) === reader.inventoryDigest, 'READER_DIGEST');
+  const evidence = new Map([...baseline, ...drained].map((q) => [queueId(q.route, q.signal), q]));
   const entries = ordered.map((row, index) => {
     const { id, first, next, pending, dispatched, items, decodable, digest, itemDigest } = row;
-    const q = baseline.find((x) => queueId(x.route, x.signal) === id);
+    const q = evidence.get(id);
     requireEvidence(
       id === expected[index] &&
         q &&
-        decodable === true &&
+        (!q.neverWritten || (first === 0 && q.admitted === '0')) &&
+        (row.uninitialized
+          ? decodable === false && q.neverWritten === true && items === 0 && digest === hash('')
+          : decodable === true) &&
         /^[a-f0-9]{64}$/.test(digest) &&
         /^[a-f0-9]{64}$/.test(itemDigest) &&
         itemDigest === q.itemDigest &&
