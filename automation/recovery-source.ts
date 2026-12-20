@@ -18,6 +18,7 @@ import { drainKey, type DrainReceipt } from './drainCollector.js';
 import { enrollKey, type Enrollment } from './enrollment.js';
 import { gate } from './fences.js';
 import type { WalRecord } from './growth.js';
+import { preservedGrowth } from './growth-queue.js';
 import { hookKey, type Hook } from './hooks.js';
 import { preserveId } from './monitor-wal.js';
 import { approval } from './monitor-recovery.js';
@@ -25,6 +26,7 @@ import { recoveryApprovalKey, type RecoveryApproval } from './recovery-approval.
 import { sealedHost } from './recovery-evidence.js';
 import {
   detachOriginal,
+  interruptedChangeAt,
   performanceFor,
   preserve,
   protection,
@@ -394,7 +396,7 @@ export async function prepareSource(
     requireEvidence(x.mount === null, 'MOUNT_PRESENT');
   }
   await w.lock('WAL#' + i.volumeId, 'retain-source');
-  const proposed = await w.read('source-inventory', async () => {
+  const proposed = await w.read('source-inventory', async (now) => {
     const s = (await required<Source>(w.db, walKey(w.s.id, i.volumeId))).value;
     requireEvidence(
       s.volumeId === i.volumeId &&
@@ -406,7 +408,11 @@ export async function prepareSource(
         s.mappingGeneration > 0 &&
         s.queueGeneration > 0 &&
         instanceId.safeParse(s.owner).success &&
-        (!s.growth || s.growth.phase === 'COMPLETED') &&
+        (!s.growth ||
+          s.growth.phase === 'COMPLETED' ||
+          preservation ||
+          i.kind === 'preserve' ||
+          (i.kind === 'recover' && s.snapshotId && s.preservedChangeAt)) &&
         (i.kind === 'recover'
           ? review && review.revision === s.revision && review.startId === s.startId
           : s.owner === i.instanceId),
@@ -443,6 +449,10 @@ export async function prepareSource(
       inventoryOf(w.db, w.s),
     ]);
     const measured = verifySourceVolume(w, s, v);
+    const change =
+      s.growth && s.growth.phase !== 'COMPLETED'
+        ? await interruptedChangeAt(w, s, measured.size, now)
+        : undefined;
     requireEvidence(
       inventory.buffer.durability === 'ebs' &&
         inventory.buffer.maxWalGiB === Number(env('MAX_WAL_GIB')) &&
@@ -463,6 +473,7 @@ export async function prepareSource(
     const source: Source = {
       ...s,
       sourceSize: measured.size,
+      ...(change !== undefined ? { preservedChangeAt: change } : {}),
       keyArn: env('WAL_KEY_ARN'),
       performance: performanceFor(inventory.buffer, v),
       preservationId: s.preservationId ?? w.ref.operationId,
@@ -510,6 +521,8 @@ export async function prepareSource(
     );
     const changes: Change[] = [];
     if (review) changes.push(check(await authorization(w, now, review), now + 60));
+    if (s.preservedChangeAt && !s.snapshotId)
+      changes.push(...(await preservedGrowth(w, before, false)));
     if (crash || preservation) w.lease('HOST#' + s.owner);
     if (crash && (s.lastRecovery || before.preservationDigest)) {
       requireEvidence(

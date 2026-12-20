@@ -21,6 +21,12 @@ For a detached disk whose slot was retired, match the separate `STOP` authorizat
 
 After `PRESERVED`, keep the original and locked image. Replay requires a separate review, a new operation ID and a fresh approval without `preserveOnly`. Match the original evidence digest again. An ambiguous prior snapshot request requires incident reconciliation before any further mutation.
 
+### Lost host during a resize
+
+Keep the outstanding growth intent, including its original phase. Verify the mapping, volume, prior and target sizes, start time and EC2 status against that intent. The device must be at the exact target and the modification must be optimizing or completed. Check this again before snapshot creation. A live or conflicting maintenance owner blocks the claim. Retire a matching failed reservation only when the locked snapshot is recorded. Preserve the observed modification time with that image so later recovery does not depend on EC2 history retention.
+
+Neither preservation nor replay repeats the resize. On each disposable copy, compare the reported device size and XFS block count with the known old and target capacities. A previously confirmed extension must match its measured geometry. Block an unexplained intermediate size, a changed mount or missing geometry. Never grow or repair the original to make the check pass.
+
 ## Prepare a recovery review
 
 1. Freeze unrelated changes. Assign the incident owner, storage custodian and disposal approver. Use the [read-only inspection procedure](operations.md#inspect-an-approved-incident) to match the account, Region, deployment, source `WAL#<volumeId>`, historical `START#<instanceId>#<startId>`, queue generation, original release and prior operations. Resolve competing claims, unknown commands, unaccounted attempts and unexplained gaps first.

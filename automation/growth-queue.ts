@@ -78,6 +78,39 @@ export async function dequeue(w: Run, wal: WalRecord) {
   requireEvidence(slot.value.growthOperationId === w.ref.operationId, 'GROWTH_FENCED');
   return [remove(slot)];
 }
+
+// A lost host cannot measure XFS on the original disk. Only the source
+// custodian can retire this reservation, atomically with snapshot protection.
+export async function preservedGrowth(w: Run, wal: WalRecord, sealed: boolean) {
+  const slot = await w.db.get<Queue>(growthKey(w.s.id, wal.volumeId));
+  const q = slot.value;
+  if (!q) return [check(slot)];
+  requireEvidence(
+    wal.growth &&
+      q.growthOperationId === wal.growth.operationId &&
+      q.instanceId === wal.owner &&
+      q.volumeId === wal.volumeId &&
+      q.mappingGeneration === wal.mappingGeneration &&
+      q.startId === wal.startId,
+    'GROWTH_SOURCE_CHANGED',
+  );
+  const owner = await required<OperationRow>(
+    w.db,
+    operationKey({ deploymentId: w.s.id, operationId: q.growthOperationId }),
+  );
+  const o = owner.value;
+  requireEvidence(
+    o.operationId === q.growthOperationId &&
+      o.deploymentId === w.s.id &&
+      (o.phase === 'BLOCKED' || o.phase === 'FAILED') &&
+      o.request.kind === 'grow' &&
+      o.request.volumeId === wal.volumeId &&
+      o.request.instanceId === wal.owner &&
+      o.request.mappingGeneration === wal.mappingGeneration,
+    'ACTIVE_GROWTH',
+  );
+  return [check(owner), sealed ? remove(slot) : check(slot)];
+}
 export async function yieldToGrowth(w: Run) {
   if (w.s.mode !== 'ebs') return;
   for (let i = 0; i < 60; i++) {

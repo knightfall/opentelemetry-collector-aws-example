@@ -14,6 +14,7 @@ import {
 } from '../scripts/ubuntu/contract.js';
 import { hash, requireEvidence } from './contracts.js';
 import { sameProcess } from './drain.js';
+import { GiB, type GrowthIntent } from './growth.js';
 import type { Interval } from './readJournal.js';
 
 export function sealedHost(x: HostInspection, bootId: string, now: number) {
@@ -77,10 +78,32 @@ export function verifyRecoveryMount(
       receipt.device === actual.device &&
       receipt.majorMinor === actual.majorMinor &&
       receipt.mountId === actual.mountId &&
-      receipt.deviceBytes === actual.deviceBytes,
+      receipt.deviceBytes === actual.deviceBytes &&
+      receipt.filesystemBytes === actual.filesystemBytes,
     'MOUNT_REPLACED',
   );
   return actual;
+}
+
+export function verifyCopyGeometry(
+  mount: Pick<MountReceipt, 'deviceBytes' | 'filesystemBytes'>,
+  size: number,
+  growth?: GrowthIntent,
+) {
+  requireEvidence(mount.deviceBytes === size * GiB, 'WRONG_GEOMETRY');
+  if (!growth || growth.phase === 'COMPLETED') return;
+  const fs = mount.filesystemBytes;
+  requireEvidence(
+    fs &&
+      Number.isSafeInteger(fs) &&
+      fs >= growth.originalBytes &&
+      fs <= growth.target * GiB &&
+      size >= growth.target &&
+      (growth.phase === 'EXTENDED'
+        ? fs === growth.geometryBytes
+        : fs <= growth.size * GiB || fs >= growth.target * GiB * 0.95),
+    'UNVERIFIED_XFS_GEOMETRY',
+  );
 }
 
 export function bindDestinations(
