@@ -1,8 +1,15 @@
 import { promiseCommands } from '../fixtures/commands.js';
 import { LocalDurableTestRunner } from '@aws/durable-execution-sdk-js-testing';
 import { AutoScalingClient } from '@aws-sdk/client-auto-scaling';
+import {
+  CloudWatchClient,
+  DescribeAlarmsCommand,
+  GetMetricDataCommand,
+} from '@aws-sdk/client-cloudwatch';
 import { SSMClient, PutParameterCommand } from '@aws-sdk/client-ssm';
 import { beforeAll, afterAll, afterEach, expect, it, vi } from 'vitest';
+import { coverageRequest } from '../../automation/readJournal.js';
+import * as aws from '../../automation/aws.js';
 import * as admission from '../../automation/admission.js';
 import * as eligibility from '../../automation/qualification.js';
 import * as scaling from '../../automation/fleet-state.js';
@@ -24,7 +31,7 @@ import {
   type Role,
   type DeploymentRequest,
 } from '../../automation/contracts.js';
-import { Run, execute } from '../../automation/runtime.js';
+import { Run, execute, type Flow } from '../../automation/runtime.js';
 import { renew } from '../../automation/leases.js';
 import { put } from '../../automation/store.js';
 import { createChild } from '../../automation/dispatch.js';
@@ -77,6 +84,8 @@ const ref = (revision: string) => ({
   sha256: 'a'.repeat(64),
 });
 type Fault =
+  | 'disable-a'
+  | 'disable-b'
   | 'noop'
   | 'incomplete'
   | 'busy'
@@ -112,9 +121,11 @@ async function scenario(
   const current = {
     deploymentId: scope.id,
     destinations: { main: 'primary', a: 'tenant-a', b: 'tenant-b' },
+    credentialRefs: { main: 'primary-ref', a: 'a-ref', b: 'b-ref', listener: 'cert-ref' },
+    credentialVersions: { main: 'v1', a: 1, b: 'v1', listener: 'v1' },
     candidate: ref('r0041'),
     durability: mode,
-    eligible: ['main', 'a'],
+    eligible: fault?.startsWith('disable-') ? ['main', 'a', 'b'] : ['main', 'a'],
     compatibility: 'build',
     templates: Object.fromEntries(roles.map((role) => [role, original])),
     strategy: 'ssm',
@@ -125,7 +136,12 @@ async function scenario(
     candidate: ref('r0042'),
     approvalExpiresAt: t.now() + (fault === 'expired' ? 660 : 360000),
     strategy,
-    eligible: fault === 'reverse-before-ingress' ? ['main'] : ['main', 'b'],
+    eligible:
+      fault === 'reverse-before-ingress'
+        ? ['main']
+        : fault === 'disable-b'
+          ? ['main', 'a']
+          : ['main', 'b'],
     ...(!bootstrap ? { rollbackRevision: 'r0041' } : {}),
     ...(bootstrap && mode === 'msk'
       ? { initialMsk: { key: 'approvals/offsets/seed', versionId: 'seed', sha256: 'b'.repeat(64) } }
@@ -298,6 +314,8 @@ async function scenario(
           allowed: ['main'],
           ingress: ['main', 'a'],
         });
+        expect(pending.joining).toBeUndefined();
+      } else if (fault?.startsWith('disable-')) {
         expect(pending.joining).toBeUndefined();
       } else if (role === 'egress') {
         expect(pending.joining).toEqual({
@@ -487,6 +505,7 @@ async function nested(
     import('../../automation/contracts.js').WorkflowInput,
     { kind: 'update' | 'refresh' }
   >,
+  flow?: Flow,
 ) {
   const name = input.kind === 'refresh' ? 'refreshCollectors' : 'updateCollectors';
   const target = await w.read('schedule-test-child', (now) =>
@@ -509,7 +528,7 @@ async function nested(
       target.ref,
       name,
       id,
-      name === 'updateCollectors' ? update : refresh,
+      flow ?? (name === 'updateCollectors' ? update : refresh),
     );
     if (result.status !== 'SUCCEEDED') throw new Blocked(result.reasonCode ?? 'CHILD_BLOCKED');
     return result;
@@ -859,4 +878,601 @@ it.each(['success', 'canary', 'terminal-alarm', 'lost-drain'] as const)(
     }
   },
   30000,
+);
+
+import { initialHook, hookKey } from '../../automation/hooks.js';
+it.each(['staggered', 'hook', 'template', 'graph', 'attempt', 'zone', 'state', 'expired'] as const)(
+  'resamples a launch while the ASG view catches up with registration (%s)',
+  async (fault) => {
+    const members = view('ingress', 2).members.slice(0, 2);
+    const plan: starts.StartPlan = {
+      revision: 'r0042',
+      routes: ['main'],
+      graphDigest: 'graph',
+      schema: 'schema',
+    };
+    const approvals: string[] = [];
+    vi.spyOn(health, 'releaseHealth').mockResolvedValue();
+    vi.spyOn(grants, 'approveHost').mockImplementation(async (_w, binding) => {
+      approvals.push(binding.id);
+    });
+    const t = await harness(
+      'deployConfiguration',
+      {
+        kind: 'deploy',
+        request: {
+          deploymentId: example.id,
+          operationId: 'launch-test',
+          strategy: 'ssm',
+          expectedRevision: 'r0041',
+          revision: 'r0042',
+          schemaVersion: 1,
+        },
+      },
+      async (w) => {
+        const first = members[0]!,
+          second = members[1]!;
+        const since = w.at - 10;
+        await verify.grantLaunch(
+          w,
+          { ...first, state: 'Pending:Wait' },
+          'ingress',
+          plan,
+          since,
+          true,
+        );
+        const result = await verify.grantLaunch(
+          w,
+          { ...second, state: fault === 'state' ? 'Pending:Proceed' : 'Pending' },
+          'ingress',
+          plan,
+          since,
+          true,
+        );
+        if (result !== 'waiting' || approvals.length !== 1) throw new Blocked('EARLY_GRANT');
+        await verify.grantLaunch(
+          w,
+          { ...second, state: 'Pending:Wait' },
+          'ingress',
+          plan,
+          since,
+          true,
+        );
+        return w.success('RESAMPLED');
+      },
+    );
+    for (const [i, m] of members.entries()) {
+      const selector = {
+        deploymentId: example.id,
+        role: 'ingress' as const,
+        instanceId: m.id,
+        transition: 'launch' as const,
+      };
+      const hook = initialHook(selector, 'worker-' + i, t.now() - 5);
+      await t.db.seed(hookKey(selector), {
+        ...hook,
+        ...(i && fault === 'hook' ? { instanceId: 'other' } : {}),
+      });
+      await t.seed('ENROLL#' + m.id, {
+        instanceId: m.id,
+        templateId: m.template,
+        templateVersion: i && fault === 'template' ? 1 : 2,
+        az: i && fault === 'zone' ? 'unknown' : m.zone,
+        graphDigest: i && fault === 'graph' ? 'other' : plan.graphDigest,
+        bootId: 'boot-' + i,
+        operationId: i && fault === 'attempt' ? 'stale' : hook.attemptId,
+        revision: plan.revision,
+        phase: 'PREPARED',
+        role: 'ebs-ingress',
+        units: ['collector'],
+        routeGeneration: 7,
+        expiresAt: t.now() + (i && fault === 'expired' ? 30 : 300),
+      });
+    }
+    const outcome = await t.invoke();
+    if (fault === 'staggered') {
+      expect(outcome).toMatchObject({ status: 'SUCCEEDED', phase: 'RESAMPLED' });
+      expect(approvals).toEqual(members.map((m) => m.id));
+    } else {
+      expect(outcome).toMatchObject({ status: 'BLOCKED', reasonCode: 'LAUNCH_NOT_APPROVED' });
+      expect(approvals).toEqual([members[0]!.id]);
+    }
+  },
+);
+
+it.each(['ssm', 'instance-refresh'] as const)(
+  'disarms the unused ingress override and returns egress after an inter-fleet alarm (%s)',
+  async (strategy) => {
+    const t = await scenario(strategy, 'msk');
+    let alarm = false;
+    if (strategy === 'ssm') {
+      const original = vi.mocked(surge.arrangeCapacity).getMockImplementation()!;
+      vi.mocked(surge.arrangeCapacity).mockImplementation(
+        async (w, f, plan, revision, count, reverse) => {
+          if (f.role !== 'ingress') return original(w, f, plan, revision, count, reverse);
+          const spares = f.members.map((m, i) => ({
+            ...m,
+            id: 'i-' + String(i + 7).padStart(17, '0'),
+          }));
+          const view = {
+            ...f,
+            suspended: ['AZRebalance'],
+            members: [...f.members, ...spares],
+            desired: 6,
+          };
+          t.latest.set('ingress', view);
+          await surge.saveReservation(w, {
+            base: f,
+            previous: plan.revision,
+            revision,
+            spares,
+            activities: ['a', 'b', 'c'],
+            capacity: 6,
+            reservedAt: t.now(),
+            suspendedByUs: true,
+          });
+          return view;
+        },
+      );
+      const invoke = vi.mocked(Run.prototype.child).getMockImplementation()!;
+      vi.mocked(Run.prototype.child).mockImplementation(async function (
+        this: Run,
+        id,
+        name,
+        input,
+        seconds,
+      ) {
+        if (input.kind === 'update' && input.role === 'ingress' && input.rollback) {
+          const row = await scaling.reservation(this, 'ingress', true);
+          expect(row.changed).toEqual([]);
+          t.latest.set('ingress', row.base);
+        }
+        return invoke.call(this, id, name, input, seconds);
+      });
+    }
+    vi.mocked(health.releaseHealth).mockImplementation(async (w) => {
+      const p = (
+        await w.db.get<{ role?: Role; phase: string; overrideEnabled?: boolean }>(key('PENDING'))
+      ).value;
+      if (
+        !alarm &&
+        p?.role === 'ingress' &&
+        p.overrideEnabled &&
+        ['UPDATING', 'REFRESHING'].includes(p.phase)
+      ) {
+        alarm = true;
+        throw new Blocked('RELEASE_ALARM');
+      }
+    });
+    const result = await t.invoke();
+    expect(alarm).toBe(true);
+    expect(result).toMatchObject({
+      status: 'FAILED',
+      phase: 'ROLLED_BACK',
+      observedRevision: 'r0041',
+    });
+    expect(t.records.some((r) => r.includes('-ingress-r0042-'))).toBe(false);
+    expect(t.records.filter((r) => r.includes('Collectors-egress-r'))).toEqual([
+      expect.stringContaining('-egress-r0042-01-maina-mainb'),
+      expect.stringContaining('-egress-r0041-10-mainb-maina'),
+    ]);
+    expect((await t.db.get(key('PENDING'))).value).toBeUndefined();
+    expect((await t.db.get(key('ROUTES'))).value).toEqual({
+      ingress: ['main', 'a'],
+      allowed: ['main', 'a'],
+      phase: 'OPEN',
+      routeGeneration: 9,
+    });
+    expect(t.latest.get('ingress')).toEqual(view('ingress', 1));
+    expect(t.latest.get('egress')).toEqual(view('egress', 1));
+    expect(t.writes()).toBe(0);
+  },
+);
+
+it.each(['grant', 'effect'] as const)(
+  'does not reverse an armed ingress generation with an unsettled %s',
+  async (fault) => {
+    const t = await scenario('instance-refresh', 'msk');
+    vi.mocked(health.releaseHealth).mockImplementation(async (w) => {
+      const p = (await w.db.get<{ role?: Role; phase: string }>(key('PENDING'))).value;
+      if (p?.role !== 'ingress' || p.phase !== 'REFRESHING') return;
+      if (fault === 'grant') await t.seed('PENDING', { ...p, granted: ['other'] });
+      else
+        await t.seed('LOCK#ROLLOUT', {
+          ...(await w.db.get<object>(key('LOCK#ROLLOUT'))).value,
+          outstanding: ['unverified'],
+        });
+      throw new Blocked('RELEASE_ALARM');
+    });
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+    expect(t.records.some((r) => r.includes('Collectors-egress-r0041-'))).toBe(false);
+    expect(t.writes()).toBe(0);
+    expect((await t.db.get(key('PENDING'))).value).toMatchObject({ grantsState: 'BLOCKED' });
+  },
+);
+
+type Incident =
+  | 'retry'
+  | 'pressure'
+  | 'also-main'
+  | 'other-route'
+  | 'unattributed'
+  | 'unrelated'
+  | 'telemetry-gap'
+  | 'missing'
+  | 'wrong-window'
+  | 'pressure-on-peer'
+  | 'full'
+  | 'retention'
+  | 'alarm-drift';
+function alarmService(
+  t: Awaited<ReturnType<typeof scenario>>,
+  destination: 'a' | 'b',
+  incident: Incident,
+  candidateOnly = false,
+) {
+  const topic = 'arn:aws:sns:' + t.s.region + ':' + t.s.account + ':example';
+  vi.stubEnv('ALARM_TOPIC_ARN', topic);
+  vi.mocked(health.releaseHealth).mockRestore();
+  // Exercise the actual inherited lease and child authorization. Only the
+  // physical host transition is simulated by the scenario's fleet double.
+  const switchHosts = vi.mocked(Run.prototype.child).getMockImplementation()!;
+  vi.mocked(Run.prototype.child).mockImplementation(async function (
+    this: Run,
+    id,
+    name,
+    input,
+    seconds,
+  ) {
+    if (input.kind !== 'refresh' && input.kind !== 'update') throw new Blocked('WRONG_CHILD');
+    return nested(this, id, input, async (child) => {
+      await health.releaseHealth(child);
+      return switchHosts.call(this, id, name, input, seconds);
+    });
+  });
+  const pressure = ['pressure', 'pressure-on-peer', 'full'].includes(incident);
+  const fault = incident === 'other-route' ? (destination === 'a' ? 'b' : 'a') : destination;
+  return promiseCommands(CloudWatchClient.prototype).mockImplementation(async (cmd) => {
+    if (cmd instanceof DescribeAlarmsCommand) {
+      const failing = !candidateOnly || t.records.some((r) => r.startsWith('check-final-'));
+      return {
+        MetricAlarms: cmd.input.AlarmNames!.map((name) => {
+          const retry = name.endsWith('-DeliveryRetry');
+          const queue = name.endsWith('-Queues85');
+          const active =
+            (retry && !pressure) ||
+            (queue && pressure) ||
+            (incident === 'unrelated' && name.endsWith('-HookIncidents'));
+          return {
+            AlarmName: name,
+            AlarmArn: 'arn:aws:cloudwatch:' + t.s.region + ':' + t.s.account + ':alarm:' + name,
+            StateValue: failing && active ? 'ALARM' : 'OK',
+            ActionsEnabled: true,
+            AlarmActions: [topic],
+            Namespace: 'Otel/Collector',
+            Dimensions: [{ Name: 'DeploymentId', Value: t.s.id }],
+            MetricName: retry ? 'RetryableDeliveryErrors' : 'QueueUtilizationPercent',
+            Statistic: retry ? 'Sum' : 'Maximum',
+            Threshold: incident === 'alarm-drift' ? 42 : retry ? 1 : 85,
+            Period: 60,
+            EvaluationPeriods: retry ? 3 : 1,
+            DatapointsToAlarm: retry ? 3 : 1,
+            TreatMissingData: 'notBreaching',
+            ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+          };
+        }),
+      };
+    }
+    if (!(cmd instanceof GetMetricDataCommand)) throw new Error('unexpected monitoring request');
+    const end = cmd.input.EndTime!.getTime();
+    expect(end % 60000).toBe(0);
+    expect(cmd.input.StartTime!.getTime()).toBe(end - 180000);
+    return {
+      MetricDataResults: cmd.input.MetricDataQueries!.map(({ Id, MetricStat }) => {
+        const metric = MetricStat!.Metric!;
+        const name = metric.MetricName!;
+        const labels = Object.fromEntries(metric.Dimensions!.map((d) => [d.Name, d.Value]));
+        const route = labels.Destination;
+        expect(metric.Namespace).toBe('Otel/Collector');
+        expect(labels.DeploymentId).toBe(t.s.id);
+        if (route) expect(labels.Role).toBe(t.s.mode === 'ebs' ? 'ebs-ingress' : 'msk-egress');
+        let value = 0;
+        if (name === 'RetryableDeliveryErrors' && !pressure)
+          value = !route ? (incident === 'unattributed' ? 7 : 6) : route === fault ? 6 : 0;
+        if (name === 'QueueUtilizationPercent')
+          value = pressure && (!route || route === fault) ? (incident === 'full' ? 100 : 91) : 3;
+        if (name === 'PressuredQueues' && pressure)
+          value = !route ? (incident === 'pressure-on-peer' ? 2 : 1) : route === fault ? 1 : 0;
+        if (name === 'CriticalDeliveryErrors' && incident === 'also-main') value = 1;
+        if (name === 'BrokerRetentionUnknown' && incident === 'retention') value = 1;
+        if (name === 'ObservabilityGaps' && incident === 'telemetry-gap') value = 1;
+        return {
+          Id,
+          StatusCode: incident === 'missing' && route === 'main' ? 'PartialData' : 'Complete',
+          Timestamps: [1, 2, incident === 'wrong-window' ? 4 : 3].map(
+            (n) => new Date(end - n * 60000),
+          ),
+          Values: [value, value, value],
+        };
+      }),
+    };
+  });
+}
+
+for (const strategy of ['ssm', 'instance-refresh'] as const) {
+  for (const mode of ['ebs', 'msk'] as const) {
+    it.each(['a', 'b'] as const)(
+      'allows only the failing route %s to retire via ' + strategy + ' in ' + mode,
+      async (route) => {
+        const t = await scenario(strategy, mode, route === 'a' ? 'disable-a' : 'disable-b');
+        alarmService(t, route, 'retry');
+        expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'PUBLISHED' });
+        expect(t.writes()).toBe(1);
+        expect((await t.db.get(key('PENDING'))).value).toBeUndefined();
+        const allowed = ['main', route === 'a' ? 'b' : 'a'];
+        if (mode === 'msk') {
+          const first = t.records.find((r) => r.startsWith('progress-'));
+          expect(first).toBe('progress-' + allowed.join(''));
+          expect(t.records).toContain('positions-6-' + route);
+        }
+        expect((await t.db.get(key('ROUTES'))).value).toMatchObject({ allowed, ingress: allowed });
+      },
+    );
+    it(
+      'restores only the recorded predecessor for a persistent candidate-only alert via ' +
+        strategy +
+        ' in ' +
+        mode,
+      async () => {
+        const t = await scenario(strategy, mode);
+        alarmService(t, 'b', 'retry', true);
+        const waits = vi.spyOn(Run.prototype, 'wait').mockResolvedValue();
+        expect(await t.invoke()).toMatchObject({
+          status: 'FAILED',
+          phase: 'ROLLED_BACK',
+          observedRevision: 'r0041',
+        });
+        expect(waits).not.toHaveBeenCalled();
+        expect(t.writes()).toBe(0);
+        expect(t.live()?.release.candidate.revision).toBe('r0041');
+        expect(t.records.some((r) => r.includes('Collectors-ingress-r0041-'))).toBe(true);
+        expect((await t.db.get(key('PENDING'))).value).toBeUndefined();
+        expect((await t.db.get(operation(t.ref, 'RETURN_APPROVAL'))).value).toMatchObject({
+          base: { manifest: ref('r0041'), version: 4 },
+          candidate: ref('r0042'),
+          generation: 1,
+        });
+      },
+    );
+  }
+  it('checks concurrent EBS pressure when disabling with ' + strategy, async () => {
+    const t = await scenario(strategy, 'ebs', 'disable-b');
+    alarmService(t, 'b', 'pressure');
+    expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'PUBLISHED' });
+  });
+}
+
+it.each([
+  'also-main',
+  'other-route',
+  'unattributed',
+  'unrelated',
+  'telemetry-gap',
+  'missing',
+  'wrong-window',
+  'pressure-on-peer',
+  'full',
+  'retention',
+  'alarm-drift',
+] as const)('keeps preflight read-only for %s', async (incident) => {
+  const t = await scenario('ssm', incident === 'retention' ? 'msk' : 'ebs', 'disable-a');
+  alarmService(t, 'a', incident);
+  expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+  expect(t.writes()).toBe(0);
+  expect(t.records.some((r) => r.includes('Collectors-') || r.startsWith('reserve-'))).toBe(false);
+  expect((await t.db.get(key('PENDING'))).value).toBeUndefined();
+  expect((await t.db.get(key('LOCK#ROLLOUT'))).value).toEqual({ generation: 1 });
+});
+
+it.each(['unrelated', 'other-route', 'missing', 'also-main'] as const)(
+  'holds automatic compensation for %s while the candidate is live',
+  async (incident) => {
+    const t = await scenario('instance-refresh', 'msk');
+    alarmService(t, 'b', incident, true);
+    vi.spyOn(Run.prototype, 'wait').mockResolvedValue();
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+    expect(t.records.some((r) => r.includes('Collectors-') && r.includes('-r0041-'))).toBe(false);
+    expect((await t.db.get(key('PENDING'))).value).toMatchObject({ grantsState: 'BLOCKED' });
+    expect(t.writes()).toBe(0);
+  },
+);
+
+it.each([
+  'healthy',
+  'queue-full',
+  'also-main',
+  'coverage-gap',
+  'wrong-writer',
+  'missing-signal',
+  'no-persistence',
+] as const)(
+  'confirms active WAL coverage before authorizing a removal under pressure (%s)',
+  async (fault) => {
+    const real = verify.convergence;
+    const t = await scenario('ssm', 'ebs', 'disable-a');
+    alarmService(t, 'a', 'pressure');
+    const mock = vi.mocked(verify.convergence).getMockImplementation()!;
+    vi.mocked(verify.convergence).mockImplementation((...args) =>
+      args[3] === 'preflight-ingress' ? real(...args) : mock(...args),
+    );
+    vi.spyOn(scaling, 'liveFleet').mockImplementation(async () => t.latest.get('ingress')!);
+    vi.spyOn(listener, 'targets').mockResolvedValue(true);
+    const routes = ['main', 'a', 'b'] as const;
+    const signals = ['traces', 'metrics', 'logs'] as const;
+    const queues = routes.flatMap((destination) =>
+      signals.map((signal) => ({
+        destination,
+        signal,
+        failures: 0,
+        inFlight: destination === 'a' ? 1 : 0,
+        capacityBytes: 100,
+        pendingBytes:
+          destination === 'a'
+            ? fault === 'queue-full'
+              ? 100
+              : 91
+            : destination === 'main' && fault === 'also-main'
+              ? 89
+              : 0,
+      })),
+    );
+    const hosts = new Map<string, HostInspection>();
+    for (const m of t.latest.get('ingress')!.members) {
+      const volumeId = 'vol-' + m.id.slice(2),
+        startId = 'start-' + m.id,
+        bootId = 'boot-' + m.id;
+      const slot = { instanceId: m.id, startId, unit: 'collector', state: 'RUNNING' } as const;
+      const writer = {
+        ...slot,
+        routeGeneration: 5,
+        bootId,
+        revision: 'r0041',
+        routes,
+        graphDigest: 'r0041',
+        volumeId,
+        queueGeneration: 1,
+        filesystemUuid: 'uuid',
+        markerVerdict: 'PASS',
+        schemaDigest: 'schema',
+        invocationId: 'invocation',
+        processStart: '1',
+      };
+      const mount = {
+        volumeId,
+        bootId,
+        filesystemUuid: 'uuid',
+        writable: true,
+        mountId: 1,
+        majorMinor: '259:1',
+        serial: volumeId.slice(4),
+        device: '/dev/nvme1n1',
+        uid: 987,
+        gid: 987,
+        mode: 448,
+        volumeGeneration: 1,
+        freeBytes: 1000,
+      };
+      await t.seed('SLOT#' + m.id + '#collector', slot);
+      await t.seed('START#' + m.id + '#' + startId, writer);
+      await t.seed('ENROLL#' + m.id, {
+        instanceId: m.id,
+        phase: 'REGISTERED',
+        starts: { collector: startId },
+        revision: 'r0041',
+        bootId,
+        role: 'ebs-ingress',
+        az: m.zone,
+        templateId: m.template,
+        templateVersion: m.version,
+      });
+      await t.seed('WAL#' + volumeId, {
+        ...writer,
+        uuid: 'uuid',
+        owner: m.id,
+        mount,
+        disposition: 'OPEN',
+      });
+      hosts.set(m.id, {
+        bootId,
+        sampledAt: t.now(),
+        mount,
+        admission: true,
+        collector: {
+          state: 'RUNNING',
+          ready: true,
+          installedRevision: 'r0041',
+          runningRevision: 'r0041',
+          runningGraphDigest: 'r0041',
+          runningRoutes: routes,
+          invocationId: writer.invocationId,
+          processStart: writer.processStart,
+          startId,
+          slot,
+        },
+        forwarder: { state: 'ABSENT', queuedJob: false, listeners: [], slot: null },
+        drain: { queues, accepted: 10, refused: 0, activeConnections: 3, uptime: 200 },
+      });
+    }
+    vi.spyOn(commands, 'inspect').mockImplementation(async (_w, id) => hosts.get(id)!);
+    const journal = vi.spyOn(aws, 'invokeControl').mockImplementation(async (_s, name, input) => {
+      const query = coverageRequest.parse(input);
+      if (name !== 'readJournal') throw new Error('unexpected query');
+      expect((await t.db.get(key('PENDING'))).value).toBeUndefined();
+      expect(query).toMatchObject({
+        queueGeneration: 1,
+        sourceVolumeId: query.volumeId,
+        startId: 'start-i-' + query.volumeId.slice(4),
+        operationId: t.ref.operationId,
+      });
+      return {
+        ...query,
+        startId: fault === 'wrong-writer' ? 'different' : query.startId,
+        writerFenced: false,
+        complete: true,
+        gaps: 0,
+        permanent: 0,
+        unknown: 0,
+        uncovered: fault === 'coverage-gap' ? 1 : 0,
+        through: '10',
+        digest: 'c'.repeat(64),
+        observedAt: t.now(),
+        queues: queues
+          .slice(fault === 'missing-signal' ? 1 : 0)
+          .map(({ destination, signal, inFlight }) => ({
+            route: destination,
+            signal,
+            dispatchedCalls: fault === 'no-persistence' ? 0 : inFlight,
+            persistedItems: fault === 'no-persistence' ? '0' : String(inFlight),
+            itemDigest: 'd'.repeat(64),
+          })),
+      };
+    });
+    const result = await t.invoke();
+    if (fault === 'healthy') {
+      expect(result, JSON.stringify([result, t.records])).toMatchObject({ phase: 'PUBLISHED' });
+      expect(journal).toHaveBeenCalledTimes(3);
+    } else {
+      expect(result).toMatchObject({ status: 'BLOCKED' });
+      expect(t.records.some((r) => r.startsWith('reserve-'))).toBe(false);
+      expect(t.writes()).toBe(0);
+    }
+    expect((await t.db.get(key('PENDING'))).value).toBeUndefined();
+    expect((await t.db.get(key('LOCK#ROLLOUT'))).value).toEqual({ generation: 1 });
+  },
+);
+
+it.each(['credentials', 'destination', 'unbound-return'] as const)(
+  'cannot combine an active alarm exception with %s drift',
+  async (fault) => {
+    const returning = fault === 'unbound-return';
+    const t = await scenario('ssm', 'ebs', returning ? undefined : 'disable-a');
+    if (returning) {
+      await t.db.seed(operation(t.ref, 'RETURN_APPROVAL'), {
+        base: { manifest: ref('r0041'), version: 4 },
+        candidate: ref('r0042'),
+        generation: 1,
+      });
+    } else {
+      const id = releaseKey(t.s.id, 'r0042');
+      const release = (await t.db.get<admission.Release>(id)).value!;
+      if (fault === 'credentials') release.credentialVersions.b = 'changed';
+      else release.destinations.main = 'changed';
+      await t.db.seed(id, release);
+    }
+    alarmService(t, returning ? 'b' : 'a', 'retry');
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED', reasonCode: 'RELEASE_ALARM' });
+    expect((await t.db.get(key('PENDING'))).value).toBeUndefined();
+    expect(t.records.some((r) => r.startsWith('reserve-'))).toBe(false);
+    expect(t.writes()).toBe(0);
+  },
 );

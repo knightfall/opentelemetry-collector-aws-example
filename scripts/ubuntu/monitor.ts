@@ -246,7 +246,14 @@ type Coverage = {
   paths?: Activity;
 };
 type Measurements = Omit<DrainFacts, 'activeConnections'>;
-type Delta = { critical: number; retryable: number; unauthorized: number; gaps: number };
+type Delta = {
+  critical: number;
+  retryable: number;
+  unauthorized: number;
+  gaps: number;
+  retryA?: number;
+  retryB?: number;
+};
 
 function idlePaths(role: HostRole, routes: readonly Destination[], coverage: Coverage) {
   const list: string[] = [];
@@ -289,7 +296,7 @@ function idlePaths(role: HostRole, routes: readonly Destination[], coverage: Cov
   return list;
 }
 
-type ForwarderRow = { key: string; value: number; outcome?: string };
+type ForwarderRow = { key: string; value: number; outcome?: string; destination?: 'a' | 'b' };
 function forwarderCounters(input: string): ForwarderRow[] {
   const result: ForwarderRow[] = [];
   for (const line of input.split('\n')) {
@@ -300,7 +307,18 @@ function forwarderCounters(input: string): ForwarderRow[] {
     if (!match[1].startsWith('otel_forwarder_requests_total{')) continue;
     const outcome = /,outcome="([a-z_]+)"/.exec(match[1])?.[1];
     requireProof(outcome && Number.isSafeInteger(value), 'FORWARDER_OUTCOME');
-    result.push({ key: match[1], value, outcome });
+    // Only the exact bounded labels emitted by ForwarderMetrics can explain
+    // a route-specific failure. Unrecognized series remain in the total.
+    const destination =
+      /^otel_forwarder_requests_total\{destination="([ab])",signal="(?:logs|traces|metrics)",outcome="retryable",status="(?:408|429|502|503|504)"\}$/.exec(
+        match[1],
+      )?.[1];
+    result.push({
+      key: match[1],
+      value,
+      outcome,
+      ...(destination === 'a' || destination === 'b' ? { destination } : {}),
+    });
   }
   return result;
 }
@@ -315,7 +333,14 @@ export class MetricWindow {
   private lastAt = 0;
   private firstAt = 0;
   private invalid = false;
-  private changes: Delta = { critical: 0, retryable: 0, unauthorized: 0, gaps: 0 };
+  private changes: Required<Delta> = {
+    critical: 0,
+    retryable: 0,
+    unauthorized: 0,
+    gaps: 0,
+    retryA: 0,
+    retryB: 0,
+  };
   constructor(
     readonly generation: string,
     private readonly role: HostRole,
@@ -343,7 +368,7 @@ export class MetricWindow {
   }
   exported(delta: Delta) {
     for (const key of Object.keys(delta) as (keyof Delta)[])
-      this.changes[key] = Math.max(0, this.changes[key] - delta[key]);
+      this.changes[key] = Math.max(0, this.changes[key] - (delta[key] ?? 0));
   }
   sample(
     text: string,
@@ -397,8 +422,11 @@ export class MetricWindow {
         const delta = row.value - prior;
         if (row.outcome === 'authentication') this.changes.unauthorized += delta;
         if (row.outcome) {
-          if (['network', 'retryable'].includes(row.outcome)) this.changes.retryable += delta;
-          else if (row.outcome !== 'accepted') this.changes.critical += delta;
+          if (['network', 'retryable'].includes(row.outcome)) {
+            this.changes.retryable += delta;
+            if (row.destination && this.routes.includes(row.destination))
+              this.changes[row.destination === 'a' ? 'retryA' : 'retryB'] += delta;
+          } else if (row.outcome !== 'accepted') this.changes.critical += delta;
         } else if (
           row.key.startsWith('otelcol_exporter_') ||
           row.key.startsWith('otelcol_receiver_refused_')
