@@ -8,6 +8,7 @@ Use Node.js 24, `npm ci`, the verified Collector binary and the [local component
 
 ```bash
 npm run test:automation -- broker-overlap broker-reconcile partition
+npm run test:unit -- msk-startup
 npm run test:monitoring -- broker
 npm run test:integration -- kafka
 npm run test:resilience -- kafka
@@ -36,6 +37,8 @@ The 2026-12-20 local checks used synthetic data. The expiry probe was repeated s
 | Explicit guard with two successive consumers | Eight invalid inputs and one HTTP 400 remained at 0 across reassignment. The rejected ID reached the sink once. The healthy record and the valid exclusion each committed 1. | The invalid inputs covered both mixed-case collision orders, spoofed coordinates, missing, empty and malformed flags, empty data and undecodable bytes. No invalid or excluded item reached the sink. |
 
 ## Controller and guard evidence
+
+The [startup test](../../tests/unit/msk-startup.test.ts) runs host supervision and inspection with local service doubles. The worker registers its sender and disposition channels while the permit still says `STARTING`. The supervisor reads internal health and metrics directly. SSM reports readiness only after a fresh idle scrape, an uninterrupted sender handshake and a live disposition channel for the same process. The controller requires `RUNNING` before granting work. Retrying the assignment after confirmation lets the fixture deliver one seven-item batch before the next scrape. A sender dispatch count cannot substitute for the receiver's item total. A changed process, stale scrape, unexplained initial activity or lost channel keeps the start blocked.
 
 The [observer](../../automation/broker.ts) checks the topic and complete assignment on both sides of each sample. When a concurrent append and commit overtake the first log end read, it rechecks the end once after the commit. The original five-second budget still applies. A still-out-of-range commit reaches the partition fence. An unstable assignment supplies no observation. Classic group descriptions cannot detect every intervening reassignment to the same member.
 
