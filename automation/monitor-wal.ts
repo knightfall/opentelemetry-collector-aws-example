@@ -24,6 +24,7 @@ import { alarmServices, bindAlarms, retireAlarms, type AlarmApi } from './monito
 import { visit } from './monitor-guard.js';
 import { recoveryInventory } from './monitor-recovery.js';
 import { check, put, required, type Present, type Store } from './store.js';
+import { verifiedWriterExit } from './writer-exit.js';
 
 type Disk = Present<WalRecord>;
 export type WalApi = {
@@ -205,7 +206,7 @@ function boundedTransition(p: StartPermit, w: WalRecord, now: number) {
     return Number.isSafeInteger(p.expiresAt) && p.expiresAt > now && p.expiresAt <= now + 120;
   const { stopRequestedAt: from, stopExpiresAt: until } = p;
   return (
-    p.state === 'STOPPING' &&
+    (p.state === 'STOPPING' || p.state === 'STOPPED') &&
     from !== undefined &&
     until !== undefined &&
     Number.isSafeInteger(from) &&
@@ -219,17 +220,20 @@ function boundedTransition(p: StartPermit, w: WalRecord, now: number) {
 async function inspect(s: Scope, db: Store, api: WalApi, row: Disk, observeTransitions = false) {
   const w = row.value;
   const expected = active(w);
-  const [writer, permit] = await Promise.all([
-    required<Slot>(db, deployment(s.id, 'SLOT#' + w.owner + '#collector')),
+  const [slotRow, permit] = await Promise.all([
+    db.get<Slot>(deployment(s.id, 'SLOT#' + w.owner + '#collector')),
     required<StartPermit>(db, deployment(s.id, 'START#' + w.owner + '#' + w.startId)),
   ]);
-  const slot = writer.value,
+  const slot = slotRow.value,
     p = permit.value;
   requireEvidence(
-    slot.startId === w.startId &&
-      slot.instanceId === w.owner &&
-      slot.state === p.state &&
-      slot.unit === 'collector' &&
+    (p.state === 'STOPPED'
+      ? !slot
+      : slot &&
+        slot.startId === w.startId &&
+        slot.instanceId === w.owner &&
+        slot.state === p.state &&
+        slot.unit === 'collector') &&
       p.startId === w.startId &&
       p.instanceId === w.owner &&
       p.unit === 'collector' &&
@@ -241,6 +245,10 @@ async function inspect(s: Scope, db: Store, api: WalApi, row: Disk, observeTrans
       !p.recoveryGeneration,
     'UNKNOWN_WAL_WRITER',
   );
+  // The exit transaction retires the collector slot before the final
+  // journal read. Keep monitoring only within the original stop window.
+  if (!slot) await verifiedWriterExit(db, s.id, w, p, api.now());
+  const writer = slot ? { ...slotRow, value: slot } : undefined;
   const size = await api.size(w);
   const { dimensions } = await bindAlarms(s, db, api.alarms, row);
   const pressure = await api.pressure(w);
@@ -405,7 +413,7 @@ export async function reconcileWal(s: Scope, d: Dispatch, api: WalApi, only?: Al
         report.WalGrowthCapped++;
         return;
       }
-      if (writer.value.state !== 'RUNNING' || !pressure.trigger) return;
+      if (writer?.value.state !== 'RUNNING' || !pressure.trigger) return;
       const operationId = await claim(
         s,
         d,

@@ -402,6 +402,56 @@ it.each(['STARTING', 'STOPPING'] as const)(
     expect(calls).toEqual([]);
   },
 );
+it('keeps alarms while the exact retired writer settles and never grants growth without a slot', async () => {
+  const { db, api, dispatch, calls, alarms } = await fixture();
+  const slot = await db.get(key('SLOT#' + id + '#collector'));
+  await db.write([{ before: slot, after: null }]);
+  const identity = {
+    unit: 'collector',
+    instanceId: id,
+    startId: 'writer',
+    bootId: 'boot',
+    volumeId: disk,
+    revision: 'r0001',
+    queueGeneration: 1,
+    invocationId: 'a'.repeat(32),
+  };
+  await db.seed(key('START#' + id + '#writer'), {
+    ...identity,
+    state: 'STOPPED',
+    filesystemUuid: 'uuid',
+    processStart: '1234',
+    stopRequestedAt: 970,
+    stopExpiresAt: 1060,
+  });
+  const exitKey = key('EXIT#' + id + '#writer');
+  const stopKey = key('STOP#' + id + '#writer');
+  const decision = { operationId: 'drain', startId: 'writer', gateDigest: 'b'.repeat(64) };
+  const stop = { ...identity, ...decision, at: 970, phase: 'STOP_ALLOWED' };
+  const exit = { ...decision, digest: 'd'.repeat(64), at: 985 };
+  await db.seed(stopKey, stop);
+  expect((await reconcileWal(s, dispatch, api)).WalAlarmGaps).toBe(1);
+  await db.seed(exitKey, exit);
+  expect((await reconcileWal(s, dispatch, api)).WalAlarmGaps).toBe(0);
+  expect(alarms.size).toBe(6);
+  for (const change of [
+    { at: 955 },
+    { at: 1010 },
+    { gateDigest: 'a'.repeat(64) },
+    { operationId: 'other' },
+  ]) {
+    await db.seed(exitKey, { ...exit, ...change });
+    expect((await reconcileWal(s, dispatch, api)).WalAlarmGaps).toBe(1);
+  }
+  await db.seed(exitKey, exit);
+  await db.seed(stopKey, { ...stop, queueGeneration: 4 });
+  expect((await reconcileWal(s, dispatch, api)).WalAlarmGaps).toBe(1);
+  await db.seed(stopKey, stop);
+  api.now = () => 1060;
+  expect((await reconcileWal(s, dispatch, api)).WalAlarmGaps).toBe(1);
+  expect(calls).toEqual([]);
+});
+
 it('keeps an unbound running writer visible and denies growth without exact active evidence', async () => {
   const { db, api, dispatch, calls } = await fixture();
   await db.seed(key('SLOT#' + id + '#collector'), {

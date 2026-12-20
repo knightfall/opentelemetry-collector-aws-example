@@ -54,6 +54,8 @@ The [WAL monitor](../../automation/monitor-wal.ts) tolerates an absent change or
 
 Keep the six attachment alarms in service while the exact collector slot and permit agree on a bounded transition. Verify the boot, writer, queue generation, disk and filesystem. A start permit has at most 120 seconds remaining. A stop permit expires within 90 seconds of the request. Expired or mismatched evidence raises a gap. Only a confirmed running writer can trigger new growth.
 
+The collector slot may already be retired while the last journal read runs. Keep monitoring in the original stop window only with matching stop authorization and exit receipts, an absent slot and the exact stopped permit. The window cannot be renewed by a sweep.
+
 The sweep retries alarm retirement for an isolated source even after its snapshot has been recorded. Recheck snapshot protection, the detached disk and the original binding generation. The old instance can still be in Standby. Record retirement only after the exact alarms are absent in CloudWatch. A subsequent sweep can safely finish an interrupted retirement.
 
 ## What remains open
