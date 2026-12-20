@@ -4,6 +4,20 @@
 
 This [T19](../tasks/T19.md) implementation follows the [approved baseline](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6), [WAL protocol](../automation/protocol.md#wal-open-and-replay) and [recovery ownership rules](../specifications/durability.md#recovery-ownership). All identifiers and hashes below are fictitious. Live activity requires separate authorization.
 
+## Keep old WAL releases recoverable
+
+Before changing the Collector, reader toolchain or queue format, inventory every open, parked and retained source, its outstanding snapshots and any recovery still in progress. Match the `WAL` digests to the writer's `START.walRuntime` and the immutable `RELEASE.walRuntime`. Retain the original manifest, versioned archive, reader, graph, forwarder, schema, trust bundles and decryption access. Keep the exact Collector and supported reader toolchain and layout in the [reviewed catalog](../../lib/releases/wal-lock.ts). The original registration format without `walRuntime` resolves only to the first example lock, with its reader fixed by the versioned manifest.
+
+1. Add the outgoing pair to the catalog before moving the active pin. Keep the exact archive hash even if two releases have identical executable bytes. Use instance refresh for a pin change. The packager authenticates the predecessor with its original compatibility fingerprint. The controller can inspect the outgoing fleet with that pin. Such an observation cannot start a process. SSM requires the same runtime. On a disposable copy, test the retained release against the new controller and replay host. Check the original reader, archive and extracted executable hashes. Prove a substituted reader, unknown layout and wrong generation all stop before delivery.
+2. Rehearse the approved historical path. Bind fresh role-specific qualification to the original binary, verify the independent journal and compare the recovery receipts. Current release registration and serving continue to use the active pin. Listing a binary never qualifies it. The original stock build stays blocked.
+3. Keep the old bytes and keys until the last dependent source and snapshot are retired. An earlier migration requires separate review, proof on a copy and complete per-queue reconciliation. Leave the originals protected if that proof is missing.
+
+During an instance refresh across binary pins, a failed rollout cannot automatically restart the outgoing Collector with permission to serve. Stop the rollout, keep its original volumes and releases protected, and restore the previous serving pin and its qualification before retrying a rollback. If that qualification cannot be established, leave the sources held for reviewed recovery.
+
+Before claiming a parked source, compare all three digests across its release, original start and volume. Missing or changed digests on a registered runtime must leave the operation without a source lease. Check the reason and source stamp in `PREFLIGHT_REJECTED`. An unavailable object store is an observation failure. Retry the observation under the normal operation controls.
+
+Verify the same identities again after every handoff and before starting a replay unit. Compare `RECOVERY.sourceWriter` with the source owner, start ID, binary and reader. A legacy record may omit the reader only if both the original registration and start predate these fields. In-flight workers without the new projection cannot proceed. Keep their volumes protected and arrange reviewed recovery.
+
 ## Choose the path
 
 | Trigger | Authority and result |

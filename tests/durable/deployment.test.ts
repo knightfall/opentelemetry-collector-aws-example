@@ -395,6 +395,15 @@ it.each(['ebs', 'msk'] as const)(
   },
   30000,
 );
+it('uses the retained EBS pin only to observe the outgoing fleet before refresh', async () => {
+  const t = await scenario('instance-refresh', 'ebs');
+  expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'PUBLISHED' });
+  const calls = vi.mocked(starts.startPlan).mock.calls;
+  expect(calls.filter((call) => call[5] === 'observe-predecessor').map((call) => call[2])).toEqual([
+    'r0041',
+  ]);
+  expect(calls.some((call) => call[2] === 'r0042' && call[5] !== 'observe-predecessor')).toBe(true);
+});
 it.each(['ssm', 'instance-refresh'] as const)(
   'runs mixed MSK %s in the approved order and waits for empty groups',
   async (strategy) => {

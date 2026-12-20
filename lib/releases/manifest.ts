@@ -15,7 +15,8 @@ import {
   type Role,
   type Settings,
 } from '../configuration/schema.js';
-import { verifyReaderLock } from './collector-lock.js';
+import { READER_TOOLCHAIN, verifyReaderLock } from './collector-lock.js';
+import { historicalPin } from './wal-lock.js';
 
 export function sha256(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -262,9 +263,13 @@ function checkBindings(
   }
 }
 
-export function parseManifest(bytes: Uint8Array): ReleaseManifest {
+export function parseManifest(
+  bytes: Uint8Array,
+  use: 'active' | 'retained' = 'active',
+): ReleaseManifest {
   const m = validate(manifestSchema, strictJson(bytes), 'manifest');
   if (
+    (use === 'retained' && m.durability !== 'ebs') ||
     m.predecessor === m.revision ||
     !m.trustBundles[m.listenerTrustBundleRef] ||
     m.collector.archiveSha256 !== m.artifacts.archive.sha256
@@ -282,7 +287,11 @@ export function parseManifest(bytes: Uint8Array): ReleaseManifest {
   if (m.durability === 'ebs') {
     if (!m.offlineReader || !('extension' in m.storage) || m.templates.egress || m.variantBindings)
       throw new Error('Invalid WAL release');
-    verifyReaderLock(m.offlineReader, m.revision, m.storage.layout);
+    const toolchain =
+      use === 'retained' && m.offlineReader.goVersion !== READER_TOOLCHAIN
+        ? historicalPin(m.collector, m.offlineReader.goVersion, m.storage.layout).goVersion
+        : undefined;
+    verifyReaderLock(m.offlineReader, m.revision, m.storage.layout, undefined, toolchain);
   } else {
     const expected = requiredVariants(m.destinations);
     if (

@@ -38,7 +38,21 @@ export async function inspectFleets(
   for (const f of d.fleets) {
     const role = f.role,
       config = d.target.inventory.fleets[role]!;
-    const plan = await planFor(w, release, role);
+    const predecessor =
+      d.request.strategy === 'instance-refresh' &&
+      w.s.mode === 'ebs' &&
+      d.target.current?.candidate.revision === release.candidate.revision &&
+      d.target.candidate.candidate.revision !== release.candidate.revision;
+    const plan = predecessor
+      ? await startPlan(
+          w,
+          role,
+          release.candidate.revision,
+          undefined,
+          undefined,
+          'observe-predecessor',
+        )
+      : await planFor(w, release, role);
     results.push(
       await convergence(
         w,

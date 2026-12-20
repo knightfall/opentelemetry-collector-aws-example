@@ -33,6 +33,7 @@ import {
   verifyReaderLock,
   type CollectorLock,
 } from './collector-lock.js';
+import { historicalPin, matchesCollector } from './wal-lock.js';
 import {
   bindingsFor,
   manifestRefSchema,
@@ -173,14 +174,21 @@ async function checkActive(
   const object = { key: ref.manifestKey, versionId: ref.versionId, sha256: ref.sha256 };
   const raw = await store.get(object);
   verifyObject(object, raw);
-  const active = parseManifest(raw);
+  const refresh = prior.durability === 'ebs' && strategy === 'instance-refresh';
+  const active = parseManifest(raw, refresh ? 'retained' : 'active');
+  const previous =
+    refresh && active.offlineReader && !matchesCollector(active.collector, lock)
+      ? historicalPin(active.collector, active.offlineReader.goVersion, active.storage.layout)
+          .collector
+      : lock;
   const a = prior.exporters.otlpUrl?.enabled ?? false;
   const b = prior.exporters.otlpHeaders?.enabled ?? false;
   if (
     active.deploymentId !== prior.deploymentId ||
     active.durability !== prior.durability ||
     active.revision !== ref.revision ||
-    active.compatibility !== compatibilityFor(prior, lock, active.storage) ||
+    !matchesCollector(active.collector, previous) ||
+    active.compatibility !== compatibilityFor(prior, previous, active.storage) ||
     active.eligible.a !== a ||
     active.eligible.b !== b ||
     !isDeepStrictEqual(resolveBindings(active), bindingsFor(prior, a, b))

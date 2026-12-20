@@ -1,8 +1,9 @@
 import { expect, it } from 'vitest';
-import { deployment, operation, releaseKey } from '../../automation/contracts.js';
+import { canonical, deployment, hash, operation, releaseKey } from '../../automation/contracts.js';
 import { recoveryApprovalKey } from '../../automation/recovery-approval.js';
 import { reserveUnit } from '../../automation/registry.js';
 import { queueId } from '../../collector/render/routes.js';
+import { EXAMPLE_LOCK } from '../../lib/releases/collector-lock.js';
 import { recoveryCredentialDigest, type StartPermit } from '../../scripts/ubuntu/contract.js';
 import { MemoryStore } from './memory.js';
 
@@ -76,7 +77,13 @@ const release = {
   ...binding,
 };
 const readerDigest = 'f'.repeat(64);
+const sourceWriter = {
+  instanceId: 'i-99999999999999999',
+  startId: 'writer',
+  binaryDigest: EXAMPLE_LOCK.binarySha256,
+};
 const projection = {
+  sourceWriter,
   templateId: inventory.replay.templateId,
   templateVersion: 8,
   generation: 3,
@@ -129,6 +136,8 @@ const review = {
 };
 const source = {
   ...generation,
+  owner: sourceWriter.instanceId,
+  binaryDigest: sourceWriter.binaryDigest,
   volumeId: sourceVolumeId,
   disposition: 'RETAINED',
   startId: 'writer',
@@ -172,8 +181,37 @@ async function fixture() {
   await db.seed(approvalKey, review);
   await db.seed(key('INVENTORY'), inventory);
   await db.seed(authorizer, release);
+  await db.seed(releaseKey(deploymentId, revision), {
+    ...release,
+    candidate: { revision, sha256: manifestDigest },
+  });
+  await db.seed(key('START#' + source.owner + '#writer'), {
+    graphDigest,
+    instanceId: source.owner,
+    startId: 'writer',
+    state: 'STOPPED',
+    unit: 'collector',
+    volumeId: sourceVolumeId,
+    filesystemUuid: source.uuid,
+    queueGeneration: source.queueGeneration,
+    revision,
+  });
+  await db.seed(operation({ deploymentId, operationId }, 'BASELINE'), {
+    writerDigest: hash(
+      canonical({ candidate: { revision, sha256: manifestDigest }, graphDigest, walRuntime: null }),
+    ),
+  });
   return db;
 }
+it('cancels a prepared replay reservation if the original writer changes before commit', async () => {
+  const db = await fixture();
+  const changes = await reserveUnit(db, deploymentId, permit, 100);
+  const original = key('START#' + source.owner + '#writer');
+  await db.seed(original, { ...(await db.get<object>(original)).value, state: 'STARTING' });
+  await expect(db.write(changes)).rejects.toThrow('CONFLICT');
+  expect((await db.get(key('WAL#' + volumeId))).value).toEqual(replay);
+  await expect(reserveUnit(db, deploymentId, permit, 101)).rejects.toThrow('WRITER_MISMATCH');
+});
 it('reserves the only writer and rejects stale reconciliation of a STARTING replay after a route fence', async () => {
   const db = await fixture();
   await db.write(await reserveUnit(db, deploymentId, permit, 100));

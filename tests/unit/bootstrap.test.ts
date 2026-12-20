@@ -359,6 +359,11 @@ describe('host WAL guard', () => {
       revision: 'r0041',
       manifestDigest: '1'.repeat(64),
       readerDigest: '2'.repeat(64),
+      sourceWriter: {
+        instanceId: 'i-99999999999999999',
+        startId: 'writer',
+        binaryDigest: 'a'.repeat(64),
+      },
       sourceVolumeId: 'vol-00000000000000001',
       snapshotId: 'snap-0123456789abcdef0',
       filesystemUuid: uuid,
@@ -2028,6 +2033,12 @@ describe('private inputs and source provenance', () => {
       revision: 'r0042',
       manifestDigest: 'a'.repeat(64),
       readerDigest: 'b'.repeat(64),
+      sourceWriter: {
+        instanceId: 'i-0123456789abcdef1',
+        startId: 'writer',
+        binaryDigest: 'd'.repeat(64),
+        readerDigest: 'b'.repeat(64),
+      },
       sourceVolumeId: volumeId,
       snapshotId: 'snap-0123456789abcdef0',
       filesystemUuid: bootId,
@@ -2043,6 +2054,10 @@ describe('private inputs and source provenance', () => {
     const source = {
       volumeId,
       owner: 'i-0123456789abcdef1',
+      startId: r.sourceWriter.startId,
+      releaseDigest: r.manifestDigest,
+      readerDigest: r.readerDigest,
+      binaryDigest: r.sourceWriter.binaryDigest,
       az: r.az,
       uuid: bootId,
       protectedBy: r.operationId,
@@ -2050,6 +2065,10 @@ describe('private inputs and source provenance', () => {
     };
     verifySource(source, r);
     for (const change of [
+      { startId: 'other' },
+      { binaryDigest: 'a'.repeat(64) },
+      { releaseDigest: 'd'.repeat(64) },
+      { readerDigest: 'a'.repeat(64) },
       { owner: instanceId },
       { protectedBy: 'other' },
       { disposition: 'PARKED' },

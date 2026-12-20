@@ -182,6 +182,7 @@ async function fixture(
       durability: 'ebs',
       eligible: ['main', 'a', 'b'],
       candidate,
+      walRuntime: { collector: COLLECTOR_LOCK, reader: m.offlineReader },
       expectedRevision: null,
       destinations: m.destinations,
       credentialRefs: m.credentialRefs,
@@ -263,7 +264,13 @@ async function fixture(
     routeGeneration: 8,
   });
   await seed('BLOCK', { reasonCode: 'UNRELATED_ROLLOUT_HOLD' });
+  const walRuntime = {
+    releaseDigest: original.candidate.sha256,
+    binaryDigest: COLLECTOR_LOCK.binarySha256,
+    readerDigest: offlineReader.sha256,
+  };
   await seed('WAL#' + volumeId, {
+    ...walRuntime,
     volumeId,
     owner,
     revision,
@@ -288,6 +295,7 @@ async function fixture(
     createdAt: 100,
   });
   await seed('START#' + owner + '#writer', {
+    walRuntime,
     instanceId: owner,
     startId: 'writer',
     unit: 'collector',
@@ -953,6 +961,84 @@ it('replays only approved queues on a second same-zone copy and preserves all ev
   });
 }, 30000);
 
+const digests = ['releaseDigest', 'readerDigest', 'binaryDigest'] as const;
+const runtimeFaults = [
+  ...digests.flatMap((name) => [
+    { row: 'WAL', name, missing: true },
+    { row: 'WAL', name, missing: false },
+    { row: 'START', name, missing: false },
+  ]),
+  { row: 'START', name: 'walRuntime', missing: true },
+  { row: 'RELEASE', name: 'walRuntime', missing: true },
+  { row: 'RELEASE', name: 'readerDigest', missing: false },
+  { row: 'RELEASE', name: 'binaryDigest', missing: false },
+  { row: 'RELEASE', name: 'releaseDigest', missing: false },
+  { row: 'START', name: 'graphDigest', missing: false },
+  { row: 'START', name: 'state', missing: false },
+];
+async function alterRuntime(
+  t: Awaited<ReturnType<typeof fixture>>,
+  fault: (typeof runtimeFaults)[number],
+) {
+  if (fault.row === 'RELEASE') {
+    const key = releaseKey(example.id, revision);
+    const value = structuredClone((await t.db.get<Release>(key)).value!);
+    if (fault.missing) delete value.walRuntime;
+    else if (fault.name === 'releaseDigest')
+      value.candidate = { ...value.candidate, sha256: hash('substitution') };
+    else if (fault.name === 'candidateVersion')
+      value.candidate = { ...value.candidate, versionId: 'other-version' };
+    else if (['versionId', 'objectKey', 'sourceRevision', 'version'].includes(fault.name))
+      value.walRuntime!.reader = { ...value.walRuntime!.reader, [fault.name]: 'other-version' };
+    else if (fault.name === 'readerDigest')
+      value.walRuntime!.reader = { ...value.walRuntime!.reader, sha256: hash('substitution') };
+    else
+      value.walRuntime!.collector = {
+        ...value.walRuntime!.collector,
+        binarySha256: hash('substitution'),
+      };
+    await t.db.seed(key, value);
+    return;
+  }
+  const writer = fault.row === 'START';
+  const key = deployment(example.id, writer ? 'START#' + owner + '#writer' : 'WAL#' + volumeId);
+  const value = structuredClone((await t.db.get<Record<string, unknown>>(key)).value!);
+  if (fault.missing) delete value[fault.name];
+  else if (fault.name === 'graphDigest') value.graphDigest = hash('other');
+  else if (fault.name === 'state') value.state = 'RUNNING';
+  else {
+    const data = writer ? (value.walRuntime as Record<string, unknown>) : value;
+    data[fault.name] = hash('substitution');
+  }
+  await t.db.seed(key, value);
+}
+it.each(runtimeFaults)(
+  'rejects $row field $name drift (missing $missing) before taking the parked source lease',
+  async (fault) => {
+    const t = await fixture();
+    const key = deployment(example.id, 'WAL#' + volumeId);
+    await alterRuntime(t, fault);
+    const baseline = await t.db.get(key);
+    const reasonCode =
+      fault.row === 'RELEASE' && fault.name === 'releaseDigest'
+        ? 'MANIFEST_DRIFT'
+        : 'RUNTIME_NOT_APPROVED';
+    expect(await t.invoke()).toMatchObject({
+      status: 'BLOCKED',
+      reasonCode,
+    });
+    expect(t.effects).toEqual([]);
+    expect(await t.db.get(key)).toEqual(baseline);
+    expect((await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value).toBeUndefined();
+    expect((await t.db.get(operation(t.ref, 'PREFLIGHT_REJECTED'))).value).toMatchObject({
+      volumeId,
+      sourceStamp: baseline.stamp,
+      reasonCode,
+    });
+  },
+  30000,
+);
+
 it.each([
   'wrongZone',
   'missingQueue',
@@ -1057,6 +1143,57 @@ async function handoff(scan: boolean) {
   t.advance(23 * 3600);
   return t;
 }
+it('refuses a stale start approval before acquiring the parked WAL lease', async () => {
+  const t = await fixture();
+  await t.db.seed(recoveryApprovalKey(example.id, 'approval'), { ...t.proof, startId: 'previous' });
+  expect(await t.invoke()).toMatchObject({ status: 'BLOCKED', reasonCode: 'RUNTIME_NOT_APPROVED' });
+  expect((await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value).toBeUndefined();
+  expect(t.effects).toEqual([]);
+}, 30000);
+it.each(runtimeFaults)(
+  'refuses a handoff with $row field $name drift (missing $missing) before starting delivery',
+  async (fault) => {
+    const t = await handoff(true);
+    await alterRuntime(t, fault);
+    expect(await successor(t)).toMatchObject({ status: 'BLOCKED' });
+    expect(t.effects).not.toContain('replay-wal-START_UNIT-collector');
+  },
+  30000,
+);
+it.each([
+  ...runtimeFaults,
+  ...['candidateVersion', 'versionId', 'objectKey', 'sourceRevision', 'version'].map((name) => ({
+    row: 'RELEASE',
+    name,
+    missing: false,
+  })),
+])(
+  'refuses $row field $name drift (missing $missing) after REPLAY_READY and before sending START_UNIT',
+  async (fault) => {
+    const t = await fixture();
+    const write = t.db.write.bind(t.db);
+    let injected = false;
+    t.db.write = async (changes) => {
+      await write(changes);
+      if (
+        changes.some(
+          (c) =>
+            c.before.key.sk === 'RECOVERY#' + instanceId &&
+            (c.after as { phase?: string })?.phase === 'REPLAY_READY',
+        )
+      ) {
+        t.db.write = write;
+        injected = true;
+        await alterRuntime(t, fault);
+      }
+    };
+    const result = await t.invoke();
+    expect(injected).toBe(true);
+    expect(t.effects).not.toContain('replay-wal-START_UNIT-collector');
+    expect(result).toMatchObject({ status: 'BLOCKED' });
+  },
+  30000,
+);
 it.each(['INSPECTING', 'OPEN'])(
   'a linked successor adopts the same %s process and releases all copies without restarting',
   async (phase) => {

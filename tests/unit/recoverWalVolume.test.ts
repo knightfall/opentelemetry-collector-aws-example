@@ -39,6 +39,11 @@ const projection: Recovery = {
   revision: 'r0041',
   manifestDigest: hash('manifest'),
   readerDigest: hash('reader'),
+  sourceWriter: {
+    instanceId: 'i-99999999999999999',
+    startId: 'writer',
+    binaryDigest: hash('binary'),
+  },
   sourceVolumeId: source,
   snapshotId: snapshot,
   filesystemUuid: uuid,

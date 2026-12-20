@@ -625,6 +625,12 @@ Treat the inventory as a write-ahead record of possible opens. A permit sets `OP
 
 ### Recovery artifacts
 
+At EBS registration, record the full Collector lock and versioned reader lock in `RELEASE.walRuntime`. Before a new writer can run, commit its manifest, binary and reader SHA-256 values in the same transaction as the start permit and open WAL generation. On recovery compare the source, permit, registration, historical manifest and independent approval. Restrict historical pin selection to the [retained release path](../implementation/recovery.md#keep-old-wal-releases-recoverable). Require independent role qualification even for a recognized historical binary.
+
+Check the original writer before acquiring a parked WAL lease and on each resumed attempt. Bind `RECOVERY.sourceWriter` to that instance, start ID, binary digest and any recorded reader digest. Compare it on the host before accessing a copy. Check the original stopped start and original release in the reservation and confirmation transactions. If the same release also authorizes current routes, include it once. A missing binding blocks the start. Preserve every source on failure.
+
+Store `BASELINE.writerDigest` as SHA-256 of the canonical object containing the original release `candidate`, `walRuntime` (null for legacy registrations) and writer `graphDigest`. Compare this digest before replay reservation and confirmation. A different object version with the same bytes still requires independent review.
+
 The controller resolves the historical reader from the original registered release. Require the exact versioned, hash-verified `offlineReader` binary for the source queue layout before inspection. T12 owns its release lock and T19 supplies a Go reader built offline with a pinned toolchain, locked bbolt dependency, matching Collector source and decode tests. Never compile on the host. An unknown layout, migration or unverified reader blocks replay.
 
 1. Bind historical manifest, compatible Collector, reader, purpose and copy identity under the current host and volume leases. Use `stage` with historical `ExpectedRevision` and `Revision`. Permit inspection only after verifying reader digests, layout, purpose and copy intent. Never consult the live pointer as recovery authority.

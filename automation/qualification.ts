@@ -30,7 +30,11 @@ export function requireQualified(policies: HostPolicy[], excludeRecovery = true)
   for (const p of policies) {
     if (excludeRecovery && p.role === 'wal-replay') continue;
     try {
-      requireRuntimeGuards(p.role, COLLECTOR_LOCK.binarySha256, p.runtimeProof);
+      const binary =
+        p.role === 'wal-replay' && p.runtimeProof
+          ? p.runtimeProof.binarySha256
+          : COLLECTOR_LOCK.binarySha256;
+      requireRuntimeGuards(p.role, binary, p.runtimeProof);
     } catch {
       throw new Blocked('COLLECTOR_NOT_QUALIFIED');
     }

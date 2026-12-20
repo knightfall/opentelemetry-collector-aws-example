@@ -11,6 +11,7 @@ import {
 import { parse } from 'yaml';
 import {
   COLLECTOR_LOCK,
+  type CollectorLock,
   verifyComponents,
   verifyReaderLock,
 } from '../../lib/releases/collector-lock.js';
@@ -18,14 +19,16 @@ import {
   artifactRefs,
   parseManifest,
   verifyObject,
+  type ObjectRef,
   type ReleaseManifest,
 } from '../../lib/releases/manifest.js';
 import { checkTemplate } from '../../lib/releases/publish.js';
-import { loadRelease } from '../../lib/releases/register.js';
+import { loadRelease, loadWalRelease } from '../../lib/releases/register.js';
+import { historicalPin, registeredPin } from '../../lib/releases/wal-lock.js';
 import { extractCollector, fileDigest } from './archive.js';
 import { requireProof } from './authority.js';
 import type { HostCloud } from './cloud.js';
-import type { Recovery } from './contract.js';
+import type { HostRole, Recovery } from './contract.js';
 import { atomic, checkedDirectory, hash, now, run, trustedFile } from './system.js';
 
 const root = '/opt/otel/releases/';
@@ -38,14 +41,20 @@ export type VerifiedRelease = {
   manifestDigest: string;
   inputs: Map<string, Uint8Array>;
 };
-export function installedManifest(revision: string, digest: string) {
+export function installedManifest(revision: string, digest: string, role: HostRole) {
   const bytes = trustedFile(releaseDirectory(revision) + '/manifest.json');
   requireProof(hash(bytes) === digest, 'MANIFEST_CHANGED');
-  const value = parseManifest(bytes);
+  const value = parseManifest(bytes, role === 'wal-replay' ? 'retained' : 'active');
+  const lock =
+    role === 'wal-replay' && value.offlineReader
+      ? historicalPin(value.collector, value.offlineReader.goVersion, value.storage.layout)
+          .collector
+      : COLLECTOR_LOCK;
   requireProof(
     value.revision === revision &&
-      value.collector.binarySha256 === COLLECTOR_LOCK.binarySha256 &&
-      value.collector.archiveSha256 === COLLECTOR_LOCK.archiveSha256,
+      value.collector.name === lock.name &&
+      value.collector.binarySha256 === lock.binarySha256 &&
+      value.collector.archiveSha256 === lock.archiveSha256,
     'BINARY_LOCK',
   );
   return value;
@@ -71,14 +80,14 @@ export function safeCollector(binary: string, args: string[], env: Record<string
   );
 }
 
-function verifyBinary(path: string, manifest: ReleaseManifest) {
+function verifyBinary(path: string, manifest: ReleaseManifest, lock: CollectorLock) {
   const binary = path + '/otelcol-contrib';
   requireProof(
     fileDigest(binary, true) === manifest.collector.binarySha256 &&
-      safeCollector(binary, ['--version']) === 'otelcol-contrib version ' + COLLECTOR_LOCK.version,
+      safeCollector(binary, ['--version']) === 'otelcol-contrib version ' + lock.version,
     'UNEXPECTED_COLLECTOR',
   );
-  verifyComponents(parse(safeCollector(binary, ['components'])));
+  verifyComponents(parse(safeCollector(binary, ['components'])), lock);
   requireProof(
     fileDigest(path + '/forwarder.mjs') === manifest.artifacts.forwarder.sha256 &&
       fileDigest(path + '/otel-check-wal') === fileDigest('/opt/otel/host/otel-check-wal'),
@@ -99,20 +108,25 @@ export async function fetchRelease(
   const row = await cloud.release(revision);
   const { candidate, expectedRevision, deploymentId } = row;
   let raw: Uint8Array | undefined;
-  const manifest = await loadRelease(
-    { schemaVersion: 1, deploymentId, candidate, expectedRevision },
-    { deploymentId, mode: row.durability, now: now() },
-    {
-      async get(ref) {
-        raw = await cloud.object(ref, 1 << 20);
-        return raw;
-      },
+  const context = { deploymentId, mode: row.durability, now: now() };
+  const store = {
+    async get(ref: ObjectRef) {
+      raw = await cloud.object(ref, 1 << 20);
+      return raw;
     },
-  );
+  };
+  const replay = cloud.cfg.role === 'wal-replay';
+  const pin = replay ? registeredPin(row.walRuntime) : undefined;
+  const lock = pin?.collector ?? COLLECTOR_LOCK;
+  const manifest = replay
+    ? await loadWalRelease(row, context, store)
+    : await loadRelease(
+        { schemaVersion: 1, deploymentId, candidate, expectedRevision },
+        context,
+        store,
+      );
   requireProof(
-    raw &&
-      row.compatibility === manifest.compatibility &&
-      manifest.collector.name === COLLECTOR_LOCK.name,
+    raw && row.compatibility === manifest.compatibility && manifest.collector.name === lock.name,
     'REGISTRY_CONFLICT',
   );
   if (cloud.cfg.role === 'wal-replay') {
@@ -122,6 +136,8 @@ export async function fetchRelease(
         recovery.expiresAt > now() &&
         recovery.revision === revision &&
         candidate.sha256 === recovery.manifestDigest &&
+        recovery.sourceWriter?.binaryDigest === manifest.collector.binarySha256 &&
+        (!row.walRuntime || recovery.sourceWriter.readerDigest === recovery.readerDigest) &&
         manifest.offlineReader?.sha256 === recovery.readerDigest,
       'HISTORICAL_RELEASE',
     );
@@ -140,10 +156,10 @@ export async function fetchRelease(
     const bytes = await cloud.object(ref, archive ? 256 << 20 : 32 << 20);
     verifyObject(ref, bytes);
     if (archive) {
-      requireProof(ref.sha256 === COLLECTOR_LOCK.archiveSha256, 'ARCHIVE_LOCK');
+      requireProof(ref.sha256 === lock.archiveSha256, 'ARCHIVE_LOCK');
       if (fresh) atomic(path + '/archive.tar.gz', bytes);
     } else if (readerObject && reader) {
-      verifyReaderLock(reader, revision, manifest.storage.layout, bytes);
+      verifyReaderLock(reader, revision, manifest.storage.layout, bytes, pin?.goVersion);
       if (fresh) atomic(path + '/wal-reader-linux-amd64', bytes, 0o755);
     } else {
       if (templates.some((t) => t.key === ref.key)) checkTemplate({ bytes, sha256: ref.sha256 });
@@ -155,11 +171,11 @@ export async function fetchRelease(
   if (fresh) {
     atomic(path + '/manifest.json', raw, 0o644);
     atomic(path + '/otel-check-wal', trustedFile('/opt/otel/host/otel-check-wal'), 0o755);
-    extractCollector(path + '/archive.tar.gz', path + '/otelcol-contrib', 0o755);
+    extractCollector(path + '/archive.tar.gz', path + '/otelcol-contrib', 0o755, lock);
     unlinkSync(path + '/archive.tar.gz');
   }
   // Every listed object is verified before executing the release as the service user.
-  verifyBinary(path, manifest);
+  verifyBinary(path, manifest, lock);
   if (fresh) {
     renameSync(path, final);
     const parent = openSync(
@@ -172,6 +188,6 @@ export async function fetchRelease(
       closeSync(parent);
     }
   }
-  installedManifest(revision, candidate.sha256);
+  installedManifest(revision, candidate.sha256, cloud.cfg.role);
   return { manifest, manifestDigest: candidate.sha256, inputs };
 }

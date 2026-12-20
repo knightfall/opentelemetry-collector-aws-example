@@ -248,6 +248,7 @@ export async function sourceRecord(w: Run, source: Source) {
       s.keyArn === source.keyArn &&
       s.releaseDigest === source.releaseDigest &&
       s.binaryDigest === source.binaryDigest &&
+      s.readerDigest === source.readerDigest &&
       canonical(s.performance) === canonical(source.performance),
     'SOURCE_CLAIM_LOST',
   );

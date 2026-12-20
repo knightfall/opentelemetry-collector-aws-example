@@ -199,9 +199,13 @@ export async function rejectTemplate(
   // acquisition it must retain the source for independent reconciliation.
   const beforeClaim =
     !claim &&
-    ['REPLAY_REVOKED', 'UNREGISTERED_RELEASE', 'RELEASE_MISMATCH', 'UNQUALIFIED_READER'].includes(
-      reasonCode,
-    );
+    [
+      'REPLAY_REVOKED',
+      'UNREGISTERED_RELEASE',
+      'RELEASE_MISMATCH',
+      'UNQUALIFIED_READER',
+      'MANIFEST_DRIFT',
+    ].includes(reasonCode);
   if (
     !beforeClaim &&
     ![
@@ -580,6 +584,12 @@ export async function launchWorker(session: Session) {
         revision: s.revision,
         manifestDigest: a.manifestDigest,
         readerDigest: a.readerDigest,
+        sourceWriter: {
+          instanceId: s.owner,
+          startId: s.startId,
+          binaryDigest: s.binaryDigest,
+          ...(s.readerDigest && { readerDigest: s.readerDigest }),
+        },
         sourceVolumeId: s.volumeId,
         ...(s.drainedRoutes
           ? { drainedRoutes: (['a', 'b'] as const).filter((route) => s.drainedRoutes?.[route]) }

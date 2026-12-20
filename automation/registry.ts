@@ -8,11 +8,18 @@ import type {
   StartPermit,
   Unit,
 } from '../scripts/ubuntu/contract.js';
-import { recoveryCredentialDigest } from '../scripts/ubuntu/contract.js';
+import { matchesSourceWriter, recoveryCredentialDigest } from '../scripts/ubuntu/contract.js';
 import { recoveryApprovalKey, type RecoveryApproval } from './recovery-approval.js';
 import type { ReleaseRow } from '../lib/releases/register.js';
+import { registeredPin } from '../lib/releases/wal-lock.js';
 import type { Installed } from './configureInventory.js';
-import type { Source, Worker, Copy } from './recovery-state.js';
+import {
+  matchesOriginalWriter,
+  writerBindingDigest,
+  type Source,
+  type Worker,
+  type Copy,
+} from './recovery-state.js';
 import type { Selection } from './recovery-evidence.js';
 import {
   deployment,
@@ -282,6 +289,7 @@ export async function replayReservation(
       s.recoveryStatus === 'RECOVERING' &&
       s.startId &&
       s.startId === a.startId &&
+      matchesSourceWriter(s, r) &&
       s.releaseDigest === r.manifestDigest &&
       s.lockExpiresAt &&
       s.lockExpiresAt >= r.expiresAt &&
@@ -293,6 +301,34 @@ export async function replayReservation(
       !i.mount &&
       i.journalDigest === r.inspectionDigest,
     'SOURCE_NOT_FENCED',
+  );
+  const [writer, historical, baseline] = await Promise.all([
+    required<StartPermit>(db, startKey(id, s.owner, s.startId)),
+    r.revision === r.authorizationRevision
+      ? authorizer
+      : required<ReleaseRow>(db, releaseKey(id, r.revision)),
+    required<{ writerDigest: string }>(
+      db,
+      operation({ deploymentId: id, operationId }, 'BASELINE'),
+    ),
+  ]);
+  const record = historical.value;
+  const { walRuntime } = record;
+  const pin = registeredPin(walRuntime);
+  requireEvidence(
+    record.deploymentId === id &&
+      record.durability === 'ebs' &&
+      record.candidate.revision === r.revision &&
+      record.candidate.sha256 === r.manifestDigest &&
+      baseline.value.writerDigest === writerBindingDigest(record, writer.value.graphDigest) &&
+      (!walRuntime || walRuntime.reader.sha256 === r.readerDigest) &&
+      writer.value.state === 'STOPPED' &&
+      matchesOriginalWriter(s, writer.value, walRuntime !== undefined, {
+        releaseDigest: r.manifestDigest,
+        binaryDigest: pin.collector.binarySha256,
+        readerDigest: r.readerDigest,
+      }),
+    'WRITER_MISMATCH',
   );
   requireEvidence(
     d.purpose === 'REPLAY' &&
@@ -315,6 +351,9 @@ export async function replayReservation(
   const change = !existing && unit === 'collector';
   return [
     check(source),
+    check(writer),
+    check(baseline),
+    ...(r.revision === r.authorizationRevision ? [] : [check(historical)]),
     check(inventory),
     check(authorizer),
     check(inspection),
@@ -392,7 +431,23 @@ export async function reserveUnit(db: Store, id: string, p: StartPermit, now: nu
     if (unit === 'collector') {
       // The per-start INTERVAL audit remains immutable. A crash of this new
       // writer must never be compared with the previous writer's final digest.
-      const opened = { ...wal, startId, revision: p.revision, disposition: 'OPEN' };
+      const runtime = p.walRuntime;
+      requireEvidence(
+        runtime &&
+          [runtime.releaseDigest, runtime.binaryDigest, runtime.readerDigest].every((digest) =>
+            /^[a-f0-9]{64}$/.test(digest),
+          ),
+        'MISSING_WAL_RUNTIME',
+      );
+      const opened = {
+        ...wal,
+        releaseDigest: runtime.releaseDigest,
+        binaryDigest: runtime.binaryDigest,
+        readerDigest: runtime.readerDigest,
+        startId,
+        revision: p.revision,
+        disposition: 'OPEN',
+      };
       delete opened.journalDigest;
       delete opened.gateDigest;
       delete opened.lastDispositionAt;
