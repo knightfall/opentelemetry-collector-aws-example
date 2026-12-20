@@ -43,11 +43,28 @@ it('checks the project compiler settings against an unchecked index and an optio
 }, 30000);
 
 it('type-aware lint rejects an unawaited SDK call and an incomplete union switch', async () => {
-  const linter = new ESLint();
+  // The negative fixture needs the real rules, but loading the entire CDK program
+  // again inside Vitest can exceed the runner's heap. Full project lint runs separately.
+  using fixture = mkdtempDisposableSync(join(tmpdir(), 'otel-lint-'));
+  const filePath = join(fixture.path, 'sample.ts');
+  writeFileSync(filePath, '');
+  writeFileSync(
+    join(fixture.path, 'tsconfig.json'),
+    JSON.stringify({
+      extends: resolve('tsconfig.json'),
+      include: ['sample.ts'],
+      compilerOptions: { rootDir: '.', types: [] },
+    }),
+  );
+  const linter = new ESLint({
+    cwd: fixture.path,
+    overrideConfigFile: resolve('eslint.config.mjs'),
+    overrideConfig: { languageOptions: { parserOptions: { tsconfigRootDir: fixture.path } } },
+  });
   const [report] = await linter.lintText(
     'declare const sdk: { send(): Promise<void> }; sdk.send();\n' +
       "declare const mode: 'msk' | 'ebs'; switch (mode) { case 'msk': break; }",
-    { filePath: 'tests/quality/toolchain.test.ts' },
+    { filePath },
   );
   expect(report?.messages.map((message) => message.ruleId)).toEqual(
     expect.arrayContaining([
