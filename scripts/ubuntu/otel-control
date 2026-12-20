@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+umask 077
+unset NODE_OPTIONS NODE_PATH NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED
+unset AWS_PROFILE AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE SSL_CERT_FILE SSL_CERT_DIR
+exec /opt/otel/node/bin/node /opt/otel/host/runtime.cjs "$@"

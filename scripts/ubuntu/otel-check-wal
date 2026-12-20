@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+[ "$#" = 0 ] || exit 1
+unset NODE_OPTIONS NODE_PATH
+exec /opt/otel/node/bin/node /opt/otel/host/runtime.cjs check-wal
