@@ -78,6 +78,8 @@ const summary = journalRequest.extend({
         delivered: decimalOffset,
         pending: decimalOffset,
         itemDigest: digest,
+        // Attested for the entire volume and queue generation, across starts.
+        neverWritten: z.literal(true).optional(),
       }),
     )
     .min(1)
@@ -97,7 +99,11 @@ export function validateInterval(query: IntervalRequest, response: unknown): Int
     value.from === '1' &&
       BigInt(value.through) >= BigInt(value.from) &&
       new Set(value.queues.map((q) => q.route + '#' + q.signal)).size === value.queues.length &&
-      value.queues.every((q) => BigInt(q.admitted) === BigInt(q.delivered) + BigInt(q.pending)),
+      value.queues.every(
+        (q) =>
+          (!q.neverWritten || q.admitted === '0') &&
+          BigInt(q.admitted) === BigInt(q.delivered) + BigInt(q.pending),
+      ),
     'JOURNAL_GAP',
   );
   return value;

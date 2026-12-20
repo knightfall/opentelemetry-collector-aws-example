@@ -69,7 +69,7 @@ async function select(
   reader?: ReaderEvidence,
 ): Promise<Selection> {
   const { w, a, s } = session;
-  const selection = verifyInventory(r, reader, h.roles, h.baseline.queues, a.routes);
+  const selection = verifyInventory(r, reader, h.roles, h.baseline.queues, a.routes, h.drained);
   const cleared = s.recoveredQueues ?? {};
   const remaining = new Set(Object.keys(cleared));
   for (const entry of selection.entries) {

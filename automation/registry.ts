@@ -389,11 +389,20 @@ export async function reserveUnit(db: Store, id: string, p: StartPermit, now: nu
         ['NEW_EMPTY', 'CLEAN_EMPTY'].includes(wal.disposition),
       'UNSAFE_REOPEN',
     );
-    changes.push(
-      unit === 'collector'
-        ? put(row, { ...wal, startId, revision: p.revision, disposition: 'OPEN' })
-        : check(row),
-    );
+    if (unit === 'collector') {
+      // The per-start INTERVAL audit remains immutable. A crash of this new
+      // writer must never be compared with the previous writer's final digest.
+      const opened = { ...wal, startId, revision: p.revision, disposition: 'OPEN' };
+      delete opened.journalDigest;
+      delete opened.gateDigest;
+      delete opened.lastDispositionAt;
+      if (opened.drainedRoutes) {
+        opened.drainedRoutes = { ...opened.drainedRoutes };
+        for (const route of p.routes) if (route !== 'main') delete opened.drainedRoutes[route];
+        if (!Object.keys(opened.drainedRoutes).length) delete opened.drainedRoutes;
+      }
+      changes.push(put(row, opened));
+    } else changes.push(check(row));
   }
   return changes;
 }

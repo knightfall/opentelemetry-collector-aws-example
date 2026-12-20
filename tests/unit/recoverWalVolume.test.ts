@@ -10,6 +10,7 @@ import {
 } from '../../automation/recovery-evidence.js';
 import { performanceFor, lockExpiry, verifyCopy } from '../../automation/recovery-storage.js';
 import { queueId } from '../../collector/render/routes.js';
+import { verifiedInventory } from '../../scripts/ubuntu/reader.js';
 import type {
   ReaderEvidence,
   Recovery,
@@ -150,6 +151,91 @@ it('selects only nonempty approved historical queues and accounts for all other 
     items: 7,
     dispatched: 1,
   });
+});
+
+it('accepts a structurally idle file only with independent proof it was never written', () => {
+  const id = queueId('a', 'metrics');
+  const empty = {
+    id,
+    first: 0,
+    next: 0,
+    pending: 0,
+    dispatched: 0,
+    items: 0,
+    decodable: false,
+    digest: hash(''),
+    itemDigest: hash(id + '\0'),
+    uninitialized: true as const,
+  };
+  const raw = rows.map((row) => (row.id === id ? empty : row));
+  const read = (values: unknown[]) =>
+    verifiedInventory(
+      Buffer.from(JSON.stringify(values)),
+      rows.map((row) => row.id),
+    );
+  const report = { ...reader, ...read(raw) };
+  const proof = baseline.map((q) =>
+    queueId(q.route, q.signal) === id
+      ? { ...q, admitted: '0', delivered: '0', neverWritten: true as const }
+      : q,
+  );
+  expect(inventory(report, proof).queues).toEqual([queueId('a', 'logs')]);
+  expect(() => inventory(report, baseline)).toThrow('UNRECONCILED_QUEUE');
+  expect(() =>
+    inventory(
+      report,
+      proof.map(({ neverWritten: _unused, ...q }) => q),
+    ),
+  ).toThrow('UNRECONCILED_QUEUE');
+  for (const fault of [
+    { first: 1, next: 1 },
+    { digest: hash('row') },
+    { items: 1 },
+    { decodable: true },
+    { uninitialized: false },
+  ]) {
+    expect(() => read(raw.map((row) => (row.id === id ? { ...row, ...fault } : row)))).toThrow();
+  }
+});
+
+it('binds all three dormant queues to the last clean interval and never selects them', () => {
+  const current = baseline.filter((q) => q.route !== 'b');
+  const cleared = baseline
+    .filter((q) => q.route === 'b')
+    .map((q) => ({
+      ...q,
+      pending: '0',
+      delivered: q.admitted,
+      itemDigest: cohort(queueId(q.route, q.signal), 0),
+    }));
+  const disk = rows.map((row) =>
+    row.id === queueId('b', 'logs')
+      ? {
+          ...row,
+          next: row.first,
+          pending: 0,
+          dispatched: 0,
+          items: 0,
+          itemDigest: cohort(row.id, 0),
+        }
+      : row,
+  );
+  const scan = { ...reader, queues: disk, inventoryDigest: hash(JSON.stringify(disk)) };
+  const select = (history: Interval['queues'], data = scan) =>
+    verifyInventory(projection, data, ['main', 'a'], current, ['a'], history);
+  const selection = select(cleared);
+  expect(selection.entries).toHaveLength(9);
+  expect(selection.queues).toEqual([queueId('a', 'logs')]);
+  expect(
+    selection.entries.filter((q) => q.route === 'b').every((q) => q.disposition === 'CLEARED'),
+  ).toBe(true);
+  expect(() => select([])).toThrow();
+  expect(() => select(cleared.slice(1))).toThrow();
+  expect(() =>
+    select(cleared, { ...scan, queues: rows, inventoryDigest: hash(JSON.stringify(rows)) }),
+  ).toThrow();
+  expect(() => select(baseline.filter((q) => q.route === 'b'))).toThrow();
+  expect(() => verifyInventory(projection, scan, ['main', 'a'], current, ['b'], cleared)).toThrow();
 });
 
 it('blocks missing, unverified, damaged or inconsistent offline inventory and journal gaps', () => {
