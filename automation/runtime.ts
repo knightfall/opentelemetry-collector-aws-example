@@ -174,6 +174,7 @@ export class Run {
   readonly deadline: number;
   readonly input: WorkflowInput;
   private lastMaintenance = 0;
+  private releasing: LeaseRef | undefined;
   private lastHeartbeat = 0;
   private hookAttempt: string | undefined;
   private hookFinished = false;
@@ -212,7 +213,9 @@ export class Run {
     if (now - this.lastMaintenance >= 40) {
       const state = await active(this.db, this.ref, now);
       await guardLeases(this.db, this.row.parentLeases ?? [], now, 0);
-      for (const l of this.owned) await renew(this.db, l, now);
+      // Release validates the exact receipt or live claim itself. Its checkpoint
+      // may be missing even though the next owner has already taken the lock.
+      for (const l of this.owned) if (l !== this.releasing) await renew(this.db, l, now);
       await this.db.write([
         put(state.work, { ...state.work.value, updatedAt: now, progress: this.phase }),
       ]);
@@ -303,19 +306,20 @@ export class Run {
           this.row.workflow === 'deployConfiguration',
         'NOT_DEPLOYER',
       );
-    await this.read('release', (now) =>
-      release(
-        this.db,
-        l,
-        now,
-        complete
-          ? async () => {
-              const { guards } = await active(this.db, this.ref, now);
-              return [...guards, ...(await complete(now))];
-            }
-          : undefined,
-      ),
-    );
+    this.releasing = l;
+    try {
+      await this.read('release', (now) =>
+        release(
+          this.db,
+          l,
+          now,
+          complete ? () => complete(now) : undefined,
+          this.leases.slice(0, -1),
+        ),
+      );
+    } finally {
+      this.releasing = undefined;
+    }
     this.leases.pop();
     this.owned.pop();
   }

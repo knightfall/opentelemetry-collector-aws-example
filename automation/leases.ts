@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { HostLease } from '../scripts/ubuntu/contract.js';
 import {
   deployment,
@@ -237,20 +238,31 @@ export async function release(
   ref: LeaseRef,
   now: number,
   extra?: () => Promise<Change[]>,
+  outer: readonly LeaseRef[] = [],
 ) {
-  const record = await db.get<LeaseRef>(receipt(ref, 'RELEASE'));
+  const { guards } = await active(db, ref, now);
+  guards.push(...(await guardLeases(db, outer, now, 0)));
+  const record = await db.get<LeaseRef & { releasedAt: number; completion?: true }>(
+    receipt(ref, 'RELEASE'),
+  );
   if (record.value) {
+    const { releasedAt, completion, ...claim } = record.value;
     requireEvidence(
-      record.value.generation === ref.generation && record.value.resource === ref.resource,
+      isDeepStrictEqual(claim, ref) &&
+        Number.isSafeInteger(releasedAt) &&
+        releasedAt <= now &&
+        completion === (extra ? true : undefined),
       'RELEASE_CONFLICT',
     );
+    await db.write([...guards, check(record)]);
     return;
   }
   const old = await held(db, ref, now);
   requireEvidence(!old.value.outstanding?.length, 'OUTSTANDING_ACTION');
   await db.write([
+    ...guards,
     { ...put(old, { generation: ref.generation }), validAfter: now },
-    put(record, { ...ref, releasedAt: now }),
+    put(record, { ...ref, releasedAt: now, ...(extra ? { completion: true } : {}) }),
     ...((await extra?.()) ?? []),
   ]);
 }
