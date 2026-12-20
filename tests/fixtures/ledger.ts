@@ -19,7 +19,14 @@ type Request = {
   attempt: number;
 };
 type Entry = Request & { time: number; id: string; result: Result };
-type Receipt = { role: Role; signal: Signal; unit: string; id: string };
+type Receipt = {
+  role: Role;
+  signal: Signal;
+  unit: string;
+  id: string;
+  records?: number;
+  families?: readonly (typeof metricFamilies)[number][];
+};
 
 export const deterministicId = (key: string) =>
   createHash('sha256').update(key).digest('hex').slice(0, 32);
@@ -105,20 +112,25 @@ export function compare(entries: Entry[], actual: Receipt[]) {
     if (byId.has(id)) throw new Error('Duplicate admission key');
     byId.set(id, row);
     if (result !== 'accepted') continue;
-    for (const unit of signal === 'metrics' ? metricFamilies : [signal])
+    for (const unit of signal === 'metrics' ? metricFamilies : [signal]) {
       expected.add(key({ id, signal, unit, role: 'main' }));
-    if (variant[0] === '1') expected.add(key({ id, signal, unit: signal, role: 'a' }));
-    if (variant[1] === '1') expected.add(key({ id, signal, unit: signal, role: 'b' }));
+      if (variant[0] === '1') expected.add(key({ id, signal, unit, role: 'a' }));
+      if (variant[1] === '1') expected.add(key({ id, signal, unit, role: 'b' }));
+    }
   }
   const received = new Set<string>();
   for (const receipt of actual) {
     const row = byId.get(receipt.id);
     if (!row) throw new Error('Unattributed destination receipt');
-    const tag = key(receipt);
+    // Preserve the observed resource count for each optional receiver.
     row.observed[receipt.role]++;
-    if (!expected.has(tag)) row.unexpected++;
-    else if (received.has(tag)) row.duplicates++;
-    received.add(tag);
+    for (const unit of receipt.families ?? [receipt.unit]) {
+      const tag = key({ ...receipt, unit });
+      const count = receipt.records ?? 1;
+      if (!expected.has(tag)) row.unexpected += count;
+      else row.duplicates += received.has(tag) ? count : count - 1;
+      received.add(tag);
+    }
   }
   for (const tag of expected) if (!received.has(tag)) byId.get(tag.split(':')[0]!)!.missing++;
   return [...cells.values()];
@@ -170,10 +182,21 @@ export async function receipts(
   }
   for (const role of ['a', 'b'] as const)
     for (const receipt of pair[role].accepted) {
-      const { signal, id, count } = receipt;
-      if (count !== (signal === 'metrics' ? 5 : 1))
-        throw new Error('Optional destination count mismatch');
-      actual.push({ id, signal, unit: signal, role });
+      const { signal, id, count, families } = receipt;
+      if (!Number.isSafeInteger(count) || count <= 0)
+        throw new Error('Invalid optional destination count');
+      if (signal === 'metrics') {
+        if (
+          !Array.isArray(families) ||
+          families.length !== count ||
+          !families.every((f) => metricFamilies.includes(f))
+        )
+          throw new Error('Unverified optional metric families');
+        actual.push({ id, signal, unit: signal, role, families });
+      } else {
+        if (families !== undefined) throw new Error('Unexpected metric families');
+        actual.push({ id, signal, unit: signal, role, records: count });
+      }
     }
   return actual;
 }
