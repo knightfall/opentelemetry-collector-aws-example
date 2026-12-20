@@ -456,3 +456,108 @@ it.each(['park', 'uncovered', 'completed', 'regressed'] as const)(
   },
   30000,
 );
+
+it.each(['expired', 'writer', 'already-stopping', 'deadline'] as const)(
+  'resamples a stale final window only before a stop and with the same writer (%s)',
+  async (fault) => {
+    const t = await setup();
+    if (fault === 'deadline')
+      await t.seed('INVENTORY', { ...t.s, policy: { drainTimeoutSeconds: 50 } });
+    vi.mocked(health.targets).mockImplementation(async () => {
+      if (t.effects.filter((e) => e === 'inspect').length === 3) {
+        t.advance(16);
+        if (fault === 'writer')
+          await t.seed('START#' + instanceId + '#first', { ...p, invocationId: 'other' });
+        if (fault === 'already-stopping')
+          await t.seed('STOP#' + instanceId + '#first', { gateDigest: 'other' });
+      }
+      return true;
+    });
+    const outcome = await t.invoke();
+    if (fault === 'expired') {
+      expect(outcome).toMatchObject({ status: 'SUCCEEDED', phase: 'DRAINED' });
+      expect(t.effects.slice(0, 7)).toEqual([...Array<string>(6).fill('inspect'), 'stop']);
+      expect(t.effects.filter((e) => e === 'stop')).toHaveLength(1);
+      expect((await t.db.get(deployment(t.s.id, 'LOCK#WAL#' + volumeId))).value).toEqual({
+        generation: 2,
+      });
+    } else {
+      expect(outcome).toMatchObject({ status: 'BLOCKED' });
+      expect(t.effects).not.toContain('stop');
+    }
+  },
+  30000,
+);
+
+it.each(['settles', 'starts', 'gap', 'unexplained', 'regression', 'active'] as const)(
+  'requires independent journal and sender agreement after a parked call moves (%s)',
+  async (fault) => {
+    const t = await setup('park');
+    const invoke = vi.mocked(aws.invokeControl).getMockImplementation()!;
+    const observe = vi.mocked(commands.inspect).getMockImplementation()!;
+    vi.mocked(commands.inspect).mockImplementation(async (...args) => {
+      const x = await observe(...args);
+      const moved = await args[0].read('test-racing-call', async () =>
+        t.effects.includes('coverage'),
+      );
+      const q = x.drain!.queues.find((q) => q.destination === 'a' && q.signal === 'logs')!;
+      if (fault === 'starts' && !moved) {
+        q.inFlight = 0;
+        q.pendingBytes = 100;
+      }
+      if (fault !== 'starts' && fault !== 'unexplained' && moved) q.inFlight = 0;
+      return x;
+    });
+    vi.mocked(aws.invokeControl).mockImplementation(async (s, name, request) => {
+      const response = await invoke(s, name, request);
+      if (name !== 'readJournal') return response;
+      const result = response as {
+        queues: {
+          route: string;
+          signal: string;
+          persistedItems: string;
+          dispatchedCalls: number;
+          delivered: string;
+          pending: string;
+        }[];
+        through: string;
+      };
+      const item = result.queues.find(
+        (q) => q.route === (fault === 'active' ? 'main' : 'a') && q.signal === 'logs',
+      )!;
+      if ('kind' in request && request.kind === 'park-coverage') {
+        if (fault === 'gap') result.queues.pop();
+        if (fault === 'regression' && t.effects.filter((e) => e === 'coverage').length > 1)
+          result.through = '4';
+        if (fault !== 'starts') {
+          item.persistedItems = fault === 'active' ? '1' : '0';
+          item.dispatchedCalls = fault === 'active' ? 1 : 0;
+        }
+      } else if (fault === 'settles') {
+        item.delivered = '1';
+        item.pending = '0';
+      }
+      return response;
+    });
+    const outcome = await t.invoke();
+    if (fault === 'settles' || fault === 'starts') {
+      expect(outcome).toMatchObject({ status: 'SUCCEEDED', phase: 'DRAINED' });
+      expect(t.effects.slice(0, 9)).toEqual([
+        'inspect',
+        'inspect',
+        'inspect',
+        'coverage',
+        'inspect',
+        'inspect',
+        'inspect',
+        'coverage',
+        'stop',
+      ]);
+      expect(t.effects.filter((e) => e === 'stop')).toHaveLength(1);
+    } else {
+      expect(outcome).toMatchObject({ status: 'BLOCKED' });
+      expect(t.effects).not.toContain('stop');
+    }
+  },
+  30000,
+);

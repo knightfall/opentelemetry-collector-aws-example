@@ -92,6 +92,74 @@ export type StopGate = {
   coverage?: { observedAt: number; digest: string; through: string; windowDigest: string };
 };
 
+type Coverage = ReturnType<typeof validateCoverage>;
+export type MovingCoverage = { prior: HostInspection; result: Coverage };
+
+function compareCoverage(x: HostInspection, result: Coverage, parked: readonly Destination[]) {
+  const queues = x.drain?.queues;
+  requireEvidence(queues && queues.length === result.queues.length, 'PARK_COVERAGE_GAP');
+  let matches = true;
+  for (const q of queues) {
+    const item = result.queues.find((r) => r.route === q.destination && r.signal === q.signal);
+    requireEvidence(
+      item &&
+        q.inFlight !== null &&
+        q.pendingBytes !== null &&
+        BigInt(item.persistedItems) >= BigInt(item.dispatchedCalls),
+      'PARK_COVERAGE_GAP',
+    );
+    const pending = q.inFlight > 0 || q.pendingBytes > 0;
+    const recorded = BigInt(item.persistedItems) > 0n;
+    requireEvidence(!(pending || recorded) || parked.includes(q.destination), 'PARK_COVERAGE_GAP');
+    if (item.dispatchedCalls === q.inFlight && pending === recorded) continue;
+    // Only a dispatch from an existing backlog or settlement of an outstanding
+    // call can explain a mismatch. A new admission never qualifies.
+    requireEvidence(
+      pending &&
+        (item.dispatchedCalls < q.inFlight ||
+          (item.dispatchedCalls > q.inFlight && q.pendingBytes > 0) ||
+          (!recorded && q.pendingBytes > 0)),
+      'PARK_COVERAGE_GAP',
+    );
+    matches = false;
+  }
+  return matches;
+}
+
+// The journal raced the last sample. Confirm its exact new dispatch counts
+// on the same quiescent writer before beginning a wholly new window.
+export function confirmProgress(
+  x: HostInspection,
+  movement: MovingCoverage,
+  parked: Destination[],
+) {
+  const { prior, result } = movement;
+  const before = prior.drain,
+    after = x.drain;
+  requireEvidence(
+    before &&
+      after &&
+      x.sampledAt >= result.observedAt &&
+      before.accepted === after.accepted &&
+      before.refused === after.refused &&
+      after.activeConnections === 0 &&
+      before.uptime !== null &&
+      after.uptime !== null &&
+      after.uptime > before.uptime &&
+      before.queues.every((q) =>
+        after.queues.some(
+          (next) =>
+            next.destination === q.destination &&
+            next.signal === q.signal &&
+            next.capacityBytes === q.capacityBytes &&
+            (parked.includes(q.destination) || q.failures === next.failures),
+        ),
+      ) &&
+      compareCoverage(x, result, parked),
+    'PARK_COVERAGE_GAP',
+  );
+}
+
 // Only the independent journal can attest that outstanding calls remain
 // recoverable from persistent storage. This evidence never certifies exit.
 export async function protectPark(
@@ -100,8 +168,9 @@ export async function protectPark(
   x: HostInspection,
   gate: StopGate,
   deadline: number,
-): Promise<StopGate> {
-  if (!gate.parked.length) return gate;
+  previousThrough?: string,
+): Promise<StopGate | MovingCoverage> {
+  if (!gate.parked.length && !previousThrough) return gate;
   requireEvidence(p.volumeId && p.queueGeneration && x.drain, 'NO_QUEUE_IDENTITY');
   const query: CoverageRequest = {
     schemaVersion: 1,
@@ -115,39 +184,30 @@ export async function protectPark(
     sampledAt: x.sampledAt,
     gateDigest: gate.gateDigest,
   };
-  const proof = await w.read(
+  const result = await w.read(
     'attest-parked-work',
     async (now) => {
+      requireEvidence(x.sampledAt >= now - 15, 'STALE_DRAIN');
       const result = validateCoverage(query, await invokeControl(w.s, 'readJournal', query));
-      const queues = x.drain!.queues;
       requireEvidence(
-        result.observedAt >= now - 15 &&
-          result.observedAt <= now + 5 &&
-          result.queues.length === queues.length &&
-          queues.every((q) => {
-            const item = result.queues.find(
-              (r) => r.route === q.destination && r.signal === q.signal,
-            );
-            const pending = (q.inFlight ?? 0) > 0 || (q.pendingBytes ?? 0) > 0;
-            return (
-              item &&
-              item.dispatchedCalls === q.inFlight &&
-              (pending
-                ? gate.parked.includes(q.destination) && BigInt(item.persistedItems) > 0n
-                : BigInt(item.persistedItems) === 0n)
-            );
-          }),
+        result.observedAt >= now - 15 && result.observedAt <= now + 5,
         'PARK_COVERAGE_GAP',
       );
-      return {
-        observedAt: result.observedAt,
-        digest: result.digest,
-        through: result.through,
-        windowDigest: query.gateDigest,
-      };
+      requireEvidence(
+        !previousThrough || BigInt(result.through) >= BigInt(previousThrough),
+        'JOURNAL_REGRESSION',
+      );
+      return result;
     },
     deadline,
   );
+  if (!compareCoverage(x, result, gate.parked)) return { prior: x, result };
+  const proof = {
+    observedAt: result.observedAt,
+    digest: result.digest,
+    through: result.through,
+    windowDigest: query.gateDigest,
+  };
   return { ...gate, coverage: proof, gateDigest: hash(canonical(proof)) };
 }
 export async function stopUnits(
@@ -157,6 +217,7 @@ export async function stopUnits(
   x: HostInspection,
   gate: StopGate,
   limit: number,
+  authorizeBy = limit,
 ) {
   const id = p.instanceId;
   sameProcess(p, x);
@@ -202,6 +263,7 @@ export async function stopUnits(
           stopExpiresAt: Math.min(now + 90, deadline),
         });
         if (unit.unit === 'collector') {
+          requireEvidence(now < authorizeBy, 'DRAIN_TIMEOUT');
           requireEvidence(gate.times.length && gate.times.at(-1)! >= now - 15, 'STALE_DRAIN');
           if (role === 'ingress' && p.volumeId) {
             const wal = await required<WalRecord>(w.db, walKey(w.s.id, p.volumeId));
