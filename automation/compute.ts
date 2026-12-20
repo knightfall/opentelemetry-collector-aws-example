@@ -10,6 +10,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { bounded, config, ledger, type Scope } from './aws.js';
 import type { HostPolicy } from '../scripts/ubuntu/contract.js';
 import { matchesNetwork } from '../scripts/ubuntu/network.js';
+import {
+  matchesHostCapacity,
+  readHostVolumes,
+  type CapacityCheck,
+} from '../scripts/ubuntu/host-capacity.js';
 import { required } from './store.js';
 import { groupName } from './admission.js';
 import { deployment, instanceId, volumeId, requireEvidence, type Role } from './contracts.js';
@@ -91,7 +96,12 @@ export function instanceView(
     ...(data?.VolumeId ? { wal: data.VolumeId } : {}),
   };
 }
-export async function inspectInstance(s: Scope, id: string, role: Role | 'replay') {
+export async function inspectInstance(
+  s: Scope,
+  id: string,
+  role: Role | 'replay',
+  check: CapacityCheck = 'attached',
+) {
   requireEvidence(instanceId.safeParse(id).success, 'INVALID_INSTANCE');
   const { Reservations: reservations, NextToken } = await compute(s).send(
     new DescribeInstancesCommand({ InstanceIds: [id] }),
@@ -122,6 +132,10 @@ export async function inspectInstance(s: Scope, id: string, role: Role | 'replay
       matchesNetwork(node, policy.network),
     'HOST_NETWORK_DRIFT',
   );
+  const volumes = await readHostVolumes(node, (VolumeIds) =>
+    compute(s).send(new DescribeVolumesCommand({ VolumeIds }), bounded()),
+  );
+  requireEvidence(matchesHostCapacity(node, policy, volumes, check), 'HOST_CAPACITY_DRIFT');
   return view;
 }
 export async function describeVolume(s: Scope, id: string): Promise<Volume> {

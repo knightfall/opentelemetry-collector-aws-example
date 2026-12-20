@@ -569,7 +569,7 @@ async function changeAttachment(
         return available(v) ? { state: 'verified', result: { at: now } } : { state: 'waiting' };
       if (v.State === 'available' || v.Attachments[0]?.State === 'attaching')
         return { state: 'waiting' };
-      const node = await inspectInstance(w.s, instance, scoped ? 'ingress' : 'replay');
+      const node = await inspectInstance(w.s, instance, scoped ? 'ingress' : 'replay', 'recovery');
       if (!node.wal) return { state: 'waiting' };
       requireEvidence(exactAttachment(v, node, env('WAL_KEY_ARN')), 'WRONG_ATTACHMENT');
       return { state: 'verified', result: { at: now } };
@@ -626,7 +626,7 @@ export async function moveCopy(
     async (now) => {
       const [v, node] = await Promise.all([
         describeVolume(w.s, id),
-        inspectInstance(w.s, instance, scoped ? 'ingress' : 'replay'),
+        inspectInstance(w.s, instance, scoped ? 'ingress' : 'replay', 'recovery'),
       ]);
       requireEvidence(
         verifyCopy(plan, v) === id &&

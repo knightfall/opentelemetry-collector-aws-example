@@ -14,6 +14,7 @@ import {
   DescribeVolumesModificationsCommand,
   EC2Client,
   type Instance,
+  type Volume,
 } from '@aws-sdk/client-ec2';
 import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
@@ -43,6 +44,7 @@ import type {
 } from './contract.js';
 import { validateAttachment, type Purpose } from './storage.js';
 import { matchesNetwork } from './network.js';
+import { matchesHostCapacity, readHostVolumes } from './host-capacity.js';
 import { now, trustedFile } from './system.js';
 
 // Use only the instance profile. Never accept endpoint, credential or region overrides from the caller.
@@ -57,6 +59,7 @@ const identitySchema = z.object({
   accountId: z.string().regex(/^\d{12}$/),
   architecture: z.literal('x86_64'),
   instanceId: z.string().regex(/^i-[0-9a-f]{17}$/),
+  instanceType: z.string().min(1),
   imageId: z.string().regex(/^ami-[0-9a-f]{17}$/),
   privateIp: z.string().refine(isIPv4),
   availabilityZone: z.string().regex(/^[a-z0-9-]+$/),
@@ -88,17 +91,11 @@ export function verifyIdentity(
   policy: HostPolicy,
   instance: Instance,
   cfg: BootstrapOptions,
+  volumes: Volume[],
 ): Host {
   const tag = (key: string) => instance.Tags?.find((t) => t.Key === key)?.Value;
   const templateId = tag('aws:ec2launchtemplate:id');
   const templateVersion = Number(tag('aws:ec2launchtemplate:version'));
-  const previous = policy.previousTemplate;
-  const predecessor =
-    previous &&
-    cfg.role !== 'wal-replay' &&
-    previous.id === templateId &&
-    previous.version === templateVersion &&
-    previous.amiId === id.imageId;
   const fleet =
     cfg.role === 'wal-replay' ? 'replay' : cfg.role === 'msk-egress' ? 'egress' : 'ingress';
   requireProof(
@@ -107,7 +104,8 @@ export function verifyIdentity(
       policy.region === id.region &&
       id.region === cfg.region &&
       policy.account === id.accountId &&
-      (policy.amiId === id.imageId || predecessor) &&
+      instance.InstanceType === id.instanceType &&
+      matchesHostCapacity(instance, policy, volumes) &&
       policy.availabilityZones.includes(id.availabilityZone) &&
       id.availabilityZone.startsWith(id.region) &&
       instance.InstanceId === id.instanceId &&
@@ -133,20 +131,23 @@ export function verifyIdentity(
 
 type Configuration = ReturnType<typeof options>;
 async function describedInstance(config: Configuration, id: Identity) {
-  const instances = await new EC2Client(config).send(
-    new DescribeInstancesCommand({ InstanceIds: [id.instanceId] }),
-  );
+  const ec2 = new EC2Client(config);
+  const instances = await ec2.send(new DescribeInstancesCommand({ InstanceIds: [id.instanceId] }));
   const reservation = instances.Reservations?.[0];
   const instance = reservation?.Instances?.[0];
   requireProof(
-    reservation &&
+    !instances.NextToken &&
+      reservation &&
       reservation.OwnerId === id.accountId &&
       instances.Reservations?.length === 1 &&
       reservation.Instances?.length === 1 &&
       instance,
     'INSTANCE_RESERVATION',
   );
-  return instance;
+  const volumes = await readHostVolumes(instance, (VolumeIds) =>
+    ec2.send(new DescribeVolumesCommand({ VolumeIds })),
+  );
+  return { instance, volumes };
 }
 
 export class HostCloud {
@@ -182,7 +183,7 @@ export class HostCloud {
     requireProof(id.region === cfg.region, 'REGION');
     const config = options(id.region);
     const db = DynamoDBDocumentClient.from(new DynamoDBClient(config));
-    const [policy, instance] = await Promise.all([
+    const [policy, { instance, volumes }] = await Promise.all([
       db.send(
         new GetCommand({
           TableName: 'otel-' + cfg.deploymentId + '-control',
@@ -193,7 +194,7 @@ export class HostCloud {
       describedInstance(config, id),
     ]);
     requireProof(policy.Item, 'MISSING_HOST_POLICY');
-    const host = verifyIdentity(id, policy.Item as HostPolicy, instance, cfg);
+    const host = verifyIdentity(id, policy.Item as HostPolicy, instance, cfg, volumes);
     return new HostCloud(host, cfg, config);
   }
 
@@ -363,8 +364,11 @@ export class HostCloud {
   }
 
   async revalidateIdentity() {
-    const instance = await describedInstance(this.config, this.host);
-    const verified = verifyIdentity(this.host, this.host.policy, instance, this.cfg);
+    const [{ instance, volumes }, policy] = await Promise.all([
+      describedInstance(this.config, this.host),
+      this.required<HostPolicy>('HOST_POLICY#' + this.cfg.role),
+    ]);
+    const verified = verifyIdentity(this.host, policy, instance, this.cfg, volumes);
     requireProof(
       this.host.templateId === verified.templateId &&
         this.host.templateVersion === verified.templateVersion,

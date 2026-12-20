@@ -98,7 +98,7 @@ async function resolveLaunch(w: Run, id: string, role: Role) {
       pointer(w.s, w.db),
       w.db.get<Rollout>(pendingKey(w.s.id)),
       group(w.s, role),
-      inspectInstance(w.s, id, role),
+      inspectInstance(w.s, id, role, 'launch'),
       w.db.get(deployment(w.s.id, 'BLOCK')),
     ]);
     requireQualified(installed.policies);
@@ -124,7 +124,14 @@ async function resolveLaunch(w: Run, id: string, role: Role) {
         : null,
       pending.value,
     );
-    return { choice, node, generation: policy.value.routeGeneration, buffer: installed.buffer };
+    // A concurrent launch on the approved predecessor must enroll the disk
+    // from that numbered template, even when the candidate has a larger WAL.
+    const prior = installed.policies.find((p) => p.role === 'ebs-ingress')?.previousTemplate;
+    const buffer =
+      installed.buffer.durability === 'ebs' && prior?.version === node.templateVersion
+        ? { ...installed.buffer, ...prior.capacity.wal }
+        : installed.buffer;
+    return { choice, node, generation: policy.value.routeGeneration, buffer };
   });
 }
 async function waitForGrant(w: Run, e: Enrollment, role: Role, op?: string) {

@@ -14,6 +14,7 @@ import type { Permissions } from '../stacks/permissions.js';
 import { renderBootstrap } from './bootstrap.js';
 import { names } from './names.js';
 import { walMapping } from './wal.js';
+import { rootDisk } from '../../scripts/ubuntu/host-capacity.js';
 
 type LiveGroup = Pick<Fleet, 'templateGeneration' | 'min' | 'desired' | 'max'> & {
   template: Fleet['acceptedTemplate'];
@@ -110,12 +111,14 @@ export function launchTemplate(
   ];
   const volumeKey = store.keys.volume.attrArn;
   const root = {
-    deviceName: '/dev/sda1',
+    deviceName: rootDisk.deviceName,
     ebs: {
       encrypted: true,
       kmsKeyId: volumeKey,
       volumeType: 'gp3',
-      volumeSize: 32,
+      volumeSize: rootDisk.size,
+      iops: rootDisk.iops,
+      throughput: rootDisk.throughput,
       deleteOnTermination: true,
     },
   };

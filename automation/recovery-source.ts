@@ -78,7 +78,7 @@ export async function closedSlots(w: Run, id: string) {
 
 export async function inStandby(w: Run, i: StandbyInput, az: string, volume?: string) {
   const [node, g, isolated, rollout, slots, hook] = await Promise.all([
-    inspectInstance(w.s, i.instanceId, 'ingress'),
+    inspectInstance(w.s, i.instanceId, 'ingress', 'recovery'),
     group(w.s, 'ingress'),
     targets(w.s, i.instanceId, false),
     gate(w),
