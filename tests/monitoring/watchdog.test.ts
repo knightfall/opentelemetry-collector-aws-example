@@ -53,6 +53,26 @@ const selector = {
   role: 'ingress' as const,
 };
 const h = initialHook(selector, 'attempt', 900);
+it('retains positive termination evidence across EC2 inventory expiry, never inferring it from absence', async () => {
+  const { db, aws, ingress } = fixture();
+  const terminated = key('TERMINATED#' + id);
+  await db.seed(key('WATCH#ingress'), { ids: [id], observedAt: 905 });
+  await watch(s, db, aws, 910);
+  expect((await db.get(terminated)).value).toBeUndefined();
+  ingress.machines.set(id, 'terminated');
+  await watch(s, db, aws, 920);
+  ingress.machines.clear();
+  await watch(s, db, aws, 1200);
+  expect((await db.get(terminated)).value).toEqual({
+    deploymentId: s.id,
+    account: s.account,
+    region: s.region,
+    instanceId: id,
+    role: 'ingress',
+    state: 'terminated',
+    observedAt: 920,
+  });
+});
 it('delegates an unseen wait to the sealed handler without requesting completion or copying a token', async () => {
   const { db, aws, ingress } = fixture();
   ingress.states.set(id, 'Terminating:Wait');

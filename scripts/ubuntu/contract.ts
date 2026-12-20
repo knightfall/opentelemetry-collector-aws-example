@@ -287,6 +287,7 @@ export type MountReceipt = {
   actionId?: string;
   freeBytes?: number;
   deviceBytes?: number;
+  filesystemBytes?: number;
 };
 export type SenderEvidence = {
   startId: string;

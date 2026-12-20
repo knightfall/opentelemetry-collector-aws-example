@@ -79,6 +79,8 @@ T42 implements `POST /dispositions` and T44 owns reconciliation under the separa
 
 On queued ownership changes wake the reconciler immediately and retry pending events in the minute sweep. Use direct broker observations, enrolled process evidence and fresh inspection when needed. The controller transactionally checks the live control rows and updates the [ownership record](protocol.md#guarded-partition-ownership). Only this path grants a new controller epoch. Require receipt and local callback sequence agreement before resuming a partition. Suppress stale acknowledgements.
 
+Return the exact committed pending receipt even if the asynchronous wake-up fails. Record only a bounded failure code. Unconfirmed writes and rejected callbacks give the caller no permission to dispatch. Recheck the writer and route when publishing grant proof. On loss of authority, conditionally close the exact event and epoch and put its receipt on hold in the same transaction. Preserve any successor. Record historical ownership only after a positive grant.
+
 On abrupt loss the reconciler proves the previous process or instance is fenced, verifies broker state and compares unresolved attempts with independent outcomes. Conditionally seal the exact failed epoch and record each evidence-backed disposition before granting a successor. Preserve unresolved claims and terminal holds pending authorized resolution. Do not infer failure from silence, time or reassignment. Keep unaffected partitions moving. Budget controller operations, API quotas and callback handoff time separately from claim traffic.
 
 ## Lifecycle guarantees and limits

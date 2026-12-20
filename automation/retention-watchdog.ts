@@ -353,8 +353,31 @@ async function monitorRole(
   const related = hooks.filter((row) => row.value.role === role);
   const active = related.filter((row) => !row.value.verified);
   const view = await aws.inventory(role, [...prior, ...active.map((row) => row.value.instanceId)]);
-  if (view.refreshing && !view.suspended) refreshing.add(role);
   const problems: Incident[] = [];
+  if (s.mode === 'ebs' && role === 'ingress') {
+    // Retain a positive EC2 observation before terminated instances disappear
+    // from inventory. This receipt alone never authorizes a detach or replay.
+    const departed = [...view.machines].filter(
+      ([id, state]) => state === 'terminated' && !view.states.has(id) && !view.members.has(id),
+    );
+    const failures = await visit(departed, async ([id]) => {
+      const row = await db.get(deployment(s.id, 'TERMINATED#' + id));
+      if (!row.value)
+        await db.write([
+          put(row, {
+            deploymentId: s.id,
+            account: s.account,
+            region: s.region,
+            instanceId: id,
+            role,
+            state: 'terminated',
+            observedAt: now,
+          }),
+        ]);
+    });
+    if (failures) problems.push({ at: now, reasonCode: 'TERMINATION_EVIDENCE' });
+  }
+  if (view.refreshing && !view.suspended) refreshing.add(role);
   const waits: HookSelector[] = [];
   if (!view.retention) problems.push({ at: now, reasonCode: 'INVALID_RETENTION_POLICY' });
   for (const [id, state] of view.states) {

@@ -34,6 +34,7 @@ export async function replayAuthority(
   now: number,
   plan?: { templateId: string; templateVersion: number; generation: number; ami: string },
 ) {
+  requireEvidence(!a.preserveOnly, 'PRESERVATION_ONLY');
   const inventory = await inventoryOf(w.db, w.s);
   requireQualified(inventory.policies, false);
   const generation = inventory.fleets.ingress.templateGeneration;

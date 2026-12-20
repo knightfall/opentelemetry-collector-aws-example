@@ -10,6 +10,8 @@ import {
   type WorkflowInput,
 } from './contracts.js';
 import { cancelPrepared } from './intents.js';
+import type { Lock } from './leases.js';
+import type { Source } from './recovery-state.js';
 import {
   checkBudget,
   changeState,
@@ -25,7 +27,7 @@ import { diskPressure, emit } from './metrics.js';
 import { limits, storageUsage, changesInProgress } from './quotas.js';
 import { durable, type Run } from './runtime.js';
 import { command, inspect } from './ssm.js';
-import { put, required, type Store } from './store.js';
+import { check, put, required, type Store } from './store.js';
 
 type Grow = Extract<WorkflowInput, { kind: 'grow' }>;
 export async function activeWal(db: Store, s: Scope, input: Grow) {
@@ -470,7 +472,12 @@ export async function expand(w: Run) {
       const m = await modification(w.s, wal.volumeId);
       const status = changeState(m, wal.volumeId, plan.size, plan.target, plan.startedAt);
       if (status === 'waiting') return null;
-      if (measuredAt) return { status, at: measuredAt };
+      requireEvidence(
+        m?.StartTime && Number.isFinite(m.StartTime.getTime()),
+        'MODIFICATION_CONFLICT',
+      );
+      const changeAt = Math.floor(m.StartTime.getTime() / 1000);
+      if (measuredAt) return { status, at: measuredAt, changeAt };
       const current = (await activeWal(w.db, w.s, input)).value;
       sameChange(current.growth, plan);
       requireEvidence(
@@ -488,12 +495,15 @@ export async function expand(w: Run) {
           p.total <= plan.target * GiB,
         'EXTENSION_METRICS',
       );
-      return { status, at: p.time };
+      return { status, at: p.time, changeAt };
     });
     if (state && (!measuredAt || state.status === 'completed')) {
       const complete = state.status === 'completed';
       await w.change(complete ? 'close-growth' : 'confirm-measurement', async (now) => {
-        const current = await required<WalRecord>(w.db, deployment(w.s.id, key));
+        const current = await required<WalRecord & { preservationId?: string }>(
+          w.db,
+          deployment(w.s.id, key),
+        );
         // Shutdown may have unmounted a measured filesystem while EC2 was still
         // optimizing. Bind completion to the original mapping even in that case.
         requireEvidence(
@@ -504,17 +514,40 @@ export async function expand(w: Run) {
         );
         const g = sameChange(current.value.growth, plan);
         if (g.phase === 'COMPLETED') return [];
+        // A retry after the first measurement committed must not write it
+        // again or recreate its already released queue reservation.
+        if (!complete && g.phase === 'EXTENDED' && g.measuredAt === state.at) return [];
+        // After measurement the reservation is gone. A custodian may already
+        // have read this exact growth record under the WAL lease, or sealed it
+        // and released the lease. Never rewrite either preservation witness.
+        const lock = g.measuredAt
+          ? await w.db.get<Lock>(deployment(w.s.id, 'LOCK#' + key))
+          : undefined;
         requireEvidence(
-          g.phase === 'EXTENDED' && (!g.measuredAt || g.measuredAt === state.at),
+          (!measuredAt || measuredAt === g.measuredAt) &&
+            g.phase === 'EXTENDED' &&
+            (!g.measuredAt || g.measuredAt === state.at),
           'GROWTH_FENCED',
         );
-        if (!measuredAt)
+        if (current.value.preservationId || lock?.value?.owner) {
+          // A live drain may hold this lease during ordinary unmount. Never
+          // supersede it or a preservation claim. Reconcile the result below.
+          requireEvidence(
+            complete &&
+              measuredAt &&
+              (current.value.preservationId ||
+                (lock?.value?.expiresAt && lock.value.expiresAt > now)),
+            'GROWTH_FENCED',
+          );
+          return [];
+        }
+        if (!g.measuredAt)
           requireEvidence(
             diskBinding(current.value).identity === diskBinding(wal).identity,
             'DISK_CHANGED',
           );
         return [
-          ...(measuredAt ? [] : await dequeue(w, current.value)),
+          ...(lock ? [check(lock)] : await dequeue(w, current.value)),
           put(current, {
             ...current.value,
             attachedAt: g.changedAt,
@@ -526,6 +559,43 @@ export async function expand(w: Run) {
           }),
         ];
       });
+      if (complete && measuredAt) {
+        // Read the committed result in a durable step. A local flag set by the
+        // transaction callback would be lost on checkpoint replay.
+        const outcome = await w.read('verify-optimization-owner', async () => {
+          const current = (
+            await required<WalRecord & Partial<Source>>(w.db, deployment(w.s.id, key))
+          ).value;
+          const g = sameChange(current.growth, plan);
+          requireEvidence(
+            current.volumeId === wal.volumeId &&
+              current.owner === wal.owner &&
+              current.mappingGeneration === plan.mappingGeneration &&
+              g.measuredAt === state.at,
+            'GROWTH_MAPPING',
+          );
+          if (g.phase === 'COMPLETED') return 'completed';
+          requireEvidence(g.phase === 'EXTENDED', 'GROWTH_FENCED');
+          if (!current.preservationId) return 'deferred';
+          requireEvidence(
+            current.protectedBy &&
+              (['PARKED', 'RETAINED'].includes(current.disposition) ||
+                (current.disposition === 'CLEARED' &&
+                  current.snapshotId &&
+                  current.recoveryStatus === 'CLEARED' &&
+                  current.lastRecovery === current.protectedBy)) &&
+              current.preservedChangeAt === state.changeAt,
+            'GROWTH_FENCED',
+          );
+          return 'preserved';
+        });
+        if (outcome === 'preserved')
+          return w.success('PRESERVATION_OWNS_GROWTH', wal.revision, true);
+        if (outcome === 'deferred') {
+          await w.wait(30);
+          continue;
+        }
+      }
       if (complete) return w.success('FILESYSTEM_VERIFIED', wal.revision);
       measuredAt = state.at;
     }

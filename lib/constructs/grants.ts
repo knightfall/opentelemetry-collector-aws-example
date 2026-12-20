@@ -19,6 +19,13 @@ export function assertGrants(rows: readonly Statement[]) {
       throw new Error('Unbounded action grant');
     if (actions.some((value) => value.startsWith('dynamodb:'))) {
       const keys = row.Condition?.['ForAllValues:StringLike']?.['dynamodb:LeadingKeys'];
+      const closing = actions.includes('dynamodb:UpdateItem');
+      if (
+        closing &&
+        (actions.length !== 1 ||
+          row.Condition?.StringEquals?.['dynamodb:EnclosingOperation'] !== 'TransactWriteItems')
+      )
+        throw new Error('Only transactional assignment closure can update a disposition');
       if (
         !actions.every((value) =>
           /^dynamodb:(GetItem|PutItem|UpdateItem|DeleteItem|ConditionCheckItem|Query)$/.test(value),
@@ -27,11 +34,12 @@ export function assertGrants(rows: readonly Statement[]) {
         !keys ||
         typeof keys === 'string' ||
         !keys.length ||
-        keys.some(
-          (v) =>
-            !/^(DEPLOY|HOOKTOKEN|APPROVAL|RELEASE)#[a-z0-9-]+$|^(HOST|OP|DISPOSITION)#[a-z0-9-]+#\*$/.test(
-              v,
-            ),
+        keys.some((v) =>
+          closing
+            ? !/^DISPOSITION#[a-z0-9-]+#\?{64}$/.test(v)
+            : !/^(DEPLOY|HOOKTOKEN|APPROVAL|RELEASE)#[a-z0-9-]+$|^(HOST|OP|DISPOSITION)#[a-z0-9-]+#\*$/.test(
+                v,
+              ),
         ) ||
         row.Condition?.Null?.['dynamodb:LeadingKeys'] !== 'false'
       ) {

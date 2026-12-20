@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { signals } from '../../lib/configuration/schema.js';
+import { workerMemoryMiB } from '../../lib/constructs/broker-policy.js';
 
 export type Pipeline = { receivers: string[]; processors: string[]; exporters: string[] };
 export type Pipelines = Record<string, Pipeline>;
@@ -74,8 +75,8 @@ export function verifyIngress(
 export function memoryLimiter(worker = false) {
   return {
     check_interval: '1s',
-    limit_mib: worker ? 16384 : 2048,
-    spike_limit_mib: worker ? 4096 : 512,
+    limit_mib: worker ? workerMemoryMiB.hard : 2048,
+    spike_limit_mib: worker ? workerMemoryMiB.spike : 512,
   };
 }
 export const healthCheck = () => ({ endpoint: '127.0.0.1:13133', path: '/healthz' });

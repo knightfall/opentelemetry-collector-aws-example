@@ -112,6 +112,13 @@ function automationLedger(grants: Grants, store: Storage, handler: Handler) {
     const keys = ['DISPOSITION#' + id + '#*'];
     grants.ledger(store.msk.dispositions.attrArn, keys, ['GetItem']);
     grants.ledger(store.msk.dispositions.attrArn, keys, ['PutItem', 'ConditionCheckItem'], true);
+    if (handler === 'reconciler')
+      grants.ledger(
+        store.msk.dispositions.attrArn,
+        ['DISPOSITION#' + id + '#' + '?'.repeat(64)],
+        ['UpdateItem'],
+        true,
+      );
   }
 }
 
@@ -297,7 +304,7 @@ export function handlerRole(scope: Stack, props: Environment, store: Storage, ha
       grants.invoke([
         'refreshCollectors',
         'updateCollectors',
-        ...(props.egress ? ['initializeOffsets', 'observeKafka'] : []),
+        ...(props.egress ? ['initializeOffsets', 'observeKafka'] : ['readJournal']),
       ]);
       inspectExecutions(grants, ['refreshCollectors', 'updateCollectors']);
       documentsFor(grants, ['inspect'], fleets);
