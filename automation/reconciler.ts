@@ -132,7 +132,7 @@ async function run(s: Scope, raw: unknown) {
     now: clock,
     status: (arn, target) => serviceStatus(s, arn, target),
     lookup: (target) => findNamedExecution(s, target),
-    validateStorage: (w) => validateStorageRetry(s, db, wal(), w),
+    validateStorage: (w) => validateStorageRetry(s, db, wal(), w, work.status),
     metric: (values, dims) => emit(s, values, dims),
   };
   if (event.kind === 'execution') return reconcileWork(s, work, event);

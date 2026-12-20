@@ -148,7 +148,8 @@ async function verifyRetry(s: Scope, db: Store, w: WorkRow, api: WorkServices) {
       { schemaVersion: 1, deploymentId: s.id, operationId: w.operationId, ...input },
       now,
     );
-  if (input.kind === 'grow' || input.kind === 'preserve') return api.validateStorage(w);
+  if (input.kind === 'grow' || input.kind === 'preserve' || input.kind === 'extend')
+    return api.validateStorage(w);
   if (input.kind === 'launch' || (input.kind === 'drain' && input.hookAttempt)) {
     const { value: h } = await required<Hook>(
       db,
@@ -188,7 +189,7 @@ async function verifyRetry(s: Scope, db: Store, w: WorkRow, api: WorkServices) {
   } else requireEvidence(w.parent && w.parentLeases?.length, 'ORPHAN_CHILD');
 }
 
-function validate(s: Scope, op: OperationRow, row: Present<WorkRow>) {
+export function validateWork(s: Scope, op: OperationRow, row: Present<WorkRow>) {
   const w = row.value;
   const ref = reference(w, w.workId, w.attempt);
   const expected = workKey(ref);
@@ -300,7 +301,7 @@ async function rejoinDeployment(
     required<WorkRow>(db, workKey(initial)),
     required<OperationRow>(db, operationKey(initial)),
   ]);
-  validate(s, op, row);
+  validateWork(s, op, row);
   requireEvidence(
     row.value.executionArn === result.data.executionArn &&
       row.value.payload === initial.payload &&
@@ -365,7 +366,7 @@ async function observe(
   eventArn?: string,
 ) {
   const original = record.value;
-  const ref = validate(s, original, first);
+  const ref = validateWork(s, original, first);
   const initial = first.value,
     db = api.dispatch.db;
   const prior = await db.get<Observed>(reviewKey(initial));
@@ -391,7 +392,7 @@ async function observe(
       await verifyRetry(s, db, initial, api);
       if (initial.input.kind === 'deploy')
         await rejoinDeployment(s, api, initial, initial.input.request);
-      else await startPrepared(api.dispatch, ref, api.now());
+      else await startPrepared(api.dispatch, ref, api.now(), initial);
     }
     return false;
   }
@@ -442,7 +443,7 @@ async function observe(
   ]);
   const op = current.value;
   if (op.attempt !== original.attempt) return false;
-  validate(s, op, row);
+  validateWork(s, op, row);
   const w = row.value;
   requireEvidence(w.executionArn === arn && sameDispatch(initial, w), 'WORK_CHANGED');
   if (

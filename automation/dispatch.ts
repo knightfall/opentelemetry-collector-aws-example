@@ -118,9 +118,15 @@ function prepare(
 }
 
 // A lost Invoke response never gets a new execution name or a new payload.
-export async function startPrepared(d: Dispatch, ref: WorkRef, now: number): Promise<string> {
+export async function startPrepared(
+  d: Dispatch,
+  ref: WorkRef,
+  now: number,
+  validated?: WorkRow,
+): Promise<string> {
   const key = workKey(ref);
   const { value: work } = await required<WorkRow>(d.db, key);
+  if (validated) requireEvidence(sameDispatch(validated, work), 'WORK_CHANGED');
   const exact = target(d, work.workflow, ref);
   requireEvidence(
     work.functionArn === exact.functionArn &&
