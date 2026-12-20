@@ -12,7 +12,7 @@ import {
 import { checkTemplate } from '../lib/releases/publish.js';
 import { loadRelease } from '../lib/releases/register.js';
 import type { HostPolicy, Routes, StartPermit } from '../scripts/ubuntu/contract.js';
-import { releaseFor } from './admission.js';
+import { releaseFor, releaseRecord } from './admission.js';
 import { bounded, config, env } from './aws.js';
 import { inventoryOf, type Installed } from './configureInventory.js';
 import { deployment, hash, operation, requireEvidence } from './contracts.js';
@@ -81,6 +81,25 @@ function approvedRuntime(
   return { ami: p.amiId, expiresAt: p.runtimeProof.expiresAt };
 }
 
+async function replayRoutes(w: Run, a: RecoveryApproval, now: number) {
+  const [routes, release] = await Promise.all([
+    required<Routes>(w.db, routeKey(w.s.id), 'REPLAY_REVOKED'),
+    releaseRecord(w.s, w.db, a.authorizationRevision),
+  ]);
+  requireEvidence(
+    release.value.candidate.sha256 === a.authorizationDigest &&
+      Number.isSafeInteger(release.value.approvalExpiresAt) &&
+      release.value.approvalExpiresAt > now + 60 &&
+      routes.value.phase === 'OPEN' &&
+      routes.value.routeGeneration === a.routeGeneration &&
+      Array.isArray(routes.value.allowed) &&
+      Array.isArray(release.value.eligible) &&
+      a.routes.every((r) => routes.value.allowed.includes(r) && release.value.eligible.includes(r)),
+    'REPLAY_REVOKED',
+  );
+  return { routes, release };
+}
+
 export async function preflightRegistration(w: Run, s: Source, a: RecoveryApproval, now: number) {
   const registration = await replayRegistration(w);
   const { generation, replay } = registration;
@@ -100,6 +119,7 @@ export async function preflightRegistration(w: Run, s: Source, a: RecoveryApprov
     'RUNTIME_NOT_APPROVED',
   );
   const { ami } = approvedRuntime(w, registration, { az: s.az, keyArn, binaryDigest }, a, now);
+  await replayRoutes(w, a, now);
   return { ami, generation, templateId: replay.templateId, templateVersion: replay.version };
 }
 
@@ -113,10 +133,9 @@ export async function replayAuthority(
   const registration = await replayRegistration(w);
   const { inventory, generation, replay, policy } = registration;
   const runtime = approvedRuntime(w, registration, s, a, now);
-  const [approved, routes, release, installed] = await Promise.all([
+  const [approved, { routes, release }, installed] = await Promise.all([
     authorization(w, now, a),
-    required<Routes>(w.db, routeKey(w.s.id)),
-    releaseFor(w.s, w.db, a.authorizationRevision),
+    replayRoutes(w, a, now),
     required<Installed>(w.db, deployment(w.s.id, 'INVENTORY')),
   ]);
   requireEvidence(
@@ -135,20 +154,21 @@ export async function replayAuthority(
       s.disposition === 'RETAINED' &&
       s.protectedBy === a.operationId &&
       a.revision === s.revision &&
-      a.manifestDigest === s.releaseDigest &&
-      release.candidate.sha256 === a.authorizationDigest &&
-      release.approvalExpiresAt > now + 60 &&
-      routes.value.phase === 'OPEN' &&
-      routes.value.routeGeneration === a.routeGeneration &&
-      a.routes.every((r) => routes.value.allowed.includes(r) && release.eligible.includes(r)),
+      a.manifestDigest === s.releaseDigest,
     'REPLAY_REVOKED',
   );
   return {
-    guards: [check(approved, now + 60), check(policy), check(routes), check(installed)],
+    guards: [
+      check(approved, now + 60),
+      check(policy),
+      check(routes),
+      check(release),
+      check(installed),
+    ],
     expiresAt: Math.min(
       w.deadline,
       a.expiresAt,
-      release.approvalExpiresAt,
+      release.value.approvalExpiresAt,
       runtime.expiresAt,
       s.lockExpiresAt,
     ),

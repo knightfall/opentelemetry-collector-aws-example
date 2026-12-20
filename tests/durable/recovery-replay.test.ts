@@ -24,7 +24,7 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import * as aws from '../../automation/aws.js';
-import { fleet } from '../../automation/admission.js';
+import { fleet, type Release } from '../../automation/admission.js';
 import { compute } from '../../automation/compute.js';
 import {
   deployment,
@@ -59,6 +59,7 @@ import type {
   MountReceipt,
   ReaderEvidence,
   Recovery,
+  Routes,
   Slot,
   StartPermit,
   Unit,
@@ -115,7 +116,7 @@ function identities(id: string, count: number, wrapper = 'first-second-third') {
   const ids = Array.from({ length: count }, (_, i) => '2.' + digest + '.' + i);
   return hash([id, ...ids, ''].join('\0'));
 }
-async function fixture() {
+async function fixture(authorizationRevision: 'r0043' | typeof revision = 'r0043') {
   const t = await harness('recoverWalVolume', request, recover);
   const { db, seed } = t,
     operationId = t.ref.operationId;
@@ -186,7 +187,8 @@ async function fixture() {
     return { m, candidate };
   }
   const original = await release(revision, 7);
-  const authorized = await release('r0043', 8);
+  const authorized = authorizationRevision === revision ? original : await release('r0043', 8);
+  const authorizedVersion = authorized.m.credentialVersions.a;
   const historical = original.m;
   const proof = {
     schemaVersion: 1,
@@ -200,7 +202,7 @@ async function fixture() {
     volumeId,
     manifestDigest: original.candidate.sha256,
     readerDigest: offlineReader.sha256,
-    authorizationRevision: 'r0043',
+    authorizationRevision,
     authorizationDigest: authorized.candidate.sha256,
     routeGeneration: 8,
     routes: ['a'],
@@ -679,7 +681,10 @@ async function fixture() {
       );
       if (args.verb === 'stage') {
         staged = r.phase === 'REPLAY_MOUNTED';
-        if (staged && (!mount?.writable || !r.replayConfig || r.credentialVersions?.a !== 8))
+        if (
+          staged &&
+          (!mount?.writable || !r.replayConfig || r.credentialVersions?.a !== authorizedVersion)
+        )
           throw new Error('unstaged mount');
         return { ...receipt, stagedRevision: revision };
       }
@@ -770,7 +775,7 @@ async function fixture() {
               JSON.stringify([
                 historical.artifacts.forwarder.sha256,
                 historical.routes.filter((v) => v.role === 'a'),
-                [['a', historical.credentialRefs.a, 8]],
+                [['a', historical.credentialRefs.a, authorizedVersion]],
               ]),
             );
       return {
@@ -1240,6 +1245,127 @@ it.each([
       volumeId,
       sourceStamp: baseline.stamp,
       reasonCode: 'RUNTIME_NOT_APPROVED',
+    });
+  },
+  30000,
+);
+
+it('guards replay once when the authorized and historical release are identical', async () => {
+  const t = await fixture(revision);
+  expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'PARKED' });
+  expect(t.effects.filter((effect) => effect === 'launch')).toHaveLength(1);
+  expect(await t.projection()).toMatchObject({
+    authorizationRevision: revision,
+    authorizationDigest: t.proof.manifestDigest,
+    credentialVersions: { a: 7 },
+    phase: 'HELD',
+  });
+}, 30000);
+
+it.each([
+  'short approval',
+  'approval at margin',
+  'wrong digest',
+  'ineligible release',
+  'mismatched release',
+  'missing release',
+  'missing policy',
+  'closed policy',
+  'wrong generation',
+  'withdrawn route',
+] as const)(
+  'rejects invalid replay authorization before acquiring the source lease for %s',
+  async (fault) => {
+    const t = await fixture();
+    const source = deployment(example.id, 'WAL#' + volumeId);
+    const baseline = await t.db.get(source);
+    const release = await t.db.get<Release>(releaseKey(example.id, t.proof.authorizationRevision));
+    const routes = await t.db.get<Routes>(deployment(example.id, 'ROUTES'));
+    if (fault === 'missing release' || fault === 'missing policy') {
+      await t.db.write([{ before: fault === 'missing release' ? release : routes, after: null }]);
+    } else if (fault === 'short approval' || fault === 'approval at margin') {
+      await t.db.seed(release.key, {
+        ...release.value,
+        approvalExpiresAt: t.now() + (fault === 'short approval' ? 30 : 60),
+      });
+    } else if (fault === 'wrong digest') {
+      await t.db.seed(release.key, {
+        ...release.value,
+        candidate: { ...release.value!.candidate, sha256: hash('other') },
+      });
+    } else if (fault === 'ineligible release') {
+      await t.db.seed(release.key, { ...release.value, eligible: ['main', 'b'] });
+    } else if (fault === 'mismatched release') {
+      await t.db.seed(release.key, { ...release.value, durability: 'msk' });
+    } else {
+      const patch = {
+        'closed policy': { phase: 'CLOSED' },
+        'wrong generation': { routeGeneration: t.proof.routeGeneration + 1 },
+        'withdrawn route': { allowed: ['main'] },
+      };
+      await t.db.seed(routes.key, { ...routes.value, ...patch[fault] });
+    }
+    const reasonCode =
+      fault === 'missing release'
+        ? 'UNREGISTERED_RELEASE'
+        : fault === 'mismatched release'
+          ? 'RELEASE_MISMATCH'
+          : 'REPLAY_REVOKED';
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED', reasonCode });
+    expect(t.effects).toEqual([]);
+    expect(await t.db.get(source)).toEqual(baseline);
+    expect((await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value).toBeUndefined();
+    expect((await t.db.get(operation(t.ref, 'QUARANTINE'))).value).toBeUndefined();
+    expect((await t.db.get(operation(t.ref, 'PREFLIGHT_REJECTED'))).value).toEqual({
+      volumeId,
+      approvalId: request.approvalId,
+      sourceStamp: baseline.stamp,
+      attempt: t.ref.attempt,
+      reasonCode,
+    });
+  },
+  30000,
+);
+
+it.each(['claimed', 'routes revoked', 'PREPARED', 'before issue transaction', 'ISSUING'] as const)(
+  'preserves quarantine for a replay authorization change after claim at %s',
+  async (phase) => {
+    const t = await fixture();
+    const source = deployment(example.id, 'WAL#' + volumeId);
+    const release = await t.db.get<Release>(releaseKey(example.id, t.proof.authorizationRevision));
+    const revoke = () =>
+      t.db.seed(release.key, { ...release.value, approvalExpiresAt: t.now() + 30 });
+    if (phase === 'claimed') onClaim(t, revoke);
+    else if (phase === 'routes revoked')
+      onClaim(t, async () => {
+        const routes = await t.db.get<Routes>(deployment(example.id, 'ROUTES'));
+        await t.db.seed(routes.key, { ...routes.value, allowed: ['main'] });
+      });
+    else if (phase === 'before issue transaction') {
+      const write = t.db.write.bind(t.db);
+      t.db.write = async (changes) => {
+        if (
+          changes.some((c) => c.before.key.sk === 'RECOVERY_LAUNCH#' + t.ref.operationId && c.after)
+        ) {
+          t.db.write = write;
+          await revoke();
+        }
+        await write(changes);
+      };
+    } else onLaunchPhase(t, phase, revoke);
+    expect(await t.invoke()).toMatchObject({
+      status: 'BLOCKED',
+      reasonCode: phase === 'before issue transaction' ? 'CONFLICT' : 'REPLAY_REVOKED',
+    });
+    expect(t.effects).toEqual(phase === 'ISSUING' ? ['launch'] : []);
+    expect((await t.db.get(operation(t.ref, 'PREFLIGHT_REJECTED'))).value).toBeUndefined();
+    expect((await t.db.get(source)).value).toMatchObject({
+      protectedBy: t.ref.operationId,
+      disposition: 'RETAINED',
+      recoveryStatus: 'QUARANTINED',
+    });
+    expect((await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value).toMatchObject({
+      owner: t.ref.operationId,
     });
   },
   30000,

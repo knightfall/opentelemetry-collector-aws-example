@@ -179,7 +179,12 @@ export async function rejectTemplate(
   reasonCode: string,
   claim?: { source: Protected; plan: WorkerIdentity },
 ) {
+  // A release or route revocation can be audited before the claim. After
+  // acquisition it must retain the source for independent reconciliation.
+  const beforeClaim =
+    !claim && ['REPLAY_REVOKED', 'UNREGISTERED_RELEASE', 'RELEASE_MISMATCH'].includes(reasonCode);
   if (
+    !beforeClaim &&
     ![
       'RECOVERY_CONFIGURATION',
       'UNSAFE_RECOVERY_TEMPLATE',
