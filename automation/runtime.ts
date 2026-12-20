@@ -47,6 +47,7 @@ export type External<T extends object> = {
   host?: PreparedHost;
   interval: number;
   seconds: number;
+  deadline?: number;
   prepare?: (now: number) => Promise<Change[]>;
   guard?: (now: number) => Promise<Change[]>;
   issue: (now: number) => Promise<string | undefined>;
@@ -354,8 +355,17 @@ export class Run {
       return intent.result as T;
     }
     requireEvidence(intent.phase !== 'FAILED' && intent.phase !== 'BLOCKED', 'ACTION_TERMINAL');
-    const until = Math.min(this.deadline, intent.createdAt + spec.seconds);
-    const outcome = await this.write(
+    // Leave a bounded step for a fenced terminal record. The observation
+    // deadline never grants another issue or extends the original work.
+    const until = Math.min(
+      this.deadline - 20,
+      spec.deadline ?? Infinity,
+      intent.createdAt + spec.seconds,
+    );
+    // Claim and service call must share a step. A checkpointed "claimed"
+    // boolean would allow replay to repeat the mutation. Retry only the
+    // conditional claim, with fresh work, leases and service preconditions.
+    const outcome = await this.read(
       'issue-' + verb,
       async (now) => {
         const claimed = await issue(this.db, this.ref, effect, now, () => spec.guard?.(now));
@@ -370,43 +380,53 @@ export class Run {
           // All other ambiguous errors go to readback. Never persist exceptions or RPC bodies.
           return { id: null, denied: reason(error, false) === 'ACCESS_DENIED' };
         }
-        if (serviceId) await observe(this.db, this.ref, effect, now, serviceId);
         return { id: serviceId ?? null, denied: false };
       },
       until,
     );
-    const maxPolls = Math.ceil(spec.seconds / spec.interval);
-    for (let poll = 0; poll < maxPolls && !outcome.denied; poll++) {
-      const verified = await this.read(
-        'observe-' + verb,
-        (now) => spec.observe(outcome.id ?? undefined, now, intent.createdAt),
-        until,
+    // A conflict recording an acknowledgement must never re-enter the RPC.
+    const serviceId = outcome.id ?? undefined;
+    if (serviceId)
+      await this.read('record-' + verb, (now) =>
+        observe(this.db, this.ref, effect, now, serviceId),
       );
-      if (verified.state === 'waiting') {
-        if (poll + 1 < maxPolls) await this.wait(spec.interval, until);
-        continue;
-      }
-      if (verified.state === 'verified') {
-        await this.read(
-          'verify-' + verb,
-          async (now) =>
-            settle(this.db, this.ref, effect, now, 'VERIFIED', verified.result, () =>
-              spec.commit?.(verified.result, now),
-            ),
+    let code = outcome.denied ? 'ACCESS_DENIED' : 'POLL_BUDGET_EXHAUSTED';
+    let provenFailure = outcome.denied;
+    const maxPolls = Math.ceil(spec.seconds / spec.interval);
+    try {
+      for (let poll = 0; poll < maxPolls && !outcome.denied && this.at < until; poll++) {
+        const verified = await this.read(
+          'observe-' + verb,
+          (now) => spec.observe(serviceId, now, intent.createdAt),
           until,
         );
-        return verified.result;
+        if (this.at >= until) break;
+        if (verified.state === 'waiting') {
+          if (poll + 1 === maxPolls || this.at + spec.interval >= until) break;
+          await this.wait(spec.interval, until);
+          continue;
+        }
+        if (verified.state === 'verified') {
+          await this.read(
+            'verify-' + verb,
+            async (now) =>
+              settle(this.db, this.ref, effect, now, 'VERIFIED', verified.result, () =>
+                spec.commit?.(verified.result, now),
+              ),
+            until,
+          );
+          return verified.result;
+        }
+        provenFailure = verified.state === 'failed';
+        code = verified.code;
+        break;
       }
-      await this.read('fail-' + verb, (now) =>
-        settle(this.db, this.ref, effect, now, verified.state === 'failed' ? 'FAILED' : 'BLOCKED', {
-          code: verified.code,
-        }),
-      );
-      throw new Blocked(verified.code);
+    } catch (error) {
+      if (!(error instanceof Blocked)) throw error;
+      if (error.code !== 'DEADLINE_EXCEEDED') code = error.code;
     }
-    const code = outcome.denied ? 'ACCESS_DENIED' : 'POLL_BUDGET_EXHAUSTED';
     await this.read('block-' + verb, (now) =>
-      settle(this.db, this.ref, effect, now, outcome.denied ? 'FAILED' : 'BLOCKED', { code }),
+      settle(this.db, this.ref, effect, now, provenFailure ? 'FAILED' : 'BLOCKED', { code }),
     );
     throw new Blocked(code);
   }
