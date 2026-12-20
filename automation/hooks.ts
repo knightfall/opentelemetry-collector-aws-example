@@ -28,6 +28,7 @@ export type Hook = HookSelector & {
   attemptId: string;
   startedAt: number;
   deadline: number;
+  disposalOf?: string;
   firstHeartbeat?: number;
   lastHeartbeat: number;
   maxGap: number;
@@ -41,7 +42,7 @@ export type Decision = {
   attemptId: string;
   instanceId: string;
   decision: 'CONTINUE' | 'ABANDON';
-  gate: 'LOCAL_READY' | 'DRAINED' | 'PRESERVE';
+  gate: 'LOCAL_READY' | 'DRAINED' | 'PRESERVE' | 'DISPOSAL';
   digest: string;
   at: number;
 };
@@ -147,7 +148,8 @@ export function decisionAllowed(h: Hook, d: Decision, now: number) {
     now < h.deadline &&
       now - h.lastHeartbeat <= 60 &&
       h.maxGap <= 60 &&
-      d.gate === (h.transition === 'launch' ? 'LOCAL_READY' : 'DRAINED'),
+      d.gate ===
+        (h.transition === 'launch' ? 'LOCAL_READY' : h.disposalOf ? 'DISPOSAL' : 'DRAINED'),
     'HOOK_NOT_SAFE',
   );
 }
@@ -177,6 +179,10 @@ export async function completeHook(w: Run, gate: Decision['gate'], digest: strin
       digest,
       at: now,
     };
+    requireEvidence(
+      h.value.disposalOf === (input.kind === 'drain' ? input.disposal?.priorAttemptId : undefined),
+      'DISPOSAL_MISMATCH',
+    );
     decisionAllowed(h.value, decision, now);
     requireEvidence(
       h.value.phase === 'WAITING' && h.value.attemptId === w.ref.operationId,

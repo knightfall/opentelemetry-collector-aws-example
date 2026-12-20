@@ -14,16 +14,20 @@ export type Incident = {
   operationId?: string;
 };
 
+export const incidentKey = (id: string, incident: Omit<Incident, 'at'>) =>
+  deployment(
+    id,
+    'INCIDENT#' +
+      hash(JSON.stringify([incident.reasonCode, incident.instanceId, incident.operationId])),
+  );
+
 // A watchdog cannot assert ownership of a worker lease. It can revoke admission independently.
 // Keep the first cause on BLOCK and one immutable receipt for each subsequent distinct incident.
 export async function fence(db: Store, id: string, incident: Incident) {
-  const sk =
-    'INCIDENT#' +
-    hash(JSON.stringify([incident.reasonCode, incident.instanceId, incident.operationId]));
   for (let attempt = 0; attempt < 3; attempt++) {
     const [block, record, pending] = await Promise.all([
       db.get<Incident>(blockKey(id)),
-      db.get<Incident>(deployment(id, sk)),
+      db.get<Incident>(incidentKey(id, incident)),
       db.get<Pending>(deployment(id, 'PENDING')),
     ]);
     const changes: Change[] = [];

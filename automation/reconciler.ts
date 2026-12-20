@@ -15,6 +15,7 @@ import {
 } from './aws.js';
 import { reconcileGroup } from './broker-reconcile.js';
 import { Blocked, requireEvidence } from './contracts.js';
+import { disposalRequest, requestDisposal } from './disposal-approval.js';
 import { functionArn } from './dispatch.js';
 import { emit } from './metrics.js';
 import { assignment, brokerSweep, checkAssignment, brokerMetrics } from './monitor-broker.js';
@@ -40,7 +41,7 @@ const pressure = bridge.extend({
   resources: z.tuple([z.string()]),
   detail: z.object({ alarmName: z.string(), state: z.object({ value: z.literal('ALARM') }) }),
 });
-const trigger = z.union([sweep, assignment, recoveryRequest, complete, pressure]);
+const trigger = z.union([sweep, assignment, recoveryRequest, disposalRequest, complete, pressure]);
 export function parseTrigger(s: Scope, event: unknown, now: number) {
   const result = trigger.safeParse(event);
   requireEvidence(result.success, 'INVALID_TRIGGER');
@@ -49,6 +50,7 @@ export function parseTrigger(s: Scope, event: unknown, now: number) {
     requireEvidence(
       e.deploymentId === s.id &&
         (e.kind === 'sweep' ||
+          e.kind === 'dispose' ||
           (e.kind === 'recover'
             ? s.mode === 'ebs'
             : s.mode === 'msk' && e.group.startsWith(s.id + '.'))),
@@ -112,6 +114,7 @@ async function run(s: Scope, raw: unknown) {
   const event = parseTrigger(s, raw, clock());
   const db = ledger(s),
     dispatch = dispatcher(s, db);
+  if (event.kind === 'dispose') return requestDisposal(s, dispatch, event, clock);
   if (event.kind === 'recover') return requestRecovery(s, dispatch, event, clock);
   const observe = (group: string, partition?: number) =>
     reconcileGroup(s, ledger(s, true), group, clock(), partition);

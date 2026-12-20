@@ -11,6 +11,7 @@ import {
   requireEvidence,
   type Role,
 } from './contracts.js';
+import { disposeRetained } from './dispose-retained.js';
 import { ingressWindow, sameProcess, targets } from './drain.js';
 import { preserveHook, completeHook, hookKey, type Hook } from './hooks.js';
 import { currentUnit, pendingKey, type Rollout } from './registry.js';
@@ -263,6 +264,7 @@ async function runDrain(w: Run) {
   };
 }
 export async function drain(w: Run) {
+  if (w.input.kind === 'drain' && w.input.disposal) return disposeRetained(w);
   let result;
   try {
     result = await runDrain(w);

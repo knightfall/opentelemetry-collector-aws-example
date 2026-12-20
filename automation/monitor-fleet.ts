@@ -15,6 +15,7 @@ import { hookNames, type HookSelector } from './hooks.js';
 export type FleetView = {
   role: Role;
   retention: boolean;
+  desired?: number;
   suspended: boolean;
   refreshing: boolean;
   // Keep EC2 inventory separate. A missing ASG entry is not evidence of termination.
@@ -137,7 +138,16 @@ async function inventory(s: Scope, role: Role, known: string[]): Promise<FleetVi
         r.Status ?? '',
       ),
   );
-  return { role, retention, suspended, refreshing, states, machines, members };
+  return {
+    role,
+    retention,
+    suspended,
+    refreshing,
+    states,
+    machines,
+    members,
+    ...(g.DesiredCapacity === undefined ? {} : { desired: g.DesiredCapacity }),
+  };
 }
 
 export function watchServices(s: Scope): WatchServices {

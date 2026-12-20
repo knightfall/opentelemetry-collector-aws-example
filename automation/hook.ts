@@ -27,6 +27,12 @@ import {
   type OperationRow,
   type Route,
 } from './contracts.js';
+import {
+  disposalAuthority,
+  disposalDigest,
+  disposalKey,
+  type Disposal,
+} from './disposal-intent.js';
 import { accept } from './dispatch.js';
 import {
   actionRequest,
@@ -44,7 +50,7 @@ import {
   type Decision,
 } from './hooks.js';
 import { fence } from './monitor-guard.js';
-import { check, put, required, type Store } from './store.js';
+import { check, put, required, type Store, type Present, type Change } from './store.js';
 
 type Sealed = HookSelector & {
   attemptId: string;
@@ -92,7 +98,7 @@ async function recover(s: Scope, secret: Sealed) {
   return Buffer.from(result.Plaintext).toString('utf8');
 }
 
-async function waitState(s: Scope, selector: HookSelector) {
+async function waitState(s: Scope, selector: HookSelector, disposal?: Disposal) {
   const expected = hookNames(s.id, selector.role, selector.transition);
   const { AutoScalingGroupName, LifecycleHookName } = expected;
   const [asg, live, configuration] = await Promise.all([
@@ -109,7 +115,10 @@ async function waitState(s: Scope, selector: HookSelector) {
   const hook = hooks?.[0];
   const node = live.AutoScalingInstances?.[0];
   requireEvidence(
-    hooks?.length === 1 &&
+    (!disposal ||
+      (asg.AutoScalingGroupARN === disposal.groupArn &&
+        asg.DesiredCapacity === disposal.desiredCapacity)) &&
+      hooks?.length === 1 &&
       hook?.LifecycleHookName === LifecycleHookName &&
       hook.AutoScalingGroupName === AutoScalingGroupName &&
       hook.DefaultResult === 'ABANDON' &&
@@ -129,8 +138,8 @@ async function waitState(s: Scope, selector: HookSelector) {
   );
   return { AutoScalingGroupName, LifecycleHookName };
 }
-async function target(s: Scope, selector: HookSelector, token?: string) {
-  const names = await waitState(s, selector);
+async function target(s: Scope, selector: HookSelector, token?: string, disposal?: Disposal) {
+  const names = await waitState(s, selector, disposal);
   return {
     ...names,
     ...(token ? { LifecycleActionToken: token } : { InstanceId: selector.instanceId }),
@@ -158,6 +167,74 @@ async function discoveryBound(s: Scope, db: Store, selector: HookSelector, now: 
   return prior.observedAt;
 }
 
+async function registerDisposal(
+  s: Scope,
+  db: Store,
+  selector: HookSelector,
+  current: Present<Hook>,
+  sealed: Present<Sealed>,
+  intent: Present<Disposal>,
+  token?: string,
+  issuedAt?: number,
+) {
+  const d = intent.value,
+    old = current.value,
+    received = clock(),
+    attemptId = d.operationId;
+  requireEvidence(
+    token &&
+      issuedAt &&
+      issuedAt >= d.issuedAt &&
+      issuedAt <= received + 5 &&
+      received - issuedAt <= 60 &&
+      old.attemptId === d.priorAttemptId &&
+      !old.verified &&
+      !old.disposalOf &&
+      old.role === d.role &&
+      old.instanceId === d.instanceId &&
+      old.transition === 'terminate' &&
+      d.phase === 'ISSUED' &&
+      sealed.value.attemptId === old.attemptId &&
+      sealed.value.fingerprint !== hash(token) &&
+      old.attemptId !==
+        'hook-' +
+          hash(JSON.stringify([s.id, selector.instanceId, selector.transition, hash(token)])),
+    'DISPOSAL_TOKEN',
+  );
+  const { op, guards } = await disposalAuthority(s, db, d, selector, received);
+  const [archive, secret] = await Promise.all([
+    db.get(deployment(s.id, 'ARCHIVED_HOOK#' + d.priorAttemptId)),
+    db.get<Sealed>(sealedKey(s, attemptId)),
+  ]);
+  requireEvidence(!archive.value && !secret.value, 'DISPOSAL_TOKEN_REUSED');
+  const at = await beat(s, selector, token);
+  const h = heartbeat(
+    {
+      ...initialHook(selector, attemptId, Math.min(issuedAt, received)),
+      firstHeartbeat: at,
+      disposalOf: old.attemptId,
+    },
+    at,
+  );
+  const encrypted = await protect(s, attemptId, token);
+  const retired: Sealed = {
+    ...selector,
+    attemptId: old.attemptId,
+    retiredAt: at,
+    ...(sealed.value.fingerprint ? { fingerprint: sealed.value.fingerprint } : {}),
+  };
+  await db.write([
+    check(intent),
+    check(op),
+    ...guards,
+    sealed.value.retiredAt ? check(sealed) : put(sealed, retired),
+    put(archive, old),
+    put(current, h),
+    put(secret, { ...selector, attemptId, encrypted, fingerprint: hash(token) }),
+  ]);
+  return { accepted: true, attemptId };
+}
+
 async function register(
   s: Scope,
   db: Store,
@@ -170,6 +247,26 @@ async function register(
   const fp = token ? hash(token) : undefined;
   if (existing) {
     const sealed = await required<Sealed>(db, sealedKey(s, existing.attemptId));
+    if (
+      selector.transition === 'terminate' &&
+      !existing.disposalOf &&
+      existing.phase !== 'WAITING'
+    ) {
+      const intent = await db.get<Disposal>(disposalKey(s.id, selector.instanceId));
+      if (intent.value)
+        return registerDisposal(
+          s,
+          db,
+          selector,
+          { ...current, value: existing },
+          sealed,
+          { ...intent, value: intent.value },
+          token,
+          issuedAt,
+        );
+    }
+    if (existing.disposalOf)
+      requireEvidence(token && issuedAt && sealed.value.fingerprint === fp, 'DISPOSAL_TOKEN');
     requireEvidence(
       !fp || !sealed.value.fingerprint || fp === sealed.value.fingerprint,
       'HOOK_TOKEN_MISMATCH',
@@ -240,6 +337,10 @@ async function register(
       ...(token ? { encrypted: await protect(s, attemptId, token), fingerprint: hash(token) } : {}),
     };
     changes.push(put(stored, secret));
+  }
+  if (hook.disposalOf) {
+    await db.write(changes);
+    return { accepted: true, attemptId };
   }
   const parked = await db.get<{ disabled?: Route[] }>(deployment(s.id, 'PENDING'));
   const previous = await db.get<{ parked: Route[] }>(deployment(s.id, 'HOOK_PLAN#' + attemptId));
@@ -341,6 +442,29 @@ async function action(
   );
   decisionAllowed(h, proof.value, clock());
   const { decision } = proof.value;
+  const guards: Change[] = [];
+  let disposal: Disposal | undefined;
+  if (h.disposalOf && decision === 'CONTINUE') {
+    const intent = await required<Disposal>(db, disposalKey(s.id, h.instanceId));
+    const d = intent.value;
+    requireEvidence(
+      d.phase === 'AUTHORIZED' &&
+        d.operationId === attemptId &&
+        d.priorAttemptId === h.disposalOf &&
+        d.activityId &&
+        d.authorizedAt &&
+        d.authorizedAt <= proof.value.at &&
+        (h.completingAt ?? clock()) - d.authorizedAt <= 30 &&
+        disposalDigest(d) === proof.value.digest &&
+        secret.value.encrypted &&
+        secret.value.fingerprint,
+      'DISPOSAL_UNPROVEN',
+    );
+    disposal = d;
+    const authority = await disposalAuthority(s, db, d, h, clock());
+    requireEvidence(authority.op.stamp === op.stamp, 'DISPOSAL_FENCED');
+    guards.push(check(intent), ...authority.guards);
+  }
   if (reconciling) {
     requireEvidence(
       h.decision === decision && h.completingAt && clock() - h.completingAt <= 30,
@@ -348,10 +472,10 @@ async function action(
     );
     if (!(await acceptedByService(s, h))) return { accepted: false, attemptId };
   } else {
-    const request = await target(s, h, await recover(s, secret.value));
+    const request = await target(s, h, await recover(s, secret.value), disposal);
     const claiming: Hook = { ...h, phase: 'COMPLETING', decision, completingAt: clock() };
     decisionAllowed(h, proof.value, clock());
-    await db.write([check(op), check(secret), check(proof), put(current, claiming)]);
+    await db.write([check(op), check(secret), check(proof), ...guards, put(current, claiming)]);
     await fleet(s).send(
       new CompleteLifecycleActionCommand({ ...request, LifecycleActionResult: decision }),
       bounded(),
@@ -376,6 +500,7 @@ async function action(
     role: h.role,
     transition: h.transition,
     retiredAt: completedAt,
+    ...(secret.value.fingerprint ? { fingerprint: secret.value.fingerprint } : {}),
   };
   await db.write([
     check(op),

@@ -25,6 +25,7 @@ import {
   type WorkRow,
 } from './contracts.js';
 import { functionArn, reference } from './dispatch.js';
+import { disposalKey, disposalDigest, type Disposal } from './disposal-intent.js';
 import type { DrainReceipt } from './drainCollector.js';
 import type { WalRecord } from './growth.js';
 import {
@@ -154,6 +155,69 @@ async function evidence(
   return guards;
 }
 
+async function disposalProof(
+  s: Scope,
+  db: Store,
+  h: Hook,
+  decision: Decision,
+  worker: WorkRow,
+  view: FleetView,
+  aws: WatchServices,
+  now: number,
+) {
+  const prior = h.disposalOf;
+  requireEvidence(
+    prior &&
+      worker.input.kind === 'drain' &&
+      worker.input.disposal?.priorAttemptId === prior &&
+      worker.outcome?.phase === 'DISPOSED',
+    'DISPOSAL_MISMATCH',
+  );
+  const [intent, archive, old, block] = await Promise.all([
+    required<Disposal>(db, disposalKey(s.id, h.instanceId)),
+    required<Hook>(db, deployment(s.id, 'ARCHIVED_HOOK#' + prior)),
+    required<OperationRow>(db, operationKey({ deploymentId: s.id, operationId: prior })),
+    required<Incident>(db, blockKey(s.id)),
+  ]);
+  const d = intent.value;
+  requireEvidence(
+    d.phase === 'DISPOSED' &&
+      d.activityId &&
+      d.authorizedAt &&
+      d.disposedAt &&
+      h.completedAt &&
+      d.issuedAt <= h.startedAt &&
+      h.startedAt <= d.authorizedAt &&
+      d.authorizedAt <= decision.at &&
+      h.completedAt <= d.disposedAt &&
+      d.disposedAt <= now + 5 &&
+      d.disposedAt < d.expiresAt &&
+      d.operationId === h.attemptId &&
+      d.priorAttemptId === prior &&
+      d.instanceId === h.instanceId &&
+      d.role === h.role &&
+      d.approvalId === worker.input.disposal.approvalId &&
+      decision.digest === disposalDigest(d) &&
+      archive.value.attemptId === prior &&
+      archive.value.instanceId === h.instanceId &&
+      archive.value.role === h.role &&
+      archive.value.transition === 'terminate' &&
+      !archive.value.verified &&
+      old.value.operationId === prior &&
+      (old.value.phase === 'BLOCKED' || old.value.phase === 'FAILED') &&
+      block.value.instanceId === h.instanceId &&
+      view.retention &&
+      view.desired === d.desiredCapacity &&
+      view.members.size === d.desiredCapacity &&
+      [...view.members].every((id) => view.states.get(id) === 'InService') &&
+      (s.mode === 'msk'
+        ? !d.volumeId
+        : d.volumeId && (await aws.detached(d.volumeId, h.instanceId, d.az)) === true),
+    'DISPOSAL_MISMATCH',
+  );
+  return [check(intent), check(archive), check(old), check(block)];
+}
+
 // Only the sealed handler may resolve a lifecycle action. Verification is a separate,
 // conditional record after the service confirms both the worker and the transition.
 async function reconcileHook(
@@ -281,7 +345,7 @@ async function reconcileHook(
     d.attemptId === h.attemptId &&
       d.instanceId === id &&
       d.decision === 'CONTINUE' &&
-      d.gate === (launch ? 'LOCAL_READY' : 'DRAINED') &&
+      d.gate === (launch ? 'LOCAL_READY' : h.disposalOf ? 'DISPOSAL' : 'DRAINED') &&
       d.at >= h.startedAt &&
       d.at <= h.completedAt &&
       hex(d.digest),
@@ -297,7 +361,11 @@ async function reconcileHook(
     );
     return;
   }
-  const proof = launch ? [] : await evidence(s, db, h, d, aws, now);
+  const proof = launch
+    ? []
+    : h.disposalOf
+      ? await disposalProof(s, db, h, d, w, view, aws, now)
+      : await evidence(s, db, h, d, aws, now);
   if (!proof) return;
   await db.write([
     check(op),
