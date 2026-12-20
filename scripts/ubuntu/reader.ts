@@ -32,9 +32,10 @@ const reports = z
       pending: ordinal,
       dispatched: ordinal,
       items: ordinal,
-      decodable: z.literal(true),
+      decodable: z.boolean(),
       digest: z.string().regex(/^[a-f0-9]{64}$/),
       itemDigest: z.string().regex(/^[a-f0-9]{64}$/),
+      uninitialized: z.literal(true).optional(),
     }),
   )
   .min(1)
@@ -48,6 +49,13 @@ export function verifiedInventory(bytes: Uint8Array, expectedQueues: readonly st
       rows.every(
         (row, i) =>
           row.id === expectedQueues[i] &&
+          (row.uninitialized
+            ? !row.decodable &&
+              row.first === 0 &&
+              row.items === 0 &&
+              row.digest === hash('') &&
+              row.itemDigest === hash(row.id + '\0')
+            : row.decodable) &&
           row.next - row.first === row.pending &&
           row.items >= row.pending + row.dispatched &&
           (row.items === 0) === (row.pending + row.dispatched === 0) &&
@@ -74,8 +82,11 @@ export function launchReader(recovery: Recovery, mount: MountReceipt): ReaderEvi
       fileDigest(executable, true) === recovery.readerDigest,
     'OFFLINE_READER',
   );
-  const expectedQueues = manifest.routes
-    .flatMap((route) => signals.map((signal) => queueId(route.role, signal)))
+  const expectedQueues = [
+    ...manifest.routes.map((route) => route.role),
+    ...(recovery.drainedRoutes ?? []),
+  ]
+    .flatMap((route) => signals.map((signal) => queueId(route, signal)))
     .sort();
   const token = hash(
     JSON.stringify([recovery.operationId, recovery.attempt, mount.actionId, bootId()]),

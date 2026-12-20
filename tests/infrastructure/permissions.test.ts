@@ -137,6 +137,16 @@ describe.each(['ebs', 'msk'] as const)('%s least privilege', (mode) => {
       expect(
         JSON.stringify(grants(role, 'lambda:InvokeFunction')).includes('observeKafka:live'),
       ).toBe(mode === 'msk');
+      expect(
+        grants(role, 'lambda:InvokeFunction')
+          .flatMap((row) => row.Resource)
+          .filter((r) => r.includes('readJournal')),
+      ).toEqual(
+        mode === 'ebs' && role === 'deployConfiguration'
+          ? ['arn:aws:lambda:ap-southeast-2:111122223333:function:otel-example-readJournal:live']
+          : [],
+      );
+      expect(actions(role)).not.toContain('execute-api:Invoke');
       expect(actions(role).includes('autoscaling:UpdateAutoScalingGroup')).toBe(
         role === 'deployConfiguration',
       );

@@ -63,6 +63,10 @@ npm run operator -- plan --account 111122223333 --region ap-southeast-2 \
 
 ## Match journal and reader identities
 
+On a reused disk the active writer has its own interval. The [start transaction](../../automation/registry.ts) clears the prior gate, journal digest and disposition timestamp. The [closed interval](../../automation/shutdown.ts) for a clean in-place stop leaves a pointer per optional destination. For each inactive pointer the [recovery check](../../automation/recovery-history.ts) reads the stopped writer and the immutable interval, checks the volume, filesystem UUID, queue generation and digest, then requires zero pending items. The reader must report exactly the active and proven inactive queue files. Re-enabling a destination removes its inactive pointer.
+
+A newly created default bucket with no entries has no `qmv0` record. The [reader](../../scripts/ubuntu/wal-reader/main.go) marks it `uninitialized: true` and `decodable: false`. The controller accepts it only with an independent [never-written attestation](../specifications/durability.md#idle-signals-and-retired-exporters). Existing journal services can omit this optional field. In that case an uninitialized file holds the recovery. The reader cannot certify the absence of earlier writes.
+
 The qualified writer must record each stable identity at admission, preserve it across splitting, retries and replay, and associate it with the original queue and writer. A request can contain many records, data points or spans. Use the following byte-level agreement for each queue.
 
 1. Form the item ID as `<ordinal>.<wrapperHash>.<index>`. The ordinal is the original persisted decimal queue key. The wrapper hash is lowercase SHA-256 hex of the exact persisted request wrapper bytes. The index is the zero-based decimal position within that request in OTLP traversal order. Use the original values even if replay batches or serializes the records differently.
