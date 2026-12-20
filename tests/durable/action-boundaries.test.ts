@@ -137,6 +137,59 @@ it.each([
   },
 );
 
+it.each(['prepare', 'issue', 'record', 'observe', 'verify'] as const)(
+  'reconciles a lost %s checkpoint after the observation deadline without another mutation',
+  async (phase) => {
+    const { db, child } = await delegated();
+    const clock = checkpoints(phase + '-publish-active');
+    const issue = vi.fn(async () => 'accepted');
+    const observe = vi.fn(async () => ({ state: 'verified' as const, result: { version: 42 } }));
+    const commit = vi.fn(async () => []);
+    const run = () =>
+      execute(
+        clock.history(),
+        s,
+        db,
+        child.ref,
+        'updateCollectors',
+        child.executionArn,
+        async (w) => {
+          await w.effect({
+            id: 'mutate',
+            verb: 'publish-active',
+            parameters: {},
+            seconds: 60,
+            interval: 5,
+            issue,
+            observe,
+            commit,
+          });
+          return w.success('COMPLETE');
+        },
+      );
+    await expect(run()).rejects.toThrow('CHECKPOINT_LOST');
+    clock.advance(61);
+    const outcome = await run();
+    const [action] = await db.list<Action>(operation(root, '').pk, 'ACTION#');
+    expect(issue).toHaveBeenCalledTimes(phase === 'prepare' ? 0 : 1);
+    if (phase === 'prepare') {
+      expect(outcome).toMatchObject({ status: 'BLOCKED', reasonCode: 'DEADLINE_EXCEEDED' });
+      expect(action?.value.phase).toBe('PREPARED');
+      expect(commit).not.toHaveBeenCalled();
+    } else if (phase === 'verify') {
+      expect(outcome.status).toBe('SUCCEEDED');
+      expect(action?.value.phase).toBe('VERIFIED');
+      expect(observe).toHaveBeenCalledOnce();
+      expect(commit).toHaveBeenCalledOnce();
+    } else {
+      expect(outcome).toMatchObject({ status: 'BLOCKED', reasonCode: 'POLL_BUDGET_EXHAUSTED' });
+      expect(action?.value.phase).toBe('BLOCKED');
+      expect(observe).toHaveBeenCalledTimes(phase === 'observe' ? 1 : 0);
+      expect(commit).not.toHaveBeenCalled();
+    }
+  },
+);
+
 it.each([
   'immediate',
   'latency',

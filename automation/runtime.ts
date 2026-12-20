@@ -362,28 +362,30 @@ export class Run {
       spec.deadline ?? Infinity,
       intent.createdAt + spec.seconds,
     );
+    // Test the cutoff only on new writes. A replay after the poll window
+    // may still read an exact committed receipt or close an uncertain claim.
+    const inWindow = (now: number) => requireEvidence(now < until, 'DEADLINE_EXCEEDED');
     // Claim and service call must share a step. A checkpointed "claimed"
     // boolean would allow replay to repeat the mutation. Retry only the
     // conditional claim, with fresh work, leases and service preconditions.
-    const outcome = await this.read(
-      'issue-' + verb,
-      async (now) => {
-        const claimed = await issue(this.db, this.ref, effect, now, () => spec.guard?.(now));
-        if (!claimed) {
-          const old = await begin(this.db, this.ref, effect, now);
-          return { id: old.serviceId ?? null, denied: false };
-        }
-        let serviceId: string | undefined;
-        try {
-          serviceId = await spec.issue(now);
-        } catch (error) {
-          // All other ambiguous errors go to readback. Never persist exceptions or RPC bodies.
-          return { id: null, denied: reason(error, false) === 'ACCESS_DENIED' };
-        }
-        return { id: serviceId ?? null, denied: false };
-      },
-      until,
-    );
+    const outcome = await this.read('issue-' + verb, async (now) => {
+      const claimed = await issue(this.db, this.ref, effect, now, () => {
+        inWindow(now);
+        return spec.guard?.(now);
+      });
+      if (!claimed) {
+        const old = await begin(this.db, this.ref, effect, now);
+        return { id: old.serviceId ?? null, denied: false };
+      }
+      let serviceId: string | undefined;
+      try {
+        serviceId = await spec.issue(now);
+      } catch (error) {
+        // All other ambiguous errors go to readback. Never persist exceptions or RPC bodies.
+        return { id: null, denied: reason(error, false) === 'ACCESS_DENIED' };
+      }
+      return { id: serviceId ?? null, denied: false };
+    });
     // A conflict recording an acknowledgement must never re-enter the RPC.
     const serviceId = outcome.id ?? undefined;
     if (serviceId)
@@ -407,13 +409,11 @@ export class Run {
           continue;
         }
         if (verified.state === 'verified') {
-          await this.read(
-            'verify-' + verb,
-            async (now) =>
-              settle(this.db, this.ref, effect, now, 'VERIFIED', verified.result, () =>
-                spec.commit?.(verified.result, now),
-              ),
-            until,
+          await this.read('verify-' + verb, async (now) =>
+            settle(this.db, this.ref, effect, now, 'VERIFIED', verified.result, () => {
+              inWindow(now);
+              return spec.commit?.(verified.result, now);
+            }),
           );
           return verified.result;
         }
