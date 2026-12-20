@@ -60,7 +60,7 @@ const generation = {
 const mount = { volumeId, bootId, filesystemUuid: 'uuid', volumeGeneration: 7, writable: true };
 const route = { phase: 'OPEN', allowed: ['a', 'main'], routeGeneration: 4 };
 const queues = [queueId('a', 'logs')];
-const selection = { queues, roles: ['a'], inspectionDigest };
+const selection = { queues, roles: ['a'], inspectionDigest, entries: [] };
 const inventory = {
   id: deploymentId,
   mode: 'ebs',

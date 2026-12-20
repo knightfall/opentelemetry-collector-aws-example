@@ -1,3 +1,5 @@
+import { reconciliationDigest } from '../scripts/ubuntu/wal-reconciliation.js';
+import { reconciliationFor } from './recovery-overlap.js';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   Destination,
@@ -250,6 +252,11 @@ async function replayReservation(
       a.revision === p.revision &&
       a.manifestDigest === r.manifestDigest &&
       a.readerDigest === r.readerDigest &&
+      a.deliveryProofDigest === r.deliveryProofDigest &&
+      isDeepStrictEqual(reconciliationFor(j.selection), r.reconcile) &&
+      (r.reconcile
+        ? r.reconciledDigest === reconciliationDigest(r)
+        : r.reconciledDigest === undefined) &&
       a.authorizationRevision === r.authorizationRevision &&
       a.authorizationDigest === r.authorizationDigest &&
       routes.every((route) => a.routes.some((v) => v === route)) &&
@@ -306,7 +313,7 @@ async function replayReservation(
       d.mount?.writable &&
       !d.mount.creation &&
       p.volumeGeneration &&
-      d.mount.volumeGeneration === p.volumeGeneration &&
+      d.mount.volumeGeneration === (r.reconcile ? r.replayMountGeneration : p.volumeGeneration) &&
       d.mount.bootId === p.bootId &&
       d.mount.volumeId === p.volumeId &&
       d.mount.filesystemUuid === p.filesystemUuid,

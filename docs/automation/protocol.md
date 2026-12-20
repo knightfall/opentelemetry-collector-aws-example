@@ -389,6 +389,8 @@ If the final observation ages past 15 seconds before stop authorization, discard
 
 For the [closed interval](../../automation/readJournal.ts) require `through` at or beyond `from` and every previously required position. For each queue require `admitted = delivered + pending` and compare the pending inventory with the [offline reader](../../scripts/ubuntu/wal-reader/main.go). Compute `itemDigest` with SHA-256. Begin with the queue ID and one NUL byte. Visit stored records in bbolt byte order, including dispatched records. For each decoded item append the stored key, a dot, the lowercase hex SHA-256 of the stored wrapper, a dot, the item's zero-based decimal position and a NUL byte. An empty queue hashes only its ID and the NUL byte. Preserve the source on any discrepancy.
 
+The original journal's `itemDigest` covers pending identities only. The reader's physical `itemDigest` includes every dispatched entry still present, even after confirmation. If these differ, require [independently confirmed whole requests](../implementation/recovery.md#when-the-sink-confirmed-delivery-before-a-crash) and match the reader's `remainingDigest` to the pending identities. Keep the physical digest and the exclusion proof for audit. An ordinary shutdown with unresolved delivery candidates cannot certify a clean disk.
+
 [Startup marker checks](../../automation/start.ts) accept only an exact echoed request with `PASS` and `MATCH`. Poll only an exact `BLOCKED` and `INCOMPLETE` response within the existing startup budget. Mismatches, extra fields and unknown results block admission.
 
 ### Disposal after retention
@@ -599,6 +601,8 @@ Treat the inventory as a write-ahead record of possible opens. A permit sets `OP
 1. Under the current host, source and clone leases bind the `RECOVERY#` projection and a new `ReplayWal-v3` intent to `PREPARE_MOUNT`, the historical revision and the exact replay copy ID, generation and UUID. No caller chooses the phase. Require `REPLAY_ATTACHED`, a completed inspection on a separate detached copy, unexpired snapshot protection, sole verified attachment and a sealed start gate. Record `MOUNTING` before issuing the action. Refuse the original, an inspection copy, stale grants and any service start.
 2. The [host mount helper](../deployment/ubuntu.md#mount-only-replay-preparation) verifies the identity again, journals the attempt and mounts only this clone. Reconcile its receipt and a fresh inspection against EC2 attachment, boot, mount ID, XFS UUID and device. On a lost response adopt only the exact journaled effect. If uncertain retain and isolate the clone. Never remount blindly.
 3. Conditionally record `REPLAY_MOUNTED`. Recheck the exact mount while [staging the replay graph](#recovery-artifacts). Keep exclusive ownership until handoff. A receipt alone never permits delivery. Use fresh action IDs for subsequent `START_UNIT` actions.
+
+When [whole dispatched requests have terminal receipts](../implementation/recovery.md#when-the-sink-confirmed-delivery-before-a-crash), `REPLAY_MOUNTED` remains closed to writers. A selected queue with confirmed residual dispatches requires the dedicated clone job. Verify the original mount generation independently of any renewed lease. At a handoff preserve the snapshot, copy IDs, sealed slots, mount and projection digest. Adopt the existing job only. Require matching successful exit on that same clone before graph publication. Retain and isolate the clone if any check fails.
 
 ### Recovery artifacts
 

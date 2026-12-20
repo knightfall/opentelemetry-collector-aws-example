@@ -165,6 +165,9 @@ export function verifyReaderBuild(reader: OfflineReaderLock, input: unknown, sum
   if (
     reader.goVersion !== info.GoVersion ||
     settings.size !== info.Settings.length ||
+    // The separate replay-clone mutator is built from this module with a tag.
+    // Only the ordinary, untagged inspection executable can be a release reader.
+    !!settings.get('-tags') ||
     Object.entries(required).some(([key, value]) => settings.get(key) !== value)
   )
     throw new Error('Unexpected reader build provenance');

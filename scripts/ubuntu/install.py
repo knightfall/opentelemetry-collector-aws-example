@@ -152,6 +152,8 @@ def install_files(role):
     put("native.node", "/opt/otel/host/native.node", 0o644)
     put("otel-control", "/usr/local/sbin/otel-control", 0o750)
     put("otel-check-wal", "/opt/otel/host/otel-check-wal", 0o755)
+    if role == "wal-replay":
+        put("otel-reconcile-wal", "/opt/otel/host/otel-reconcile-wal", 0o755)
     if role.startswith("msk-"):
         put("otel-credentials", "/usr/local/bin/otel-credentials", 0o755)
     if role != "msk-ingress":

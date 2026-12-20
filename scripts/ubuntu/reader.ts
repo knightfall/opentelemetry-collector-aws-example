@@ -5,19 +5,22 @@ import { strictJson } from '../../lib/releases/manifest.js';
 import { fileDigest } from './archive.js';
 import { installedManifest, releaseDirectory } from './artifacts.js';
 import { requireProof } from './authority.js';
-import type { MountReceipt, ReaderEvidence, Recovery } from './contract.js';
-import { readerPath, unresolvedReader, verifiedMount, type ReaderRecord } from './records.js';
 import {
-  atomic,
-  bootId,
-  hash,
-  run,
-  show,
-  stateRoot,
-  trustedFile,
-  walPath,
-  writeState,
-} from './system.js';
+  deliveryExclusion,
+  type MountReceipt,
+  type ReaderEvidence,
+  type Recovery,
+} from './contract.js';
+import { inspectReconciliation } from './clone-reconciliation.js';
+import { serviceArguments, serviceExited } from './reader-service.js';
+import {
+  localReconciliation,
+  readerPath,
+  unresolvedReader,
+  verifiedMount,
+  type ReaderRecord,
+} from './records.js';
+import { atomic, bootId, hash, run, stateRoot, trustedFile, writeState } from './system.js';
 
 const ordinal = z.int().nonnegative();
 const queueName = z
@@ -36,12 +39,30 @@ const reports = z
       digest: z.string().regex(/^[a-f0-9]{64}$/),
       itemDigest: z.string().regex(/^[a-f0-9]{64}$/),
       uninitialized: z.literal(true).optional(),
+      excluded: deliveryExclusion.optional(),
     }),
   )
   .min(1)
   .max(9);
 
-export function verifiedInventory(bytes: Uint8Array, expectedQueues: readonly string[]) {
+function requests(expectedQueues: readonly string[], ordinals: Recovery['terminalOrdinals']) {
+  const requested = z
+    .record(queueName, deliveryExclusion.shape.ordinals)
+    .parse(ordinals === undefined ? {} : ordinals);
+  requireProof(
+    Object.keys(requested).every((id) => expectedQueues.includes(id)) &&
+      Object.values(requested).reduce((total, ids) => total + ids.length, 0) <= 64,
+    'READER_ORDINALS',
+  );
+  return requested;
+}
+
+export function verifiedInventory(
+  bytes: Uint8Array,
+  expectedQueues: readonly string[],
+  ordinals?: Recovery['terminalOrdinals'],
+) {
+  const requested = requests(expectedQueues, ordinals);
   const rows = reports.parse(strictJson(bytes, 16384));
   requireProof(
     new Set(expectedQueues).size === expectedQueues.length &&
@@ -59,7 +80,14 @@ export function verifiedInventory(bytes: Uint8Array, expectedQueues: readonly st
           row.next - row.first === row.pending &&
           row.items >= row.pending + row.dispatched &&
           (row.items === 0) === (row.pending + row.dispatched === 0) &&
-          row.dispatched <= row.first,
+          row.dispatched <= row.first &&
+          (requested[row.id] ?? []).every((n) => n < row.first) &&
+          (!row.excluded ||
+            (row.excluded.ordinals.every((n) => requested[row.id]?.includes(n)) &&
+              row.excluded.ordinals.length <= row.dispatched &&
+              row.excluded.items >= row.excluded.ordinals.length &&
+              row.items - row.excluded.items >=
+                row.pending + row.dispatched - row.excluded.ordinals.length)),
       ),
     'INCOMPLETE_INVENTORY',
   );
@@ -69,6 +97,11 @@ export function verifiedInventory(bytes: Uint8Array, expectedQueues: readonly st
 export function launchReader(recovery: Recovery, mount: MountReceipt): ReaderEvidence {
   requireProof(
     !unresolvedReader() &&
+      !localReconciliation() &&
+      recovery.reconcile === undefined &&
+      recovery.reconciledDigest === undefined &&
+      (recovery.terminalOrdinals === undefined ||
+        /^[a-f0-9]{64}$/.test(recovery.deliveryProofDigest ?? '')) &&
       recovery.inspectionVolumeId === mount.volumeId &&
       recovery.filesystemUuid === mount.filesystemUuid &&
       mount.bootId === bootId() &&
@@ -92,7 +125,7 @@ export function launchReader(recovery: Recovery, mount: MountReceipt): ReaderEvi
     JSON.stringify([recovery.operationId, recovery.attempt, mount.actionId, bootId()]),
   );
   const { job, output } = readerPaths(token);
-  const args = readerArguments(executable, token, expectedQueues);
+  const args = readerArguments(executable, token, expectedQueues, recovery.terminalOrdinals);
   atomic(output, '');
   const receipt: ReaderEvidence = {
     status: 'STARTED',
@@ -101,7 +134,20 @@ export function launchReader(recovery: Recovery, mount: MountReceipt): ReaderEvi
     volumeId: mount.volumeId,
     readerDigest: recovery.readerDigest,
   };
-  const journal: ReaderRecord = { ...receipt, bootId: bootId(), job, output, expectedQueues };
+  const { operationId, instanceId, manifestDigest, terminalOrdinals, deliveryProofDigest } =
+    recovery;
+  const journal: ReaderRecord = {
+    ...receipt,
+    bootId: bootId(),
+    job,
+    output,
+    expectedQueues,
+    operationId,
+    instanceId,
+    manifestDigest,
+    ...(terminalOrdinals && { terminalOrdinals }),
+    ...(deliveryProofDigest && { deliveryProofDigest }),
+  };
   writeState(readerPath, journal);
   run('/usr/bin/systemd-run', args);
   return receipt;
@@ -118,6 +164,7 @@ export function readerArguments(
   executable: string,
   token: string,
   expectedQueues: readonly string[],
+  ordinals?: Recovery['terminalOrdinals'],
 ) {
   const { job, output } = readerPaths(token);
   requireProof(
@@ -128,42 +175,16 @@ export function readerArguments(
       new Set(expectedQueues).size === expectedQueues.length,
     'READER_ARGUMENTS',
   );
-  const properties = [
-    'Type=oneshot',
-    'RemainAfterExit=yes',
-    'User=otelcol',
-    'Group=otelcol',
-    'Restart=no',
-    // A transient systemd-run property passes through parse_sec(), where
-    // zero is immediate expiry. A slow read must stay attached for review.
-    'TimeoutStartSec=infinity',
-    'UMask=0077',
-    'NoNewPrivileges=yes',
-    'ProtectSystem=strict',
-    'PrivateNetwork=yes',
-    'IPAddressDeny=any',
-    'PrivateTmp=yes',
-    'PrivateDevices=yes',
-    'ProtectHome=yes',
-    'CapabilityBoundingSet=',
-    'RestrictAddressFamilies=AF_UNIX',
-    'ReadOnlyPaths=' + walPath,
-    'LimitCORE=0',
-    'StandardError=null',
-    'StandardOutput=file:' + output,
-    'InaccessiblePaths=/run/otel-control -/run/otelcol -/run/otel-forwarder',
-  ];
+  const requested = requests(expectedQueues, ordinals);
   return [
-    '--no-block',
-    '--unit=' + job,
-    ...properties.map((p) => '--property=' + p),
-    '--',
-    executable,
-    ...expectedQueues,
+    ...serviceArguments(executable, job, output),
+    ...expectedQueues.map((id) => (requested[id] ? id + '@' + requested[id].join(',') : id)),
   ];
 }
 
 export function inspectReader(): ReaderEvidence | undefined {
+  const reconciliation = localReconciliation();
+  if (reconciliation) return inspectReconciliation(reconciliation);
   const r = unresolvedReader();
   if (!r) return;
   const identity = {
@@ -184,34 +205,11 @@ export function inspectReader(): ReaderEvidence | undefined {
       r.bootId === bootId() && /^otel-inspect-[a-f0-9]{64}\.service$/.test(r.job),
       'READER_BOOT',
     );
-    const info = show(
-      r.job,
-      'ActiveState',
-      'SubState',
-      'Result',
-      'ExecMainCode',
-      'ExecMainStatus',
-      'MainPID',
-      'ControlPID',
-      'InvocationID',
-      'LoadState',
-    );
-    requireProof(info.LoadState === 'loaded' && info.InvocationID, 'MISSING_READER');
-    if (info.ActiveState === 'activating') return { ...identity, status: 'STARTED' };
-    requireProof(
-      info.ActiveState === 'active' &&
-        info.SubState === 'exited' &&
-        info.Result === 'success' &&
-        info.ExecMainCode === '1' &&
-        info.ExecMainStatus === '0' &&
-        info.MainPID === '0' &&
-        info.ControlPID === '0',
-      'READER_EXIT',
-    );
+    if (!serviceExited(r.job)) return { ...identity, status: 'STARTED' };
     return {
       ...identity,
       status: 'EXITED',
-      ...verifiedInventory(trustedFile(r.output, 16384), r.expectedQueues),
+      ...verifiedInventory(trustedFile(r.output, 16384), r.expectedQueues, r.terminalOrdinals),
     };
   } catch {
     return { ...identity, status: 'FAILED' };

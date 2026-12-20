@@ -31,6 +31,17 @@ const queues: Interval['queues'] = (['main', 'a'] as const).flatMap((route) =>
     itemDigest: '1'.repeat(64),
   })),
 );
+it('does not certify a writer disk for reuse while the journal reports a possible residual delivery', () => {
+  const deliveredBatches = [{ ordinal: 0, items: 1, wrapperSha256: 'a'.repeat(64) }];
+  const settled = queues.map((q) => ({
+    ...q,
+    delivered: '7',
+    pending: '0',
+    ...(q.route === 'a' && q.signal === 'logs' ? { deliveredBatches } : {}),
+  }));
+  expect(() => journalDisposition(permit, settled, ['a'])).toThrow('DELIVERY_REQUIRES_INSPECTION');
+  expect(() => journalDisposition(permit, settled, [])).toThrow('DELIVERY_REQUIRES_INSPECTION');
+});
 it('matches every journaled queue including disabled work before permitting a disk disposition', () => {
   expect(journalDisposition(permit, queues, ['a'])).toEqual({
     parked: ['a'],

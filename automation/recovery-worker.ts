@@ -247,7 +247,10 @@ export async function project(
   return next;
 }
 
-export async function launchWorker(session: Session) {
+export async function launchWorker(
+  session: Session,
+  proof: Pick<Worker, 'deliveryProofDigest' | 'terminalOrdinals'> = {},
+) {
   const { w, s, a } = session;
   const plan = await w.read('select-isolated-template', (now) => template(session, now));
   const parameters = {
@@ -325,6 +328,7 @@ export async function launchWorker(session: Session) {
         recoveryGeneration: w.lease('WAL#' + s.volumeId).generation,
         routeGeneration: a.routeGeneration,
         phase: 'PREPARING',
+        ...proof,
         authorized: true,
         expiresAt,
       };

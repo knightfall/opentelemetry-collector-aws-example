@@ -79,10 +79,14 @@ The [metric window](../../scripts/ubuntu/monitor.ts) records previously seen ser
 npx --no-install vitest run tests/unit/bootstrap.test.ts tests/unit/collector-lock.test.ts \
   tests/unit/host-credentials.test.ts tests/automation/marker-credentials.test.ts --maxWorkers=1
 node --expose-gc --max-old-space-size=256 --import tsx tests/host/journal-capacity.ts
+go -C scripts/ubuntu/wal-reader test -count=1 -mod=readonly ./...
+go -C scripts/ubuntu/wal-reader test -count=1 -mod=readonly -tags reconcile ./...
 OTELCOL_BINARY="$PWD/dist/release-cache/otelcol-contrib" \
   go -C scripts/ubuntu/wal-reader test -count=1 -mod=readonly -tags integration -v ./...
 OTEL_HOST_PACKAGE="$PWD/dist/host" npm run test:host
 ```
+
+The default Go target builds the read-only reader. Release verification rejects tagged readers. The separate `reconcile` target builds a replay-role-only executable for the [disposable clone procedure](recovery.md#when-the-sink-confirmed-delivery-before-a-crash). Both Go suites run before the guest check. The ingress guest alone cannot qualify the replay host. Require evidence from a real isolated replay job on XFS, including failed jobs and handoffs, before enabling this procedure.
 
 On 2026-12-20 the four-file Vitest command passed all 83 checks. The Go integration case runs the locked binary on loopback with synthetic telemetry and a temporary store. It confirms the three signal queue gauges, checks the idle-to-active transition, interrupts only the fixture child and decodes the resulting stores.
 

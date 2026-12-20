@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { ObjectRef } from '../lib/releases/manifest.js';
 import type { MountReceipt, ReaderEvidence } from '../scripts/ubuntu/contract.js';
+import { reconciliationDigest } from '../scripts/ubuntu/wal-reconciliation.js';
+import { reconciliationFor } from './recovery-overlap.js';
 import {
   canonical,
   hash,
@@ -157,24 +159,32 @@ async function certifyInspection(
       put(row, receipt),
     ];
   });
+  const reconcile = reconciliationFor(selection);
   const worker = await releaseCopy(session, r, 'INSPECT', {
     phase: 'INSPECTED',
     inspectionDigest: selection.inspectionDigest,
+    ...(r.deliveryProofDigest && selection.queues.length ? { queues: selection.queues } : {}),
+    ...(reconcile ? { reconcile } : {}),
   });
   return { worker, selection };
 }
 
 async function openWriter(
   session: Session,
-  inspected: Worker,
+  mounted: Observation,
   selection: Selection,
   graph: ObjectRef,
 ): Promise<Observation> {
   const { w, s, a } = session;
-  const { worker: r, mount } = await mountOnce(
-    session,
-    await attachFresh(session, inspected, 'REPLAY'),
-    'REPLAY',
+  const { worker: r, mount } = mounted;
+  requireEvidence(
+    r.phase === 'REPLAY_MOUNTED' &&
+      !r.startId &&
+      isDeepStrictEqual(reconciliationFor(selection), r.reconcile) &&
+      (r.reconcile
+        ? r.reconciledDigest === reconciliationDigest(r)
+        : r.reconciledDigest === undefined),
+    'RECONCILIATION_REQUIRED',
   );
   const id = copyId(r, 'REPLAY');
   const disk = async () => {
@@ -361,6 +371,7 @@ async function settle(
     { worker: r, permit: p, sample: x } = observed;
   requireEvidence(p && r.phase === 'OPEN' && x.drain && p.startId === r.startId, 'WRITER_UNKNOWN');
   const id = copyId(r, 'REPLAY');
+  const mounted = r.reconcile ? r.replayMountGeneration! : p.volumeGeneration!;
   const gateDigest = hash(
     canonical({ startId: p.startId, inspection: r.inspectionDigest, observation: x.drain }),
   );
@@ -372,7 +383,7 @@ async function settle(
     'REPLAY',
     x.mount ?? undefined,
     stopped.mount,
-    p.volumeGeneration!,
+    mounted,
     x.mount?.actionId ?? '',
   );
   const interval = await finalJournal(w, p, s.volumeId);
@@ -398,7 +409,7 @@ async function settle(
         'REPLAY',
         copy.value.mount,
         stopped.mount,
-        p.volumeGeneration!,
+        mounted,
         x.mount?.actionId ?? '',
       );
       requireEvidence(
@@ -429,9 +440,14 @@ export async function replay(session: Session, continuation?: Observation) {
     continuation ??
     (await mountOnce(
       session,
-      await attachFresh(session, await launchWorker(session), 'INSPECT'),
+      await attachFresh(session, await launchWorker(session, h.proof), 'INSPECT'),
       'INSPECT',
     ));
+  requireEvidence(
+    observation.worker.deliveryProofDigest === h.proof.deliveryProofDigest &&
+      isDeepStrictEqual(observation.worker.terminalOrdinals, h.proof.terminalOrdinals),
+    'BASELINE_CHANGED',
+  );
   let selection: Selection;
   if (observation.worker.phase === 'INSPECTING') {
     const scan = await observeCopy(session, observation);
@@ -446,13 +462,19 @@ export async function replay(session: Session, continuation?: Observation) {
     selection = inspected.selection;
     if (!selection.queues.length)
       return finish(session, inspected.worker, selection, h, selection.entries);
-    observation = await openWriter(session, inspected.worker, selection, h.graph);
+    observation = await mountOnce(
+      session,
+      await attachFresh(session, inspected.worker, 'REPLAY'),
+      'REPLAY',
+    );
   } else {
     const r = observation.worker;
     selection = await w.read('adopt-inspection', async () => {
       const { value: i } = await required<Inspection>(w.db, operation(w.ref, 'INSPECTION'));
       requireEvidence(
-        r.phase === 'OPEN' &&
+        (r.phase === 'OPEN' ||
+          (r.phase === 'REPLAY_MOUNTED' && r.reconcile && !r.reconciledDigest && !r.startId)) &&
+          isDeepStrictEqual(reconciliationFor(i.selection), r.reconcile) &&
           i.snapshotId === s.snapshotId &&
           i.sourceVolumeId === s.volumeId &&
           i.inspectionVolumeId === r.inspectionVolumeId &&
@@ -463,6 +485,39 @@ export async function replay(session: Session, continuation?: Observation) {
       );
       return i.selection;
     });
+  }
+  if (observation.worker.phase === 'REPLAY_MOUNTED') {
+    if (observation.worker.reconcile) {
+      const proof = await observeCopy(session, observation);
+      if (!proof) return w.success('HANDOFF_REQUESTED');
+      const { worker: r, sample } = proof;
+      const reconciledDigest = reconciliationDigest(r);
+      requireEvidence(
+        !proof.permit &&
+          sample.reader?.status === 'EXITED' &&
+          sample.reader.reconciliationDigest === reconciledDigest,
+        'RECONCILIATION_REQUIRED',
+      );
+      const worker = await project(
+        session,
+        r,
+        { reconciledDigest },
+        'certify-reconciled-clone',
+        copyId(r, 'REPLAY'),
+        async () => {
+          const disk = await verifyDisk(session, r, 'REPLAY', true);
+          requireEvidence(
+            disk.value.disposition === 'REPLAY_ATTACHED' &&
+              !disk.value.startId &&
+              isDeepStrictEqual(disk.value.mount, observation.mount),
+            'REPLAY_UNPREPARED',
+          );
+          return [...(await closedSlots(w, r.instanceId)), check(disk)];
+        },
+      );
+      observation = { worker, sample, mount: observation.mount };
+    }
+    observation = await openWriter(session, observation, selection, h.graph);
   }
   const drained = await observeCopy(session, observation);
   if (!drained) return w.success('HANDOFF_REQUESTED');

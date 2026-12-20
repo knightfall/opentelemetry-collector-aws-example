@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { HostResult } from '../scripts/ubuntu/contract.js';
-import { filesystemUuid } from '../scripts/ubuntu/contract.js';
+import { deliveryExclusion, filesystemUuid } from '../scripts/ubuntu/contract.js';
 import { strictJson } from '../lib/releases/manifest.js';
 import { Blocked, identifier, instanceId, revision, volumeId } from './contracts.js';
 import type { PreparedHost } from './intents.js';
@@ -66,6 +66,7 @@ const mount = z.strictObject({
   deviceBytes: positive.optional(),
 });
 const reader = z.strictObject({
+  reconciliationDigest: digest.optional(),
   status: z.enum(['STARTED', 'EXITED', 'FAILED']),
   snapshotId: z.string().regex(/^snap-[0-9a-f]{17}$/),
   sourceVolumeId: volumeId,
@@ -85,6 +86,7 @@ const reader = z.strictObject({
         digest,
         itemDigest: digest,
         uninitialized: z.literal(true).optional(),
+        excluded: deliveryExclusion.optional(),
       }),
     )
     .max(9)

@@ -7,6 +7,7 @@ import { requireEvidence } from './contracts.js';
 import { sealedHost, verifyRecoveryMount } from './recovery-evidence.js';
 import { closedSlots } from './recovery-source.js';
 import { allocate, copyPlan, moveCopy, protection, verifyCopy } from './recovery-storage.js';
+import { reconciliationDigest } from '../scripts/ubuntu/wal-reconciliation.js';
 import {
   acquireWorker,
   authority,
@@ -103,6 +104,9 @@ export async function attachFresh(session: Session, r: Worker, purpose: Purpose)
   await acquireWorker(session, r.instanceId, purpose.toLowerCase(), id);
   const next = {
     ...generations(w, r.instanceId, s, id),
+    ...(!inspectOnly && r.reconcile
+      ? { replayMountGeneration: w.lease('WAL#' + id).generation }
+      : {}),
     ...(inspectOnly ? { inspectionVolumeId: id } : { replayVolumeId: id }),
   };
   const assigned = await project(session, r, next, 'reserve-copy', undefined, async () => {
@@ -161,11 +165,19 @@ export async function attachFresh(session: Session, r: Worker, purpose: Purpose)
 export function readerIdentity(
   r: Worker,
   reader?: ReaderEvidence,
+  purpose: Purpose = 'INSPECT',
 ): asserts reader is ReaderEvidence {
+  const replay = purpose === 'REPLAY';
   requireEvidence(
     reader &&
       reader.status !== 'FAILED' &&
-      reader.volumeId === r.inspectionVolumeId &&
+      reader.volumeId === copyId(r, purpose) &&
+      (replay
+        ? r.reconcile &&
+          !r.reconciledDigest &&
+          reader.reconciliationDigest === reconciliationDigest(r) &&
+          !reader.queues
+        : reader.reconciliationDigest === undefined) &&
       reader.snapshotId === r.snapshotId &&
       reader.sourceVolumeId === r.sourceVolumeId &&
       reader.readerDigest === r.readerDigest,
@@ -204,6 +216,7 @@ export async function mountOnce(session: Session, r: Worker, purpose: Purpose) {
     requireEvidence(
       r.mountPhase === 'MOUNTING' &&
         r.copyGeneration === generation &&
+        (!r.reconcile || r.replayMountGeneration === generation) &&
         row.value.disposition === purpose + '_ATTACHED' &&
         !row.value.mount &&
         !row.value.unmountedAt,
@@ -237,7 +250,7 @@ export async function mountOnce(session: Session, r: Worker, purpose: Purpose) {
     receipt.actionId === w.id(label) && receipt.observedRevision === s.revision,
     'MOUNT_RECEIPT',
   );
-  if (inspectOnly) readerIdentity(r, receipt.reader);
+  if (inspectOnly || r.reconcile) readerIdentity(r, receipt.reader, purpose);
   const x = await inspect(w, r.instanceId, 'replay', label + '-proof', r.expiresAt);
   sealedHost(x, r.bootId!, w.at);
   const mount = verifyRecoveryMount(
@@ -249,7 +262,7 @@ export async function mountOnce(session: Session, r: Worker, purpose: Purpose) {
     receipt.actionId,
   );
   requireEvidence(mount.deviceBytes === s.performance.size * 2 ** 30, 'WRONG_GEOMETRY');
-  if (inspectOnly) readerIdentity(r, x.reader);
+  if (inspectOnly || r.reconcile) readerIdentity(r, x.reader, purpose);
   const result = await project(
     session,
     r,
@@ -315,19 +328,27 @@ export async function refreshOwnership(
   await acquireWorker(session, r.instanceId, label, id);
   return project(session, r, generations(w, r.instanceId, s, id), 'adopt-copy', id, async () => {
     const row = await verifyDisk(session, r, purpose, true);
+    const preparing = purpose === 'REPLAY' && r.phase === 'REPLAY_MOUNTED';
     requireEvidence(
       isDeepStrictEqual(row.value.mount, mount) &&
         !row.value.unmountedAt &&
         (purpose === 'INSPECT'
           ? row.value.disposition === 'INSPECT_ATTACHED'
-          : row.value.disposition === 'OPEN' && row.value.startId === r.startId),
+          : preparing
+            ? r.reconcile &&
+              !r.reconciledDigest &&
+              !r.startId &&
+              !row.value.startId &&
+              row.value.disposition === 'REPLAY_ATTACHED'
+            : r.phase === 'OPEN' &&
+              row.value.disposition === 'OPEN' &&
+              row.value.startId === r.startId),
       'MOUNT_CHANGED',
     );
     return [
       check(row),
-      ...(purpose === 'INSPECT'
-        ? await closedSlots(w, r.instanceId)
-        : [await inspectionHeld(session, r)]),
+      ...(purpose === 'INSPECT' || preparing ? await closedSlots(w, r.instanceId) : []),
+      ...(purpose === 'REPLAY' ? [await inspectionHeld(session, r)] : []),
     ];
   });
 }

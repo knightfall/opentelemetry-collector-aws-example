@@ -57,6 +57,8 @@ export GOTOOLCHAIN=local CGO_ENABLED=0 GOPROXY=off
 [[ $(go env GOVERSION) == go1.27.4 ]]
 node --version >> "$report/toolchain.log"
 go version >> "$report/toolchain.log"
+go -C scripts/ubuntu/wal-reader test -count=1 -mod=readonly ./...
+go -C scripts/ubuntu/wal-reader test -count=1 -mod=readonly -tags reconcile ./...
 go -C scripts/ubuntu/wal-reader build -mod=readonly -trimpath -o "$scratch/reader" .
 WAL_FIXTURE_DIR="$scratch/queues" go -C scripts/ubuntu/wal-reader test -count=1 -mod=readonly -tags fixture -run '^TestExportFixture$' .
 {

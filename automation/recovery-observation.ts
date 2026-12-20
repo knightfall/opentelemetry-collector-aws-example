@@ -43,7 +43,7 @@ type Handoff = {
   instanceId: string;
   copyId: string;
   approvalId: string;
-  phase: 'INSPECTING' | 'OPEN';
+  phase: 'INSPECTING' | 'REPLAY_MOUNTED' | 'OPEN';
   observedAt: number;
   through: number;
   startId?: string;
@@ -84,7 +84,7 @@ async function handoff(
   sender?: SenderEvidence,
 ) {
   const { w, s, a } = session;
-  const purpose = permit ? 'REPLAY' : 'INSPECT';
+  const purpose = r.phase === 'INSPECTING' ? 'INSPECT' : 'REPLAY';
   const id = copyId(r, purpose);
   await w.change('checkpoint-observation', async (now) => {
     const prior = await w.db.get<Handoff>(operation(w.ref, 'HANDOFF#root#' + w.ref.attempt));
@@ -97,7 +97,7 @@ async function handoff(
       instanceId: r.instanceId,
       copyId: id,
       approvalId: a.approvalId,
-      phase: permit ? 'OPEN' : 'INSPECTING',
+      phase: permit ? 'OPEN' : purpose === 'INSPECT' ? 'INSPECTING' : 'REPLAY_MOUNTED',
       observedAt: prior.value?.observedAt ?? now,
       through: w.deadline,
       mountDigest: hash(canonical(mount)),
@@ -109,6 +109,10 @@ async function handoff(
     requireEvidence(
       now + 420 < r.expiresAt &&
         r.phase === record.phase &&
+        (permit ||
+          (!r.startId &&
+            !copy.value.startId &&
+            (purpose === 'INSPECT' || (r.reconcile && !r.reconciledDigest)))) &&
         isDeepStrictEqual(copy.value.mount, mount) &&
         (!permit || (sender && isDeepStrictEqual(await running(w, r), permit))) &&
         (!prior.value || isDeepStrictEqual(prior.value, record)),
@@ -175,7 +179,17 @@ export async function resume(w: Run, a: RecoveryApproval, started: number) {
             r.startId === h.startId &&
             r.replayVolumeId === h.copyId &&
             hash(canonical(await running(w, r))) === h.processDigest
-          : h.phase === 'INSPECTING' && !r.replayVolumeId && r.inspectionVolumeId === h.copyId) &&
+          : !h.startId &&
+            !h.processDigest &&
+            !h.sender &&
+            !r.startId &&
+            !copy.value.startId &&
+            (h.phase === 'INSPECTING'
+              ? !r.replayVolumeId && r.inspectionVolumeId === h.copyId
+              : h.phase === 'REPLAY_MOUNTED' &&
+                r.reconcile &&
+                !r.reconciledDigest &&
+                r.replayVolumeId === h.copyId)) &&
         copy.value.mount &&
         h.mountDigest === hash(canonical(copy.value.mount)),
       'RECOVERY_IDENTITY_CHANGED',
@@ -186,7 +200,7 @@ export async function resume(w: Run, a: RecoveryApproval, started: number) {
   const worker = await refreshOwnership(
     session,
     prior,
-    record.phase === 'OPEN' ? 'REPLAY' : 'INSPECT',
+    record.phase === 'INSPECTING' ? 'INSPECT' : 'REPLAY',
     mount,
     'successor',
   );
@@ -212,7 +226,10 @@ export async function observeCopy(session: Session, original: Observation) {
   const scan = r.phase === 'INSPECTING';
   const purpose = scan ? 'INSPECT' : 'REPLAY';
   const id = copyId(r, purpose);
-  const permit = scan ? undefined : await w.read('observe-existing-writer', () => running(w, r));
+  const reconciling =
+    r.phase === 'REPLAY_MOUNTED' && r.reconcile && !r.reconciledDigest && !r.startId;
+  const permit =
+    scan || reconciling ? undefined : await w.read('observe-existing-writer', () => running(w, r));
   for (let poll = 0; ; poll++) {
     verifyRecoveryMount(r, purpose, mount, x.mount, mount.volumeGeneration, mount.actionId!);
     const done = await w.read(
@@ -225,7 +242,7 @@ export async function observeCopy(session: Session, original: Observation) {
         ]);
         if (!permit) {
           sealedHost(x, r.bootId!, now);
-          readerIdentity(r, x.reader);
+          readerIdentity(r, x.reader, purpose);
           return x.reader.status === 'EXITED';
         }
         requireEvidence(
@@ -259,7 +276,7 @@ export async function observeCopy(session: Session, original: Observation) {
       r.expiresAt,
     );
     if (done) return { worker: r, sample: x, permit };
-    previous = x.drain?.sender;
+    previous = permit ? x.drain?.sender : undefined;
     const usage = w.h.usage;
     if (
       usage.operations >= 12000 ||
@@ -271,7 +288,7 @@ export async function observeCopy(session: Session, original: Observation) {
     }
     await w.unlockAll();
     await w.wait(300, r.expiresAt - 120);
-    const label = purpose.toLowerCase() + '-observe-' + poll;
+    const label = (reconciling ? 'reconcile' : purpose.toLowerCase()) + '-observe-' + poll;
     r = await refreshOwnership(session, r, purpose, mount, label);
     x = await inspect(w, r.instanceId, 'replay', label, r.expiresAt);
   }

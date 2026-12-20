@@ -78,6 +78,19 @@ const summary = journalRequest.extend({
         delivered: decimalOffset,
         pending: decimalOffset,
         itemDigest: digest,
+        // Only fully delivered original dispatches may bridge a crash between
+        // the acknowledgement and deletion. Partial outcomes remain unknown.
+        deliveredBatches: z
+          .array(
+            z.strictObject({
+              ordinal: z.int().nonnegative(),
+              items: z.int().positive(),
+              wrapperSha256: digest,
+            }),
+          )
+          .min(1)
+          .max(64)
+          .optional(),
         // Attested for the entire volume and queue generation, across starts.
         neverWritten: z.literal(true).optional(),
       }),
@@ -97,11 +110,19 @@ export function validateInterval(query: IntervalRequest, response: unknown): Int
   }
   requireEvidence(
     value.from === '1' &&
+      value.queues.reduce((n, q) => n + (q.deliveredBatches?.length ?? 0), 0) <= 64 &&
       BigInt(value.through) >= BigInt(value.from) &&
       new Set(value.queues.map((q) => q.route + '#' + q.signal)).size === value.queues.length &&
       value.queues.every(
         (q) =>
           (!q.neverWritten || q.admitted === '0') &&
+          (!q.deliveredBatches ||
+            (query.sourceVolumeId === query.volumeId &&
+              q.deliveredBatches.every(
+                (batch, i, all) => i === 0 || batch.ordinal > all[i - 1]!.ordinal,
+              ) &&
+              q.deliveredBatches.reduce((n, b) => n + BigInt(b.items), 0n) <=
+                BigInt(q.delivered))) &&
           BigInt(q.admitted) === BigInt(q.delivered) + BigInt(q.pending),
       ),
     'JOURNAL_GAP',

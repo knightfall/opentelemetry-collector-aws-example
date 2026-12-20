@@ -42,6 +42,8 @@ import * as quotas from '../../automation/quotas.js';
 import * as commands from '../../automation/ssm.js';
 import { recover } from '../../automation/recoverWalVolume.js';
 import { recoveryApprovalKey } from '../../automation/recovery-approval.js';
+import { canonical } from '../../automation/contracts.js';
+import { reconciliationDigest } from '../../scripts/ubuntu/wal-reconciliation.js';
 import { slotKey, startKey } from '../../automation/registry.js';
 import { renderEbs } from '../../collector/render/ebs.js';
 import { queueId } from '../../collector/render/routes.js';
@@ -113,7 +115,9 @@ function identities(id: string, count: number, wrapper = 'first-second-third') {
   const ids = Array.from({ length: count }, (_, i) => '2.' + digest + '.' + i);
   return hash([id, ...ids, ''].join('\0'));
 }
-async function fixture() {
+const confirmed = { ordinal: 1, items: 2, wrapperSha256: hash('already-delivered') };
+const overlapQueue = queueId('a', 'logs');
+async function fixture(overlap = false) {
   const t = await harness('recoverWalVolume', request, recover);
   const { db, seed } = t,
     operationId = t.ref.operationId;
@@ -206,6 +210,9 @@ async function fixture() {
     issuedAt: t.now() - 10,
     expiresAt: t.now() + 240000,
     evidenceDigest: hash('baseline'),
+    ...(overlap
+      ? { deliveryProofDigest: hash(canonical([{ id: overlapQueue, batches: [confirmed] }])) }
+      : {}),
     document: { key: 'approvals/recovery/approval.json', versionId: 'v1', sha256: hash('proof') },
   };
   await db.seed(recoveryApprovalKey(example.id, 'approval'), proof);
@@ -306,6 +313,10 @@ async function fixture() {
     vi.stubEnv(key, value);
 
   const faults = {
+    lateReconcile: false,
+    wrongReconcile: false,
+    failedReconcile: false,
+    alteredProof: false,
     wrongZone: false,
     missingQueue: false,
     missingReceipt: false,
@@ -366,7 +377,20 @@ async function fixture() {
       unknown: 0,
       permanent: 0,
       digest: hash(prior ? 'baseline' : 'replay'),
-      queues: prior ? queues : selected,
+      queues: prior
+        ? queues.map((q) =>
+            overlap && queueId(q.route, q.signal) === overlapQueue
+              ? {
+                  ...q,
+                  admitted: '5',
+                  delivered: '2',
+                  deliveredBatches: [
+                    faults.alteredProof ? { ...confirmed, ordinal: 0 } : confirmed,
+                  ],
+                }
+              : q,
+          )
+        : selected,
     };
   });
   sdkSend(S3Client.prototype).mockImplementation(async (cmd) => {
@@ -694,7 +718,18 @@ async function fixture() {
           actionId: receipt.actionId,
           deviceBytes: 515 * 2 ** 30,
         };
-        if (replay) return { ...receipt, mount };
+        if (replay) {
+          if (!r.reconcile) return { ...receipt, mount };
+          reader = {
+            status: 'STARTED',
+            volumeId: clone,
+            snapshotId,
+            sourceVolumeId: volumeId,
+            readerDigest: offlineReader.sha256,
+            reconciliationDigest: reconciliationDigest(r),
+          };
+          return { ...receipt, mount, reader };
+        }
         reader = {
           status: 'STARTED',
           snapshotId,
@@ -768,7 +803,15 @@ async function fixture() {
       };
     };
     if (reader?.status === 'STARTED') {
-      if (faults.lateScan) faults.lateScan = false;
+      if (reader.volumeId === clone) {
+        if (faults.lateReconcile) faults.lateReconcile = false;
+        else
+          reader = {
+            ...reader,
+            status: faults.failedReconcile ? 'FAILED' : 'EXITED',
+            ...(faults.wrongReconcile ? { reconciliationDigest: hash('other') } : {}),
+          };
+      } else if (faults.lateScan) faults.lateScan = false;
       else {
         const queues = faults.missingQueue
           ? rows.slice(1)
@@ -782,7 +825,24 @@ async function fixture() {
                     }
                   : q,
               )
-            : rows;
+            : rows.map((q) =>
+                overlap && q.id === overlapQueue
+                  ? {
+                      ...q,
+                      dispatched: 1,
+                      items: 5,
+                      itemDigest: hash('physical-five'),
+                      excluded: {
+                        ordinals: [1],
+                        items: 2,
+                        batchDigest: hash(
+                          [q.id, '1.' + confirmed.wrapperSha256 + '.2', ''].join('\0'),
+                        ),
+                        remainingDigest: q.itemDigest,
+                      },
+                    }
+                  : q,
+              );
         reader = {
           ...reader,
           status: 'EXITED',
@@ -847,6 +907,44 @@ async function fixture() {
   return { ...t, faults, volumes, data, projection, proof, rows };
 }
 
+it('keeps all five physical identities in the audit but opens only the three pending items after clone reconciliation', async () => {
+  const t = await fixture(true);
+  t.faults.lateReconcile = true;
+  const outcome = await t.invoke();
+  expect(outcome, JSON.stringify([outcome, t.effects])).toMatchObject({
+    status: 'SUCCEEDED',
+    phase: 'PARKED',
+  });
+  const r = await t.projection();
+  expect(r.reconciledDigest).toBe(reconciliationDigest(r));
+  expect((await t.db.get(operation(t.ref, 'DISPOSITION'))).value).toMatchObject({
+    entries: expect.arrayContaining([
+      expect.objectContaining({
+        id: overlapQueue,
+        physicalItems: 5,
+        items: 3,
+        replayed: '3',
+        disposition: 'CLEARED',
+      }),
+    ]),
+  });
+  expect(t.effects.filter((x) => x === 'replay-wal-PREPARE_MOUNT')).toHaveLength(1);
+  expect(t.effects.filter((x) => x === 'replay-wal-START_UNIT-collector')).toHaveLength(1);
+}, 30000);
+it.each(['wrongReconcile', 'failedReconcile', 'alteredProof'] as const)(
+  'refuses any replay graph or start after %s',
+  async (fault) => {
+    const t = await fixture(true);
+    t.faults[fault] = true;
+    const outcome = await t.invoke();
+    expect(outcome?.status).not.toBe('SUCCEEDED');
+    expect(t.effects).not.toContain('graph');
+    expect(t.effects.some((x) => x.startsWith('replay-wal-START'))).toBe(false);
+    expect(t.effects.includes('create-REPLAY')).toBe(fault !== 'alteredProof');
+    expect(t.volumes[0]?.State).toBe('available');
+  },
+  30000,
+);
 it('replays only approved queues on a second same-zone copy and preserves all evidence through clean detach', async () => {
   const t = await fixture();
   t.faults.lateScan = true;
@@ -946,6 +1044,32 @@ async function successor(t: Awaited<ReturnType<typeof fixture>>) {
   expect(next.getStatus()).toBe('SUCCEEDED');
   return next.getResult();
 }
+it('adopts an outstanding clone reconciliation without mounting, pruning or starting twice', async () => {
+  const t = await fixture(true);
+  t.faults.lateReconcile = true;
+  const usage = vi
+    .spyOn(History.prototype, 'usage', 'get')
+    .mockReturnValue({ operations: 12500, bytes: 500 });
+  const first = await t.invoke();
+  expect(first, JSON.stringify([first, t.effects])).toMatchObject({
+    status: 'SUCCEEDED',
+    phase: 'HANDOFF_REQUESTED',
+  });
+  expect((await t.db.get(operation(t.ref, 'HANDOFF#root#1'))).value).toMatchObject({
+    phase: 'REPLAY_MOUNTED',
+    copyId: clone,
+  });
+  expect(t.effects).not.toContain('graph');
+  usage.mockRestore();
+  t.advance(23 * 3600);
+  const second = await successor(t);
+  expect(second, JSON.stringify([second, t.effects])).toMatchObject({
+    status: 'SUCCEEDED',
+    phase: 'PARKED',
+  });
+  for (const effect of ['replay-wal-PREPARE_MOUNT', 'replay-wal-START_UNIT-collector', 'graph'])
+    expect(t.effects.filter((x) => x === effect)).toHaveLength(1);
+}, 30000);
 async function handoff(scan: boolean) {
   const t = await fixture();
   t.faults.hold = !scan;

@@ -25,6 +25,7 @@ import { protection, type Guard, type Protected } from './recovery-storage.js';
 import { routeKey, startKey } from './registry.js';
 import type { Run } from './runtime.js';
 import { finalJournal } from './shutdown.js';
+import { deliveryProof } from './recovery-overlap.js';
 import { check, put, required } from './store.js';
 
 export async function replayAuthority(
@@ -176,8 +177,10 @@ export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApprov
     return { permit, roles, drained, reader: ref, graph: original.templates.ingress };
   });
   const baseline = await finalJournal(w, context.permit, s.volumeId);
+  const proof = deliveryProof(baseline.queues);
   requireEvidence(
     baseline.digest === a.evidenceDigest &&
+      proof.deliveryProofDigest === a.deliveryProofDigest &&
       (!s.journalDigest || s.journalDigest === baseline.digest),
     'BASELINE_CHANGED',
   );
@@ -207,7 +210,7 @@ export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApprov
       put(audit, receipt),
     ];
   });
-  return { roles: context.roles, graph: context.graph, drained: context.drained, baseline };
+  return { roles: context.roles, graph: context.graph, drained: context.drained, baseline, proof };
 }
 
 async function render(w: Run, original: ObjectRef, queues: string[]) {

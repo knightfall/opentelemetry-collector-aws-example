@@ -5,6 +5,7 @@ import { requireRuntimeGuards } from '../../collector/render/guards.js';
 import { fileDigest } from './archive.js';
 import { installedManifest, releaseDirectory } from './artifacts.js';
 import { authorizeStart, requireProof } from './authority.js';
+import { verifyReconciliation } from './clone-reconciliation.js';
 import type { HostCloud } from './cloud.js';
 import {
   recoveryCredentialDigest,
@@ -68,6 +69,7 @@ async function currentPermit(cloud: HostCloud, item: Candidate, startId: string)
   );
   if (recovery) {
     verifySource(await cloud.required('WAL#' + recovery.sourceVolumeId), recovery);
+    verifyReconciliation(recovery, item.mount);
     requireProof(
       recovery.credentialDigest === recoveryCredentialDigest(recovery) &&
         recovery.hostGeneration === permit.hostGeneration &&

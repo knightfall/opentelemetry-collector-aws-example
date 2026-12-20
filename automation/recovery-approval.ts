@@ -41,6 +41,7 @@ export const recoveryDocument = operationSchema.extend({
   manifestDigest: digest,
   readerDigest: digest,
   evidenceDigest: digest,
+  deliveryProofDigest: digest.optional(),
   authorizationRevision: revision,
   authorizationDigest: digest,
   routeGeneration: z.int().positive(),
