@@ -78,6 +78,10 @@ it('replays the assembled dispatcher after a failed request, then detects an acc
     expect(await fixture.run('reconciler', { kind: 'sweep', deploymentId: s.id })).toEqual({
       result: { checked: true },
     });
+    for (const metric of ['HeldRecoveryHosts', 'UnresolvedRecoveryHosts'])
+      expect(fixture.metrics).toContainEqual(
+        expect.objectContaining({ MetricName: metric, Value: 0 }),
+      );
     expect((await db.get(key('BLOCK'))).value).toMatchObject({
       operationId: ref.operationId,
       reasonCode: 'EXECUTION_FAILED',

@@ -121,6 +121,18 @@ export async function wire(
         }),
       );
     }
+    const ec2 = new URLSearchParams(text);
+    if (ec2.get('Action') === 'DescribeInstances') {
+      assert.equal(ec2.get('Filter.1.Name'), 'tag:DeploymentId');
+      assert.equal(ec2.get('Filter.1.Value.1'), s.id);
+      assert.equal(ec2.get('Filter.2.Name'), 'tag:Fleet');
+      assert.equal(ec2.get('Filter.2.Value.1'), 'replay');
+      assert.equal(ec2.get('MaxResults'), '100');
+      res.setHeader('content-type', 'text/xml');
+      return res.end(
+        '<DescribeInstancesResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>test</requestId><reservationSet/></DescribeInstancesResponse>',
+      );
+    }
     const body = JSON.parse(text) as Request;
     if (target === 'PutMetricData') {
       assert.equal(body.Namespace, 'Otel/Collector');

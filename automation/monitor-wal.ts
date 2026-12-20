@@ -22,13 +22,14 @@ import { hookKey, type Hook } from './hooks.js';
 import { diskPressure } from './metrics.js';
 import { alarmServices, bindAlarms, retireAlarms, type AlarmApi } from './monitor-alarms.js';
 import { visit } from './monitor-guard.js';
-import { recoveryInventory } from './monitor-recovery.js';
+import { recoveryInventory, type RecoveryPage } from './monitor-recovery.js';
 import { check, put, required, type Present, type Store } from './store.js';
 import { verifiedWriterExit } from './writer-exit.js';
 
 type Disk = Present<WalRecord>;
 export type WalApi = {
   alarms: AlarmApi;
+  recoveryPage?: RecoveryPage;
   size: (w: WalRecord) => Promise<number>;
   pressure: (w: WalRecord) => Promise<Pressure>;
   departed: (w: WalRecord) => Promise<boolean>;
@@ -311,7 +312,7 @@ export async function reconcileWal(s: Scope, d: Dispatch, api: WalApi, only?: Al
     BlockedRecoveries: 0,
     WalLockExpiring: 0,
     ParkedVolumes: 0,
-    ...(!only ? await recoveryInventory(s, d.db, api.now()) : {}),
+    ...(!only ? await recoveryInventory(s, d.db, api.now(), api.recoveryPage) : {}),
   };
   const db = d.db;
   const rows = only

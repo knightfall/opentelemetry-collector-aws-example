@@ -7,6 +7,7 @@ import { diskBinding, type WalRecord } from '../../automation/growth.js';
 import { hookKey, initialHook } from '../../automation/hooks.js';
 import { reconcileWal, walServices, type WalApi } from '../../automation/monitor-wal.js';
 import { disk, id, key, op, s, services } from './fixtures.js';
+import { knownWorker } from './recovery-fixture.js';
 
 const mount = {
   volumeId: disk,
@@ -58,6 +59,7 @@ async function fixture() {
     deletes: [],
   };
   const api: WalApi = {
+    recoveryPage: async () => ({ Reservations: [] }),
     alarms: {
       topic: 'arn:aws:sns:ap-southeast-2:111122223333:operations',
       async dimensions(w) {
@@ -524,9 +526,13 @@ it.each([
   'keeps a billable %s recovery visible until separately dispositioned',
   async (result, unresolved) => {
     const { db, dispatch, api } = await fixture();
-    const worker = 'i-1234567890abcdef1';
-    await db.seed(key('RECOVERY#' + worker), {
-      instanceId: worker,
+    const { launch, instance } = knownWorker();
+    api.recoveryPage = async () => ({
+      Reservations: [{ OwnerId: s.account, Instances: [instance] }],
+    });
+    await db.seed(key('RECOVERY_LAUNCH#' + launch.operationId), launch);
+    await db.seed(key('RECOVERY#' + launch.instanceId), {
+      ...launch,
       phase: 'HELD',
       result,
       heldAt: 900,

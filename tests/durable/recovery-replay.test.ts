@@ -36,6 +36,7 @@ import {
 } from '../../automation/contracts.js';
 import { resumeHandoff } from '../../automation/dispatch.js';
 import { History } from '../../automation/history.js';
+import { recoveryInventory } from '../../automation/monitor-recovery.js';
 import { execute } from '../../automation/runtime.js';
 import * as drain from '../../automation/drain.js';
 import * as quotas from '../../automation/quotas.js';
@@ -306,6 +307,8 @@ async function fixture() {
     vi.stubEnv(key, value);
 
   const faults = {
+    unknownInstance: false,
+    launchReply: false,
     wrongZone: false,
     missingQueue: false,
     missingReceipt: false,
@@ -433,6 +436,7 @@ async function fixture() {
     },
   ];
   let attached: string | undefined, token: string | undefined, hostTags: Tag[] | undefined;
+  let atLaunch: unknown;
   const network = { DeviceIndex: 0, AssociatePublicIpAddress: false, Groups: [sg] };
   const metadata = {
     HttpTokens: 'required',
@@ -525,11 +529,24 @@ async function fixture() {
         throw new Error('Unregistered launch template');
       token = cmd.input.ClientToken;
       hostTags = cmd.input.TagSpecifications?.find((x) => x.ResourceType === 'instance')?.Tags;
+      const op = hostTags?.find((tag) => tag.Key === 'OperationId')?.Value;
+      if (!op) throw new Error('Missing operation tag');
+      const launch = (
+        await db.get<{ actionId: string }>(deployment(example.id, 'RECOVERY_LAUNCH#' + op))
+      ).value;
+      const action = (
+        await db.get(
+          operation({ deploymentId: example.id, operationId: op }, 'ACTION#' + launch?.actionId),
+        )
+      ).value;
+      atLaunch = { launch, action, token };
       t.effects.push('launch');
+      if (faults.launchReply) return { Instances: [{ InstanceId: instanceId }] };
       throw new Error('dropped after instance creation');
     }
     if (cmd instanceof DescribeInstancesCommand) {
       if (!token) return { Reservations: [] };
+      if (faults.unknownInstance) return { Reservations: [], NextToken: 'unknown' };
       const device = (DeviceName: string, VolumeId: string) => ({
         DeviceName,
         Ebs: { VolumeId, DeleteOnTermination: VolumeId === root, Status: 'attached' },
@@ -844,7 +861,7 @@ async function fixture() {
     };
   };
   vi.spyOn(commands, 'inspect').mockImplementation((w) => w.read('host-inspect', inspect));
-  return { ...t, faults, volumes, data, projection, proof, rows };
+  return { ...t, faults, volumes, data, projection, proof, rows, atLaunch: () => atLaunch };
 }
 
 it('replays only approved queues on a second same-zone copy and preserves all evidence through clean detach', async () => {
@@ -1254,3 +1271,130 @@ it.each(['launch', 'worker', 'source', 'outstanding', 'issued'] as const)(
   },
   30000,
 );
+
+it.each([
+  'lost-response',
+  'unknown',
+  'service-id',
+  'host-lock',
+  'registered',
+  'quarantined',
+] as const)(
+  'tracks the worker outside registration without granting cleanup on %s',
+  async (fault) => {
+    const t = await fixture(),
+      { db, ref } = t;
+    const launchKey = deployment(example.id, 'RECOVERY_LAUNCH#' + ref.operationId);
+    t.faults.wrongZone = fault === 'lost-response';
+    t.faults.unknownInstance = fault === 'unknown' || fault === 'service-id';
+    t.faults.launchReply = fault === 'service-id';
+    t.faults.missingQueue = fault === 'quarantined';
+    if (fault === 'host-lock')
+      await t.seed('LOCK#HOST#' + instanceId, {
+        generation: 3,
+        owner: 'another',
+        expiresAt: t.now() + 120,
+      });
+    const result = await t.invoke();
+    expect(result).toMatchObject({ status: fault === 'registered' ? 'SUCCEEDED' : 'BLOCKED' });
+    const issued = t.atLaunch();
+    expect(issued).toMatchObject({
+      token: expect.stringMatching(/^[0-9a-f]{64}$/),
+      action: { phase: 'ISSUING', verb: 'run-recovery' },
+      launch: {
+        phase: 'ISSUING',
+        operationId: ref.operationId,
+        approvalId: 'approval',
+        sourceVolumeId: volumeId,
+        snapshotId,
+        az,
+        templateId: template,
+        templateVersion: 3,
+        generation: 9,
+        subnet,
+        group: sg,
+        profile,
+        ami,
+      },
+    });
+    const { token, launch } = issued as { token: string; launch: { launchToken: string } };
+    expect(launch.launchToken).toBe(token);
+    const registered = fault === 'registered' || fault === 'quarantined';
+    const observed = registered || fault === 'host-lock';
+    const marker = (await db.get(launchKey)).value;
+    expect(marker).toMatchObject({
+      ...launch,
+      phase: registered ? 'REGISTERED' : observed ? 'OBSERVED' : 'ISSUING',
+      ...(observed || fault === 'lost-response' ? { instanceId } : {}),
+    });
+    if (t.faults.unknownInstance) sdkSend(compute(example)).mockResolvedValue({ Reservations: [] });
+    const version = db.version;
+    expect(await recoveryInventory(example, db, t.now())).toEqual({
+      HeldRecoveryHosts: fault === 'unknown' ? 0 : 1,
+      UnresolvedRecoveryHosts: fault === 'registered' ? 0 : 1,
+    });
+    expect(db.version).toBe(version);
+    if (!registered) {
+      expect(t.effects).toEqual(['launch']);
+      expect((await db.get(operation(ref, 'WORKER'))).value).toBeUndefined();
+      expect(
+        (await db.get(deployment(example.id, 'RECOVERY#' + instanceId))).value,
+      ).toBeUndefined();
+      expect((await db.get(deployment(example.id, 'WAL#' + volumeId))).value).toMatchObject({
+        recoveryStatus: 'QUARANTINED',
+      });
+      expect((await db.get(operation(ref, 'PREFLIGHT_REJECTED'))).value).toBeUndefined();
+    }
+    if (fault === 'lost-response') {
+      sdkSend(compute(example)).mockResolvedValue({ Reservations: [] });
+      expect(await recoveryInventory(example, db, t.now())).toEqual({
+        HeldRecoveryHosts: 1,
+        UnresolvedRecoveryHosts: 1,
+      });
+      expect(db.version).toBe(version);
+    }
+  },
+  30000,
+);
+
+it('never overwrites a conflicting worker launch or issues a second request', async () => {
+  const t = await fixture();
+  const key = deployment(example.id, 'RECOVERY_LAUNCH#' + t.ref.operationId);
+  const prior = { launchToken: hash('previous'), phase: 'ISSUING' };
+  await t.db.seed(key, prior);
+  expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+  expect(t.effects).toEqual([]);
+  expect((await t.db.get(key)).value).toEqual(prior);
+  expect((await t.db.get(deployment(example.id, 'WAL#' + volumeId))).value).toMatchObject({
+    recoveryStatus: 'QUARANTINED',
+  });
+}, 30000);
+
+it('refuses a changed launch identity after EC2 verification but before registration', async () => {
+  const t = await fixture();
+  const { db, ref } = t;
+  const launchKey = deployment(example.id, 'RECOVERY_LAUNCH#' + ref.operationId);
+  const write = db.write.bind(db);
+  db.write = async (changes) => {
+    await write(changes);
+    if (
+      !changes.some(
+        (c) =>
+          c.before.key.sk === launchKey.sk && (c.after as { phase?: string })?.phase === 'OBSERVED',
+      )
+    )
+      return;
+    db.write = write;
+    await db.seed(launchKey, { ...(await db.get<object>(launchKey)).value, instanceId: owner });
+  };
+  expect(await t.invoke()).toMatchObject({
+    status: 'BLOCKED',
+    reasonCode: 'RECOVERY_LAUNCH_CHANGED',
+  });
+  expect(t.effects).toEqual(['launch']);
+  expect((await db.get(operation(ref, 'WORKER'))).value).toBeUndefined();
+  expect((await db.get(deployment(example.id, 'RECOVERY#' + instanceId))).value).toBeUndefined();
+  expect((await db.get(deployment(example.id, 'WAL#' + volumeId))).value).toMatchObject({
+    recoveryStatus: 'QUARANTINED',
+  });
+}, 30000);
