@@ -1,4 +1,4 @@
-import type { Worker, WorkerIdentity } from './recovery-state.js';
+import type { Source, Worker, WorkerIdentity } from './recovery-state.js';
 export type { Worker } from './recovery-state.js';
 import { isDeepStrictEqual } from 'node:util';
 import { DescribeAutoScalingInstancesCommand } from '@aws-sdk/client-auto-scaling';
@@ -15,19 +15,30 @@ import { fleet } from './admission.js';
 import { bounded, env } from './aws.js';
 import { compute, instanceView, tag } from './compute.js';
 import { Blocked, deployment, hash, instanceId, operation, requireEvidence } from './contracts.js';
+import { actionKey, cancelPrepared, type Action } from './intents.js';
+import { active, held } from './leases.js';
 import { targets } from './drain.js';
 import type { RecoveryApproval } from './recovery-approval.js';
-import { replayAuthority } from './recovery-artifacts.js';
+import { replayAuthority, replayRegistration } from './recovery-artifacts.js';
 import { sealedHost } from './recovery-evidence.js';
 import { closedSlots } from './recovery-source.js';
 import { protection, tagsFor, type Protected } from './recovery-storage.js';
 import type { Run } from './runtime.js';
 import { inspect, online } from './ssm.js';
-import { check, put, required, type Change } from './store.js';
+import { walKey } from './shutdown.js';
+import { check, put, required, type Change, type Present } from './store.js';
 
-export type Session = { w: Run; s: Protected; a: RecoveryApproval; started: number };
+type Preflight = { source: Present<Source>; plan: WorkerIdentity };
+export type Session = {
+  w: Run;
+  s: Protected;
+  a: RecoveryApproval;
+  started: number;
+  preflight?: Preflight;
+};
 export const workerKey = (w: Run, id: string) => deployment(w.s.id, 'RECOVERY#' + id);
 export const workerReceipt = (w: Run) => operation(w.ref, 'WORKER');
+export const launchKey = (w: Run) => deployment(w.s.id, 'RECOVERY_LAUNCH#' + w.ref.operationId);
 
 async function verifyGroup(w: Run, group: string) {
   const info = await compute(w.s).send(
@@ -44,8 +55,16 @@ async function verifyGroup(w: Run, group: string) {
     'UNSAFE_RECOVERY_GROUP',
   );
 }
-async function template({ w, s, a }: Session, now: number): Promise<WorkerIdentity> {
-  const { ami, generation, templateId, templateVersion } = await replayAuthority(w, s, a, now);
+async function template(
+  w: Run,
+  s: Pick<Source, 'az' | 'keyArn'>,
+  {
+    ami,
+    generation,
+    templateId,
+    templateVersion,
+  }: Pick<WorkerIdentity, 'ami' | 'generation' | 'templateId' | 'templateVersion'>,
+): Promise<WorkerIdentity> {
   const group = env('RECOVERY_GROUP_ID'),
     profile = env('RECOVERY_PROFILE_ARN');
   const zones = z
@@ -113,6 +132,137 @@ async function template({ w, s, a }: Session, now: number): Promise<WorkerIdenti
     profile,
     launchToken: hash(w.id('isolated-worker')),
   };
+}
+
+// A detached, already preserved source needs no mutation to evaluate the
+// worker template. A stopped or interrupted writer follows preservation first.
+export async function preflightWorker(w: Run, a: RecoveryApproval): Promise<Preflight> {
+  const source = await w.read('preflight-source', async (now) => {
+    const row = await required<Source>(w.db, walKey(w.s.id, a.volumeId));
+    const s = row.value;
+    requireEvidence(
+      a.writerFence === 'ORDERLY' &&
+        row.stamp &&
+        s.volumeId === a.volumeId &&
+        s.writerFence === 'ORDERLY' &&
+        s.disposition === 'PARKED' &&
+        s.protectedBy &&
+        s.protectedBy !== w.ref.operationId &&
+        s.snapshotId &&
+        s.lockExpiresAt &&
+        s.lockExpiresAt > now + 60 &&
+        !s.mount &&
+        (!s.recoveryStatus || s.recoveryStatus === 'PARKED'),
+      'PRESERVATION_REQUIRED',
+    );
+    return row;
+  });
+  try {
+    const plan = await w.read('preflight-template', async () => {
+      const { inventory, generation, replay } = await replayRegistration(w);
+      const ami = inventory.policies.find((p) => p.role === 'wal-replay')?.amiId;
+      requireEvidence(ami, 'RECOVERY_CONFIGURATION');
+      return template(
+        w,
+        { az: source.value.az, keyArn: env('WAL_KEY_ARN') },
+        { ami, generation, templateId: replay.templateId, templateVersion: replay.version },
+      );
+    });
+    return { source, plan };
+  } catch (error) {
+    if (error instanceof Blocked) await rejectTemplate(w, a, source, error.code);
+    throw error;
+  }
+}
+
+// Restore only the exact orderly source checked before this operation. The
+// original snapshot, writer fence, cohorts and prior dispositions stay intact.
+export async function rejectTemplate(
+  w: Run,
+  a: RecoveryApproval,
+  source: Present<Source>,
+  reasonCode: string,
+  claim?: { source: Protected; plan: WorkerIdentity },
+) {
+  if (
+    ![
+      'RECOVERY_CONFIGURATION',
+      'UNSAFE_RECOVERY_TEMPLATE',
+      'UNSAFE_RECOVERY_GROUP',
+      'RECOVERY_INVENTORY_CHANGED',
+      'COLLECTOR_NOT_QUALIFIED',
+    ].includes(reasonCode)
+  )
+    return;
+  const rejected = await w.read('reject-worker-template', async (now) => {
+    const actionId = w.id('launch-worker');
+    const [row, pending, launch, worker, receipt] = await Promise.all([
+      required<Source>(w.db, source.key),
+      w.db.get<Action>(actionKey(w.ref, actionId)),
+      w.db.get(launchKey(w)),
+      w.db.get(workerReceipt(w)),
+      w.db.get(operation(w.ref, 'PREFLIGHT_REJECTED')),
+    ]);
+    if (launch.value || worker.value) return false;
+    if (
+      claim &&
+      !receipt.value &&
+      (w.leases.length !== 1 ||
+        !isDeepStrictEqual(row.value, claim.source) ||
+        claim.source.protectedBy !== w.ref.operationId ||
+        claim.source.recoveryStatus !== 'RECOVERING' ||
+        claim.source.snapshotId !== source.value.snapshotId)
+    )
+      return false;
+    let action = pending;
+    if (action.value) {
+      if (!claim || !['PREPARED', 'FAILED'].includes(action.value.phase)) return false;
+      // Only a conditional PREPARED -> FAILED transition can prove an existing
+      // reservation was never issued, including after a lost checkpoint.
+      const cancelled = await cancelPrepared(
+        w.db,
+        w.ref,
+        {
+          actionId,
+          verb: 'run-recovery',
+          parameters: launchParameters(w, claim.plan),
+          leases: [...w.leases],
+        },
+        now,
+        reasonCode,
+        [check(launch), check(worker), check(row)],
+      );
+      if (!cancelled) return false;
+      action = await required<Action>(w.db, pending.key);
+      if (
+        action.value?.phase !== 'FAILED' ||
+        action.value.serviceId ||
+        !isDeepStrictEqual(action.value.result, { unissued: true, code: reasonCode })
+      )
+        return false;
+    }
+    const proof = {
+      volumeId: a.volumeId,
+      approvalId: a.approvalId,
+      attempt: w.ref.attempt,
+      sourceStamp: source.stamp,
+      reasonCode,
+    };
+    if (receipt.value)
+      return isDeepStrictEqual(receipt.value, proof) && isDeepStrictEqual(row.value, source.value);
+    const { guards } = await active(w.db, w.ref, now);
+    if (claim) {
+      const lease = await held(w.db, w.lease('WAL#' + a.volumeId), now, 60);
+      if (lease.value.outstanding?.length) return false;
+      guards.push(check(lease, now + 60), put(row, source.value));
+    } else {
+      if (row.stamp !== source.stamp || w.leases.length) return false;
+      guards.push(check(row));
+    }
+    await w.db.write([...guards, check(action), check(launch), check(worker), put(receipt, proof)]);
+    return true;
+  });
+  if (claim && rejected) await w.unlock();
 }
 function workerTags(w: Run, plan: WorkerIdentity) {
   return {
@@ -247,10 +397,8 @@ export async function project(
   return next;
 }
 
-export async function launchWorker(session: Session) {
-  const { w, s, a } = session;
-  const plan = await w.read('select-isolated-template', (now) => template(session, now));
-  const parameters = {
+function launchParameters(w: Run, plan: WorkerIdentity) {
+  return {
     MinCount: 1,
     MaxCount: 1,
     ClientToken: plan.launchToken,
@@ -276,6 +424,20 @@ export async function launchWorker(session: Session) {
       },
     ],
   };
+}
+
+export async function launchWorker(session: Session) {
+  const { w, s, a } = session;
+  const plan = await w.read('select-isolated-template', async (now) => {
+    const approved = await replayAuthority(w, s, a, now, session.preflight?.plan);
+    const latest = await template(w, s, approved);
+    requireEvidence(
+      !session.preflight || isDeepStrictEqual(session.preflight.plan, latest),
+      'RECOVERY_INVENTORY_CHANGED',
+    );
+    return latest;
+  });
+  const parameters = launchParameters(w, plan);
   const until = w.at + 600;
   const { id } = await w.effect<{ id: string }>({
     id: 'launch-worker',
@@ -286,6 +448,7 @@ export async function launchWorker(session: Session) {
     guard: async (now) => {
       const record = await w.db.get(workerReceipt(w));
       requireEvidence(!record.value, 'WORKER_ALREADY_ASSIGNED');
+      await verifyGroup(w, plan.group);
       return [
         check(record),
         ...(await protection(w, s, now)),

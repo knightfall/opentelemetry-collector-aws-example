@@ -643,7 +643,7 @@ async function fixture() {
         id !== instanceId ||
         role !== 'replay' ||
         args.expectedRevision !== revision ||
-        r.operationId !== operationId
+        r.operationId !== w.ref.operationId
       )
         throw new Error('wrong host');
       const receipt = {
@@ -1104,6 +1104,8 @@ it.each([
   'rejects stale or missing recovery template registration %# before launch',
   async (patch) => {
     const t = await fixture();
+    const source = deployment(example.id, 'WAL#' + volumeId);
+    const baseline = await t.db.get(source);
     const key = deployment(example.id, 'INVENTORY');
     const inventory = (await t.db.get<object>(key)).value!;
     await t.db.seed(key, {
@@ -1112,6 +1114,143 @@ it.each([
     });
     expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
     expect(t.effects).toEqual([]);
+    expect(await t.db.get(source)).toEqual(baseline);
+    expect((await t.db.get(deployment(example.id, 'LOCK#WAL#' + volumeId))).value).toBeUndefined();
+    expect((await t.db.get(operation(t.ref, 'QUARANTINE'))).value).toBeUndefined();
+    expect((await t.db.get(operation(t.ref, 'PREFLIGHT_REJECTED'))).value).toMatchObject({
+      approvalId: 'approval',
+      volumeId,
+    });
+  },
+  30000,
+);
+
+function onClaim(t: Awaited<ReturnType<typeof fixture>>, after: () => Promise<void>) {
+  const { db } = t;
+  const write = db.write.bind(db);
+  db.write = async (changes) => {
+    await write(changes);
+    if (
+      changes.some(
+        (c) =>
+          c.before.key.sk === 'WAL#' + volumeId &&
+          (c.after as { recoveryStatus?: string })?.recoveryStatus === 'RECOVERING',
+      )
+    ) {
+      db.write = write;
+      await after();
+    }
+  };
+}
+
+it.each(['before-claim', 'at-launch', 'reserved'] as const)(
+  'allows a separately approved retry after template rejection %s',
+  async (fault) => {
+    const t = await fixture(),
+      { db } = t;
+    const key = deployment(example.id, 'INVENTORY'),
+      source = deployment(example.id, 'WAL#' + volumeId);
+    const inventory = (await db.get<object>(key)).value!,
+      baseline = (await db.get(source)).value;
+    const drift = () =>
+      db.seed(key, { ...inventory, replay: { templateId: template, version: 4, generation: 9 } });
+    if (fault === 'before-claim') await drift();
+    else if (fault === 'at-launch') onClaim(t, drift);
+    else {
+      const write = db.write.bind(db);
+      db.write = async (changes) => {
+        await write(changes);
+        if (
+          changes.some((c) => {
+            const action = c.after as { verb?: string; phase?: string } | undefined;
+            return action?.verb === 'run-recovery' && action.phase === 'PREPARED';
+          })
+        ) {
+          db.write = write;
+          await drift();
+        }
+      };
+    }
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+    expect(t.effects).toEqual([]);
+    expect((await db.get(source)).value).toEqual(baseline);
+    expect(
+      (await db.get<{ owner?: string }>(deployment(example.id, 'LOCK#WAL#' + volumeId))).value
+        ?.owner,
+    ).toBeUndefined();
+    expect((await db.get(operation(t.ref, 'PREFLIGHT_REJECTED'))).value).toMatchObject({
+      approvalId: 'approval',
+      volumeId,
+    });
+    if (fault === 'reserved')
+      expect((await db.list(operation(t.ref, '').pk, 'ACTION#')).map((r) => r.value)).toEqual([
+        expect.objectContaining({
+          phase: 'FAILED',
+          result: expect.objectContaining({ unissued: true }),
+        }),
+      ]);
+    await db.seed(key, inventory);
+    const retry = await harness(
+      'recoverWalVolume',
+      { ...request, approvalId: 'second' },
+      recover,
+      example,
+      db,
+      'corrected',
+    );
+    await db.seed(recoveryApprovalKey(example.id, 'second'), {
+      ...t.proof,
+      operationId: retry.ref.operationId,
+      approvalId: 'second',
+      document: { key: 'approvals/recovery/second.json', versionId: 'v2', sha256: hash('second') },
+    });
+    const result = await retry.invoke();
+    expect(result, JSON.stringify(result)).toMatchObject({ status: 'SUCCEEDED' });
+    expect(t.effects.filter((e) => e === 'launch')).toHaveLength(1);
+    expect((await db.get(operationKey(t.ref))).value).toMatchObject({ phase: 'BLOCKED' });
+  },
+  30000,
+);
+
+it.each(['launch', 'worker', 'source', 'outstanding', 'issued'] as const)(
+  'retains the original on a late template rejection with ambiguous %s evidence',
+  async (fault) => {
+    const t = await fixture(),
+      { db, ref } = t;
+    const source = deployment(example.id, 'WAL#' + volumeId);
+    const lock = deployment(example.id, 'LOCK#WAL#' + volumeId);
+    const inventory = deployment(example.id, 'INVENTORY');
+    onClaim(t, async () => {
+      if (fault === 'launch')
+        await t.seed('RECOVERY_LAUNCH#' + ref.operationId, { phase: 'ISSUING' });
+      if (fault === 'worker')
+        await db.seed(operation(ref, 'WORKER'), { instanceId, sourceVolumeId: volumeId });
+      if (fault === 'source')
+        await db.seed(source, { ...(await db.get<object>(source)).value, reasonCode: 'DRIFT' });
+      if (fault === 'outstanding')
+        await db.seed(lock, { ...(await db.get<object>(lock)).value, outstanding: ['other'] });
+      if (fault === 'issued') {
+        const id =
+          'launch-worker-' +
+          hash(
+            JSON.stringify([example.id, ref.operationId, ref.workId, ref.attempt, 'launch-worker']),
+          ).slice(0, 32);
+        await db.seed(operation(ref, 'ACTION#' + id), { phase: 'ISSUING', actionId: id });
+      }
+      await db.seed(inventory, {
+        ...(await db.get<object>(inventory)).value,
+        replay: { templateId: template, version: 4, generation: 9 },
+      });
+    });
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
+    expect(t.effects).toEqual([]);
+    expect((await db.get(operation(ref, 'PREFLIGHT_REJECTED'))).value).toBeUndefined();
+    expect((await db.get(source)).value).toMatchObject({
+      disposition: 'RETAINED',
+      protectedBy: ref.operationId,
+      recoveryStatus: 'QUARANTINED',
+    });
+    expect((await db.get(lock)).value).toMatchObject({ owner: ref.operationId });
   },
   30000,
 );

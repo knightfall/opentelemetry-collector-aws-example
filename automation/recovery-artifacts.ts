@@ -27,13 +27,7 @@ import type { Run } from './runtime.js';
 import { finalJournal } from './shutdown.js';
 import { check, put, required } from './store.js';
 
-export async function replayAuthority(
-  w: Run,
-  s: Protected,
-  a: RecoveryApproval,
-  now: number,
-  plan?: { templateId: string; templateVersion: number; generation: number; ami: string },
-) {
+export async function replayRegistration(w: Run) {
   const inventory = await inventoryOf(w.db, w.s);
   requireQualified(inventory.policies, false);
   const generation = inventory.fleets.ingress.templateGeneration;
@@ -48,6 +42,17 @@ export async function replayAuthority(
       replay.generation === generation,
     'RECOVERY_CONFIGURATION',
   );
+  return { inventory, generation, replay };
+}
+
+export async function replayAuthority(
+  w: Run,
+  s: Protected,
+  a: RecoveryApproval,
+  now: number,
+  plan?: { templateId: string; templateVersion: number; generation: number; ami: string },
+) {
+  const { inventory, generation, replay } = await replayRegistration(w);
   const [policy, approved, routes, release, installed] = await Promise.all([
     required<HostPolicy>(w.db, deployment(w.s.id, 'HOST_POLICY#wal-replay')),
     authorization(w, now, a),
