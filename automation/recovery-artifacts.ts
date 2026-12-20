@@ -12,7 +12,7 @@ import {
 import { checkTemplate } from '../lib/releases/publish.js';
 import { loadRelease } from '../lib/releases/register.js';
 import type { HostPolicy, Routes, StartPermit } from '../scripts/ubuntu/contract.js';
-import { releaseFor } from './admission.js';
+import { releaseFor, releaseRecord } from './admission.js';
 import { bounded, config, env } from './aws.js';
 import { inventoryOf, type Installed } from './configureInventory.js';
 import { deployment, hash, operation, requireEvidence } from './contracts.js';
@@ -21,20 +21,13 @@ import { drainedEvidence } from './recovery-history.js';
 import type { RecoveryApproval } from './recovery-approval.js';
 import { bindDestinations, type Selection } from './recovery-evidence.js';
 import { authorization } from './recovery-source.js';
-import { protection, type Guard, type Protected } from './recovery-storage.js';
+import { protection, type Guard, type Protected, type Source } from './recovery-storage.js';
 import { routeKey, startKey } from './registry.js';
 import type { Run } from './runtime.js';
 import { finalJournal } from './shutdown.js';
 import { check, put, required } from './store.js';
 
-export async function replayAuthority(
-  w: Run,
-  s: Protected,
-  a: RecoveryApproval,
-  now: number,
-  plan?: { templateId: string; templateVersion: number; generation: number; ami: string },
-) {
-  requireEvidence(!a.preserveOnly, 'PRESERVATION_ONLY');
+async function replayRegistration(w: Run) {
   const inventory = await inventoryOf(w.db, w.s);
   requireQualified(inventory.policies, false);
   const generation = inventory.fleets.ingress.templateGeneration;
@@ -49,29 +42,33 @@ export async function replayAuthority(
       replay.generation === generation,
     'RECOVERY_CONFIGURATION',
   );
-  const [policy, approved, routes, release, installed] = await Promise.all([
-    required<HostPolicy>(w.db, deployment(w.s.id, 'HOST_POLICY#wal-replay')),
-    authorization(w, now, a),
-    required<Routes>(w.db, routeKey(w.s.id)),
-    releaseFor(w.s, w.db, a.authorizationRevision),
-    required<Installed>(w.db, deployment(w.s.id, 'INVENTORY')),
-  ]);
+  const policy = await required<HostPolicy>(
+    w.db,
+    deployment(w.s.id, 'HOST_POLICY#wal-replay'),
+    'RUNTIME_NOT_APPROVED',
+  );
+  return { inventory, generation, replay, policy };
+}
+
+function approvedRuntime(
+  w: Run,
+  { inventory, policy, replay }: Awaited<ReturnType<typeof replayRegistration>>,
+  s: Pick<Source, 'az' | 'keyArn' | 'binaryDigest'>,
+  a: RecoveryApproval,
+  now: number,
+) {
   const p = policy.value;
   requireEvidence(
-    isDeepStrictEqual(installed.value, inventory) &&
-      (!plan ||
-        (plan.templateId === replay.templateId &&
-          plan.templateVersion === replay.version &&
-          plan.generation === generation &&
-          plan.ami === p.amiId)),
-    'RECOVERY_INVENTORY_CHANGED',
-  );
-  requireEvidence(
     p.role === 'wal-replay' &&
+      p.template?.id === replay.templateId &&
+      p.template.version === replay.version &&
+      p.template.capacity?.volumeKeyArn === s.keyArn &&
+      !p.template.capacity.wal &&
+      p.amiId &&
       p.account === w.s.account &&
       p.deploymentId === w.s.id &&
       p.region === w.s.region &&
-      p.availabilityZones.includes(s.az) &&
+      p.availabilityZones?.includes(s.az) &&
       p.walKeyArn === s.keyArn &&
       p.journal &&
       p.runtimeProof &&
@@ -85,6 +82,90 @@ export async function replayAuthority(
       (!a.routes.includes('main') || p.runtimeProof.verified.includes('first-insert')),
     'RUNTIME_NOT_APPROVED',
   );
+  return { ami: p.amiId, expiresAt: p.runtimeProof.expiresAt, capacity: p.template.capacity };
+}
+
+async function replayRoutes(w: Run, a: RecoveryApproval, now: number) {
+  const [routes, release] = await Promise.all([
+    required<Routes>(w.db, routeKey(w.s.id), 'REPLAY_REVOKED'),
+    releaseRecord(w.s, w.db, a.authorizationRevision),
+  ]);
+  requireEvidence(
+    release.value.candidate.sha256 === a.authorizationDigest &&
+      Number.isSafeInteger(release.value.approvalExpiresAt) &&
+      release.value.approvalExpiresAt > now + 60 &&
+      routes.value.phase === 'OPEN' &&
+      routes.value.routeGeneration === a.routeGeneration &&
+      Array.isArray(routes.value.allowed) &&
+      Array.isArray(release.value.eligible) &&
+      a.routes.every((r) => routes.value.allowed.includes(r) && release.value.eligible.includes(r)),
+    'REPLAY_REVOKED',
+  );
+  return { routes, release };
+}
+
+export async function preflightRegistration(w: Run, s: Source, a: RecoveryApproval, now: number) {
+  requireEvidence(!a.preserveOnly, 'PRESERVATION_ONLY');
+  const registration = await replayRegistration(w);
+  const { generation, replay } = registration;
+  // A parked row can predate the stored digest. Resolve the exact approved
+  // release before taking its WAL lease, and reject conflicting recorded facts.
+  const keyArn = env('WAL_KEY_ARN');
+  requireEvidence(
+    s.revision === a.revision &&
+      (s.releaseDigest === undefined || s.releaseDigest === a.manifestDigest) &&
+      (s.keyArn === undefined || s.keyArn === keyArn),
+    'RUNTIME_NOT_APPROVED',
+  );
+  const historical = await manifest(w, s.revision, a.manifestDigest, now);
+  requireEvidence(historical.offlineReader?.sha256 === a.readerDigest, 'UNQUALIFIED_READER');
+  const binaryDigest = historical.collector.binarySha256;
+  requireEvidence(
+    s.binaryDigest === undefined || s.binaryDigest === binaryDigest,
+    'RUNTIME_NOT_APPROVED',
+  );
+  const { ami, capacity } = approvedRuntime(
+    w,
+    registration,
+    { az: s.az, keyArn, binaryDigest },
+    a,
+    now,
+  );
+  await replayRoutes(w, a, now);
+  return {
+    ami,
+    capacity,
+    generation,
+    templateId: replay.templateId,
+    templateVersion: replay.version,
+  };
+}
+
+export async function replayAuthority(
+  w: Run,
+  s: Protected,
+  a: RecoveryApproval,
+  now: number,
+  plan?: { templateId: string; templateVersion: number; generation: number; ami: string },
+) {
+  requireEvidence(!a.preserveOnly, 'PRESERVATION_ONLY');
+  const registration = await replayRegistration(w);
+  const { inventory, generation, replay, policy } = registration;
+  const runtime = approvedRuntime(w, registration, s, a, now);
+  const [approved, { routes, release }, installed] = await Promise.all([
+    authorization(w, now, a),
+    replayRoutes(w, a, now),
+    required<Installed>(w.db, deployment(w.s.id, 'INVENTORY')),
+  ]);
+  requireEvidence(
+    isDeepStrictEqual(installed.value, inventory) &&
+      (!plan ||
+        (plan.templateId === replay.templateId &&
+          plan.templateVersion === replay.version &&
+          plan.generation === generation &&
+          plan.ami === runtime.ami)),
+    'RECOVERY_INVENTORY_CHANGED',
+  );
   requireEvidence(
     a.startId === s.startId &&
       a.volumeId === s.volumeId &&
@@ -92,24 +173,28 @@ export async function replayAuthority(
       s.disposition === 'RETAINED' &&
       s.protectedBy === a.operationId &&
       a.revision === s.revision &&
-      a.manifestDigest === s.releaseDigest &&
-      release.candidate.sha256 === a.authorizationDigest &&
-      release.approvalExpiresAt > now + 60 &&
-      routes.value.phase === 'OPEN' &&
-      routes.value.routeGeneration === a.routeGeneration &&
-      a.routes.every((r) => routes.value.allowed.includes(r) && release.eligible.includes(r)),
+      a.manifestDigest === s.releaseDigest,
     'REPLAY_REVOKED',
   );
   return {
-    guards: [check(approved, now + 60), check(policy), check(routes), check(installed)],
+    guards: [
+      check(approved, now + 60),
+      check(policy),
+      check(routes),
+      // Release registration is put-if-absent. Unstamped releases have an
+      // existence check here. ROUTES is the mutable, versioned revocation gate.
+      check(release),
+      check(installed),
+    ],
     expiresAt: Math.min(
       w.deadline,
       a.expiresAt,
-      release.approvalExpiresAt,
-      p.runtimeProof.expiresAt,
+      release.value.approvalExpiresAt,
+      runtime.expiresAt,
       s.lockExpiresAt,
     ),
-    ami: p.amiId,
+    ami: runtime.ami,
+    capacity: runtime.capacity,
     generation,
     templateId: replay.templateId,
     templateVersion: replay.version,

@@ -18,9 +18,9 @@ import {
 import { required, type Store } from './store.js';
 
 export type Release = Omit<ReleaseRow, 'pk' | 'sk'>;
-export async function releaseFor(s: Scope, db: Store, revision: string) {
-  const release = (await required<Release>(db, releaseKey(s.id, revision), 'UNREGISTERED_RELEASE'))
-    .value;
+export async function releaseRecord(s: Scope, db: Store, revision: string) {
+  const row = await required<Release>(db, releaseKey(s.id, revision), 'UNREGISTERED_RELEASE');
+  const release = row.value;
   requireEvidence(
     release.deploymentId === s.id &&
       release.durability === s.mode &&
@@ -29,7 +29,10 @@ export async function releaseFor(s: Scope, db: Store, revision: string) {
       release.eligible.includes('main'),
     'RELEASE_MISMATCH',
   );
-  return release;
+  return row;
+}
+export async function releaseFor(s: Scope, db: Store, revision: string) {
+  return (await releaseRecord(s, db, revision)).value;
 }
 
 export const activePath = (id: string) => '/otel/' + id + '/active';

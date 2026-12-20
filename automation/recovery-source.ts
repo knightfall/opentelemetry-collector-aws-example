@@ -347,6 +347,7 @@ export async function prepareSource(
   w: Run,
   i: RecoveryInput,
   review?: RecoveryApproval,
+  preflightStamp?: string,
 ): Promise<Protected> {
   requireEvidence(volumeId.safeParse(i.volumeId).success, 'INVALID_VOLUME');
   const crash = review?.writerFence === 'COMPUTE_STOPPED';
@@ -490,7 +491,8 @@ export async function prepareSource(
     const p = writer.value;
     if (!isDeepStrictEqual(s, before) && isDeepStrictEqual(row.value, s)) return [];
     requireEvidence(
-      isDeepStrictEqual(row.value, before) &&
+      (!preflightStamp || row.stamp === preflightStamp) &&
+        isDeepStrictEqual(row.value, before) &&
         p.unit === 'collector' &&
         p.startId === s.startId &&
         p.volumeId === s.volumeId &&
@@ -510,7 +512,8 @@ export async function prepareSource(
     if (crash || preservation) w.lease('HOST#' + s.owner);
     if (crash && (s.lastRecovery || before.preservationDigest)) {
       requireEvidence(
-        before.writerFence === 'COMPUTE_STOPPED' &&
+        preflightStamp &&
+          before.writerFence === 'COMPUTE_STOPPED' &&
           p.state === 'STOPPED' &&
           s.snapshotId &&
           s.lockExpiresAt &&
