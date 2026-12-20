@@ -94,6 +94,9 @@ async function fixture() {
     async departed() {
       return true;
     },
+    async detached() {
+      return true;
+    },
     async verifyLock(w) {
       return w.lockExpiresAt!;
     },
@@ -292,6 +295,61 @@ it.each([
   await reconcileWal(s, dispatch, api);
   expect(calls).toHaveLength(0);
 });
+async function snapshotted() {
+  const t = await fixture();
+  t.api.ceiling = 400;
+  await reconcileWal(s, t.dispatch, t.api);
+  expect(t.alarms.size).toBe(6);
+  const { mount: _mount, ...source } = wal;
+  const frozen = {
+    ...source,
+    disposition: 'PARKED' as const,
+    parked: ['a' as const],
+    protectedBy: 'standby',
+    unmountedAt: 860,
+    snapshotId: 'snap-1234567890abcdef0',
+    lockExpiresAt: 1000 + 30 * 86400,
+  };
+  await t.db.seed(walKey, frozen);
+  const slot = await t.db.get(key('SLOT#' + id + '#collector'));
+  await t.db.write([{ before: slot, after: null }]);
+  t.api.departed = async () => false;
+  return { ...t, frozen };
+}
+it('retires exact alarms on a detached standby source after snapshot and retries a failed deletion', async () => {
+  const { api, alarmCalls, alarms, db, dispatch, calls } = await snapshotted();
+  const remove = api.alarms.remove;
+  api.alarms.remove = async () => {
+    throw new Error('interrupted');
+  };
+  expect((await reconcileWal(s, dispatch, api)).BlockedRecoveries).toBe(1);
+  expect(alarms.size).toBe(6);
+  api.alarms.remove = remove;
+  expect((await reconcileWal(s, dispatch, api)).BlockedRecoveries).toBe(0);
+  expect(alarms.size).toBe(0);
+  expect((await db.get(key('ALARMS#' + disk))).value).toMatchObject({
+    retiredAt: 1000,
+    generation: 4,
+  });
+  await reconcileWal(s, dispatch, api);
+  expect(alarmCalls.deletes).toHaveLength(1);
+  expect(calls).toEqual([]);
+});
+it.each(['attached', 'remapped', 'unlocked', 'mounted'] as const)(
+  'keeps existing alarms for an unresolved %s source',
+  async (failure) => {
+    const { api, alarms, dispatch, db, frozen } = await snapshotted();
+    if (failure === 'attached') api.detached = async () => false;
+    if (failure === 'remapped') await db.seed(walKey, { ...frozen, mappingGeneration: 5 });
+    if (failure === 'unlocked')
+      api.verifyLock = async () => {
+        throw new Error('missing lock');
+      };
+    if (failure === 'mounted') await db.seed(walKey, { ...frozen, mount });
+    expect((await reconcileWal(s, dispatch, api)).BlockedRecoveries).toBe(1);
+    expect(alarms.size).toBe(6);
+  },
+);
 it('reports each unresolved locked source at seven days, preserving all copies', async () => {
   const { api, db, dispatch, parked, calls } = await closed();
   await db.seed(walKey, {
@@ -307,6 +365,43 @@ it('reports each unresolved locked source at seven days, preserving all copies',
   expect(calls).toEqual([]);
 });
 
+it.each(['STARTING', 'STOPPING'] as const)(
+  'keeps disk alarms through a bounded %s transition and defers growth',
+  async (state) => {
+    const { db, api, dispatch, calls, alarms } = await fixture();
+    const slot = { instanceId: id, unit: 'collector', state, startId: 'writer' };
+    const permitKey = key('START#' + id + '#writer');
+    const permit = {
+      ...slot,
+      volumeId: disk,
+      bootId: 'boot',
+      filesystemUuid: 'uuid',
+      revision: 'r0001',
+      queueGeneration: 1,
+      expiresAt: 1100,
+      ...(state === 'STOPPING' ? { stopRequestedAt: 970, stopExpiresAt: 1060 } : {}),
+    };
+    await db.seed(key('SLOT#' + id + '#collector'), slot);
+    await db.seed(permitKey, permit);
+    const results = await Promise.all([
+      reconcileWal(s, dispatch, api),
+      reconcileWal(s, dispatch, api, signal),
+    ]);
+    expect(results.map((r) => r.WalAlarmGaps)).toEqual([0, 0]);
+    expect(alarms.size).toBe(6);
+    for (const bad of [
+      { expiresAt: 1000, stopExpiresAt: 1000 },
+      { expiresAt: 1121, stopExpiresAt: 1061 },
+      { queueGeneration: 2 },
+      { bootId: 'stale' },
+      { state: 'RUNNING' },
+    ]) {
+      await db.seed(permitKey, { ...permit, ...bad });
+      expect((await reconcileWal(s, dispatch, api)).WalAlarmGaps).toBeGreaterThan(0);
+    }
+    expect(calls).toEqual([]);
+  },
+);
 it('keeps an unbound running writer visible and denies growth without exact active evidence', async () => {
   const { db, api, dispatch, calls } = await fixture();
   await db.seed(key('SLOT#' + id + '#collector'), {
