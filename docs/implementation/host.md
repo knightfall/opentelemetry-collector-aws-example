@@ -4,6 +4,17 @@ This handoff covers T11, T12, the host sides of T18, T19, T22, T23 and T28, and 
 
 **Production starts are blocked.** The upstream [Contrib 0.167.0 release](https://github.com/open-telemetry/opentelemetry-collector-releases/releases/tag/v0.167.0) can validate configurations and produce compatible queue files. It lacks the synchronous hooks required for safe dispatch, durable evidence, sender settlement and guarded ownership. Both data units call [the runtime gate](../../collector/render/guards.ts) before any start. A fabricated approval cannot qualify these bytes. The tested Noble cloud image also failed [the port reservation check](#ubuntu-port-reservation). Keep serving capacity at zero until a reviewed release, host qualification, live integration and the relevant [acceptance scenarios](../testing/scenarios.md) establish those properties.
 
+## Why the host build uses Go
+
+The CDK application and durable Lambda workflows use TypeScript. The infrastructure build and synthesis require no Go toolchain. The Linux release builder uses Go for two single-purpose binaries.
+
+| Helper | When it runs | Why this implementation |
+| --- | --- | --- |
+| [WAL reader](../../scripts/ubuntu/wal-reader/main.go) | During offline inspection of an EBS recovery copy | Reads bbolt in read-only mode and decodes the pinned Collector's protobuf records with its Go data types. It reports counts and digests and never repairs a queue. The EBS release manifest binds the compatible reader to the queue layout. |
+| [ClickHouse writer check](../../collector/schema/writer-check/main.go) | Before enabling a writer | Uses the native ClickHouse driver and system trust on TLS port 9440. Reads the writer's insert setting, grants and table descriptions. The [TypeScript guard](../../collector/schema/guard.ts) verifies that evidence. A successful HTTP probe alone cannot establish those properties for the native connection. |
+
+The builder supplies compiled artifacts. An EC2 host does not download Go modules or run a compiler. Go test files exercise the helpers and reproduce storage faults with the upstream queue packages in temporary directories. The [C bridge](../../scripts/ubuntu/native.c) exposes Linux peer credentials and service readiness to Node. The [installer](../../scripts/ubuntu/install.py) uses Ubuntu's Python runtime to place the verified files and units.
+
 ## Build and verify
 
 Use an unprivileged Linux amd64 builder and a clean checkout. The package needs the official Node 24.22.3 Linux x64 executable and matching headers under `../include/node` relative to its executable directory, npm 11, a C compiler, Python 3.12 or newer, Go 1.27.4, GNU tar, gzip, curl, dpkg-deb, OpenSSL, GnuPG and gpgv. The release check used cosign 2.6.2. Keep both Go projects in the same module cache through packaging and testing. Run these commands from the repository root.
@@ -101,7 +112,7 @@ OTEL_VM_TEST_BUILD_SHA256="$VERIFIED_TEST_HASH" OTEL_HOST_PACKAGE="$PWD/dist/hos
 
 Use the SHA-256 printed by the build for `VERIFIED_TEST_HASH`. The separate disposable guest checks the candidate pair, installs it, reboots and requires positive `OTEL_VM_ISOLATED` and `OTEL_VM_REPROBED` results before and after the service exercises. On 2026-12-20 the offline build completed in about 71 minutes. The guest and host agreed on the test archive SHA-256 `b4012e03f06527a2cfff614fe8618aafe46be7d8e173c9dbc0c199fed713eaea`. Both rebuilt packages reported `+BPF_FRAMEWORK` in their binaries.
 
-The tested artifact identities are recorded below. The [guest installer](../../tests/host/candidate.py) accepts only the two named packages in that order, with matching amd64 metadata and distribution version. The package version alone cannot distinguish this build from the stock one.
+The hashes below identify this local test run. Verify and record each fresh build independently. The [guest installer](../../tests/host/candidate.py) accepts only the two named packages in that order, with matching amd64 metadata and distribution version. The package version alone cannot distinguish this build from the stock one.
 
 | File | SHA-256 |
 | --- | --- |
@@ -115,6 +126,8 @@ The tested artifact identities are recorded below. The [guest installer](../../t
 The first post-service probe stopped on the forwarder slice. On a repeat with the same bootstrap and forwarder bytes, `ss` showed `TIME-WAIT` on TCP 8889 about 31 seconds after shutdown. An unprivileged wildcard bind from UID 982 in the approved slice independently returned `EADDRINUSE`. The fixture records `OTEL_VM_TIMEWAIT` only after both observations. It requires every remaining connection on these ports to be in that state and allows up to 38 two-second polls for expiry before repeating the full checks. It never reuses a busy address or counts it as an access denial. Production behavior is unchanged.
 
 On 2026-12-20 the second wildcard and loopback checks both passed after kernel expiry. The guest repeated all positive and negative binds, including the low UDP refusal and ordinary ephemeral TCP success. Between probes, the fixture ran the generated EBS ingress forwarder service under UID 982 using a synthetic route and a delayed pre-start command in place of production authorization. It checked readiness expiry, peer authentication and an exhausted sender filesystem. `OTEL_VM_DENIED` confirms that the Collector service stayed blocked without its prerequisites. Neither the live EC2 launch path nor a production start permit was exercised.
+
+The complete candidate run passed all seven boots between 03:08 and 03:26 UTC on 2026-12-20. After `candidate` and `seed`, `create` passed the unprivileged XFS preflight. On a separate root, `copy` verified the three read-only queues, their content digests and replacement volume dimensions. The `grow` boot expanded the mounted filesystem from 512 MiB to 1 GiB and verified that repeating growth preserved the block count. The `interrupt` and `hold` boots preserved the `ISSUING` record across restart and rejected a second creation attempt. The blank disk still had no signature or mount unit. The harness exited successfully and removed its writable disks.
 
 These unsigned test packages skip distribution tests and have no authorized production path. Never install them on a workstation, an AMI or a running fleet. Production needs an independently reviewed, supported Canonical image with the required behavior, regular security updates and a fresh positive probe on each boot. Do not change the AMI owner requirement or weaken the port policy.
 

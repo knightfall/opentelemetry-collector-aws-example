@@ -38,6 +38,7 @@ export type GroupRow = Position & {
   hadOwner?: boolean;
   lastSealedEpoch?: number;
   joiningEpoch?: number;
+  joiningOffset?: string;
   ownerVerifiedAt?: number;
 };
 export type BrokerProof = Position & {
