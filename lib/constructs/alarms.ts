@@ -7,30 +7,44 @@ import { names } from './names.js';
 export const namespace = 'Otel/Collector';
 type Alarm = {
   id: string;
-  metric: string;
-  source?: string;
-  dimensions?: Record<string, string>;
-  statistic?: 'Sum' | 'Maximum' | 'Minimum' | 'Average';
+  description?: string;
   periods?: number;
   threshold?: number;
   comparison?: 'LessThanOrEqualToThreshold' | 'LessThanThreshold' | 'GreaterThanOrEqualToThreshold';
   missing?: boolean;
   action?: string;
   enabled?: boolean;
-};
+} & (
+  | { expression: string }
+  | {
+      metric: string;
+      source?: string;
+      dimensions?: Record<string, string>;
+      statistic?: 'Sum' | 'Maximum' | 'Minimum' | 'Average';
+    }
+);
 
 export function alarm(scope: Stack, props: Environment, spec: Alarm) {
   const periods = spec.periods ?? 1;
   const target = props.alarmTopicArn;
+  const measurement =
+    'expression' in spec
+      ? {
+          metrics: [{ id: 'brokers', expression: spec.expression, period: 60, returnData: true }],
+        }
+      : {
+          namespace: spec.source ?? namespace,
+          metricName: spec.metric,
+          dimensions: Object.entries(spec.dimensions ?? { DeploymentId: props.deploymentId }).map(
+            ([name, value]) => ({ name, value }),
+          ),
+          statistic: spec.statistic ?? 'Sum',
+          period: 60,
+        };
   return new cw.CfnAlarm(scope, spec.id + 'Alarm', {
     alarmName: names(props).prefix + '-' + spec.id,
-    namespace: spec.source ?? namespace,
-    metricName: spec.metric,
-    dimensions: Object.entries(spec.dimensions ?? { DeploymentId: props.deploymentId }).map(
-      ([name, value]) => ({ name, value }),
-    ),
-    statistic: spec.statistic ?? 'Sum',
-    period: 60,
+    ...(spec.description && { alarmDescription: spec.description }),
+    ...measurement,
     evaluationPeriods: periods,
     datapointsToAlarm: periods,
     threshold: spec.threshold ?? 1,
@@ -40,6 +54,80 @@ export function alarm(scope: Stack, props: Environment, spec: Alarm) {
     okActions: [target],
     actionsEnabled: spec.enabled ?? true,
   });
+}
+
+function brokerAlarms(scope: Stack, props: Environment, brokers: number) {
+  const cluster = names(props).prefix;
+  // Match the exact per-broker schema, including replacement brokers whose IDs
+  // need not be contiguous. A cluster-wide average can hide one full disk.
+  const source = `FROM SCHEMA("AWS/Kafka", "Cluster Name", "Broker ID") WHERE "Cluster Name" = '${cluster}' AND AWS.AccountId = CURRENT_ACCOUNT_ID()`;
+  const runbook = ' See docs/runbooks/operations.md#restore-msk-delivery.';
+  const rules = [
+    {
+      id: 'BrokerUnderReplicated',
+      metric: 'UnderReplicatedPartitions',
+      threshold: 1,
+      periods: 1,
+      description: 'Page the streaming owner. Check broker health and restore replication.',
+    },
+    {
+      id: 'BrokerUnderMinIsr',
+      metric: 'UnderMinIsrPartitionCount',
+      threshold: 1,
+      periods: 1,
+      description: 'Page the streaming owner. Restore write quorum and check producer retries.',
+    },
+    {
+      id: 'BrokerDiskWarning',
+      metric: 'KafkaDataLogsDiskUsed',
+      threshold: 70,
+      periods: 3,
+      description: 'Check the fullest broker, storage growth status, cap and remaining runway.',
+    },
+    {
+      id: 'BrokerDiskCritical',
+      metric: 'KafkaDataLogsDiskUsed',
+      threshold: 85,
+      periods: 1,
+      description: 'Page the streaming owner. Restore broker storage headroom before exhaustion.',
+    },
+  ];
+  for (const { metric, description, ...rule } of rules)
+    alarm(scope, props, {
+      ...rule,
+      expression: `SELECT MAX(${metric}) ${source}`,
+      description: description + runbook,
+    });
+  const offline = {
+    source: 'AWS/Kafka',
+    metric: 'OfflinePartitionsCount',
+    dimensions: { 'Cluster Name': cluster },
+    statistic: 'Maximum' as const,
+  };
+  alarm(scope, props, {
+    ...offline,
+    id: 'OfflinePartitions',
+    description: 'Page the streaming owner. Restore partition availability.' + runbook,
+  });
+  // Native broker metrics begin when the cluster is ACTIVE. Monitor them
+  // before enabling traffic. Require at least one sample per expected broker
+  // in aggregate. COUNT cannot establish distinct broker identities.
+  if (props.phase === 'foundations') return;
+  const coverage = {
+    periods: 3,
+    missing: true,
+    comparison: 'LessThanThreshold' as const,
+    description:
+      'Broker observations incomplete. Verify each live broker and its metrics.' + runbook,
+  };
+  for (const metric of new Set(rules.map((rule) => rule.metric)))
+    alarm(scope, props, {
+      ...coverage,
+      id: metric + 'Missing',
+      expression: `SELECT COUNT(${metric}) ${source}`,
+      threshold: brokers,
+    });
+  alarm(scope, props, { ...offline, ...coverage, id: 'OfflinePartitionsMissing', threshold: 0 });
 }
 
 export function serviceAlarms(
@@ -151,13 +239,7 @@ export function serviceAlarms(
       'BrokerRetentionUnknown',
     ])
       add({ id: metric, metric, statistic: 'Maximum' });
-    add({
-      id: 'OfflinePartitions',
-      source: 'AWS/Kafka',
-      metric: 'OfflinePartitionsCount',
-      statistic: 'Maximum',
-      dimensions: { 'Cluster Name': names(props).prefix },
-    });
+    brokerAlarms(scope, props, props.buffer.brokers);
   } else {
     for (const metric of [
       'JournalGaps',

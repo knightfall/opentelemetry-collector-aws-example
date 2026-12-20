@@ -96,11 +96,13 @@ df --block-size=1 /var/lib/otelcol/wal
 
 ## Restore MSK delivery
 
+For a [broker alarm](../specifications/monitoring.md#msk-replica-and-disk-alarms), identify the cluster, affected brokers and timestamps. Page the streaming owner on replication loss or critical disk pressure. Check each broker's free space, growth rate, scaling activity, remaining quota and configured maximum. Account for the interval between storage increases. Keep the WAL workflow away from broker disks. When telemetry is missing, compare the live broker inventory with individual metric series before trusting the aggregate.
+
 1. Compare under-replicated and offline partitions, in-sync replicas, broker disk and producer errors with consumer lag per group, signal and partition. Verify IAM authorisation and TLS. Quorum loss requires broker recovery and producer retries. Keep acknowledgement and minimum replica requirements intact.
 2. If only one group is stalled, verify its enabled state, destination health, group membership, partition assignments and last committed progress. Check for rebalances or a repeatedly failing record. Repair the cause and restart the same group from its committed position. More consumers than partitions cannot increase parallelism.
 3. For a malformed or permanently rejected record, isolate the affected partition and record topic, partition, offset and a restricted evidence reference. Verify a [persistent rejection hold](../specifications/durability.md#pre-dispatch-protection) across workers before any reassignment. Preserve the original and investigate the decoder or destination. Reconcile ambiguous attempts against receipts. Resume only after a verified correction and audited operator approval. Keep unrepaired records held and watch retention. Never advance offsets automatically to hide a failure. Keep other partitions progressing where supported.
 4. Compare the earliest available offset with the required next offset. Escalate approaching expiry before retention or storage boundaries are reached, including for paused groups. If data has expired, quantify the missing interval and seek an authorised source replay. Do not report a reset to the newest position as recovery.
-5. Verify reassignment, committed progress, eligible destination receipts and falling lag. Confirm both optional routing flags still reflect the ingress revision that accepted each record.
+5. Verify reassignment, committed progress, eligible destination receipts and falling lag. Confirm both optional routing flags still reflect the ingress revision that accepted each record. Check restored replication, zero unavailable partitions, storage below the warning threshold and adequate headroom with fresh readings from every broker. Confirm SNS recovery receipt and reconcile outstanding work before closing the incident.
 
 ## Recover a deployment
 

@@ -57,6 +57,19 @@ For `disk_used_percent` use 60-second periods, thresholds of at least 60%, 70% a
 
 During the first 120 seconds of a `REQUESTED` resize, `DescribeVolumesModifications` may show no record or the preceding completed change to the original size. Keep polling. Neither response authorizes a duplicate request. Set `WalGrowthStalled` on the next sweep at or beyond 120 seconds without a current record. An explicit failure, conflicting current target, changed attachment generation, or lost proof after a usable result requires immediate attention. The original 12-hour workflow deadline still applies. See the [restart cases](../../tests/durable/growth.test.ts) and [monitoring checks](../../tests/monitoring/wal.test.ts).
 
+### MSK replica and disk alarms
+
+Use the [native MSK metrics](https://docs.aws.amazon.com/msk/latest/developerguide/metrics-details.html) at one-minute resolution. Scope [Metrics Insights](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarm-data-queries.html) to the current account, cluster name and exact `Cluster Name`, `Broker ID` dimension set. Use the maximum across brokers so one unhealthy broker can raise an alarm through replacements. Read `OfflinePartitionsCount` separately with only the cluster dimension.
+
+| Signal | Threshold | Response |
+| --- | --- | --- |
+| `UnderReplicatedPartitions` | One or more in one minute | Page on loss of redundancy. |
+| `UnderMinIsrPartitionCount` or `OfflinePartitionsCount` | One or more in one minute | Page on write quorum or availability loss. |
+| `KafkaDataLogsDiskUsed` | At least 70% in three consecutive periods | Warn and check storage growth, cap and runway. |
+| `KafkaDataLogsDiskUsed` | At least 85% in one minute | Page on critical broker occupancy. |
+
+Keep pressure alarms active from provisioning. Require telemetry after the foundations phase, including while the collector fleet is empty. For each broker metric alert separately after three one-minute periods with fewer [reported observations](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/cloudwatch-metrics-insights-querylanguage.html) than configured brokers or no data. Alert separately on three missing cluster readings. The observation count cannot prove which brokers reported. Verify per-broker series against current inventory. Missing data cannot prove pressure or recovery. Route alarm and recovery notifications to the configured operator SNS topic. Follow [Restore MSK delivery](../runbooks/operations.md#restore-msk-delivery).
+
 ### Direct Kafka observations
 
 Automation runs a private, read-only Kafka observer independent of the destination consumers. Use the [observer role](../security/controls.md#enforce-each-boundary) with broker TLS and IAM. Poll every minute for monitoring. Record timestamp, cluster, deployment, topic identity, expected partitions, group and route generation in a restricted evidence store. Include disabled groups with retained positions. Monitoring publishes bounded summaries and observer health. Never join a group, fetch payloads, write records or alter positions from the observer.

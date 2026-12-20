@@ -9,6 +9,7 @@ Use Node.js 24, `npm ci`, the verified Collector binary and the [local component
 ```bash
 npm run test:automation -- broker-overlap broker-reconcile partition
 npm run test:unit -- msk-startup
+npm run test:cdk -- msk-alarms
 npm run test:monitoring -- broker
 npm run test:integration -- kafka
 npm run test:resilience -- kafka
@@ -49,6 +50,12 @@ The [rollback checks](offsets.md#rollback-before-the-ingress-change) cover a sto
 The [overlap tests](../../tests/automation/broker-overlap.test.ts) suspend a broker request while a newer observation, assignment or revocation changes the ledger. Each reconciliation pins the relevant group versions and callback identities before observing Kafka. An assignment wakeup validates the entire membership map and processes just its own partition. The scheduled sweep processes every partition. A delayed observation, including one with the same timestamp, cannot revoke a newer grant, seal a different assignment or replace its proof. The control transaction checks the sampled partition version. A superseded sweep omits lag, trend and any zero-gap report. Genuine gaps remain visible.
 
 The [record gate](../../collector/render/partition-delivery.ts) and [disposition controller](../../automation/dispositions.ts) run together with synthetic identities and an in-memory ledger. The harness supplies callbacks that Contrib 0.167.0 cannot emit. A lost claim response leaves the offset in flight before any upstream attempt. A failed settlement leaves it in flight after one attempt. Both cases prevent a subsequent grant. A recorded success can be marked again on a new epoch without resending. Under a synthetic 75-record concentration the gate made 375 ledger reads and 150 write transactions spanning 375 item changes. The owner and offset partition accounted for 300 reads and 300 changes. The rest used attempt keys. There were zero control-record reads and checks during claim and settlement. These are logical operation counts. Actual request latency, throttling, physical partition placement, contention and billed units still require [capacity qualification](../sizing/capacity.md#synchronous-disposition-budget).
+
+## Broker alarm checks
+
+The [CDK checks](../../tests/infrastructure/msk-alarms.test.ts) synthesize created and imported VPCs, three and six brokers, provisioning phases and the WAL control. They verify the [replica, storage and coverage alarms](../specifications/monitoring.md#msk-replica-and-disk-alarms), including query scope, thresholds, periods and SNS alarm and recovery actions. They do not execute the queries or deliver notifications.
+
+In an approved sandbox, use [V17](../testing/scenarios.md#v17-monitoring-and-notification) and [V21](../testing/scenarios.md#v21-live-msk-recovery) to verify query results against each broker. Record time to alert and recovery for replica loss, disk pressure, a missing series and a broker replacement. Check the actual operator subscription and storage headroom. Keep live notification and recovery evidence open until observed.
 
 ## Respond to a hold or a lost offset
 
