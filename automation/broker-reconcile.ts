@@ -24,7 +24,15 @@ import {
 import { groupRequest, kafkaSample, validateOffsets, type KafkaSample } from './kafka.js';
 import { provisionedGroups } from './msk-inventory.js';
 import { decimalOffset } from './partition.js';
-import { check, put, required, type Change, type Present, type Store } from './store.js';
+import {
+  check,
+  closeGrant,
+  put,
+  required,
+  type Change,
+  type Present,
+  type Store,
+} from './store.js';
 
 const evidenceSchema = z.strictObject({
   schemaVersion: z.literal(1),
@@ -69,7 +77,9 @@ async function close(
   await db.write([
     check(row),
     ...controls,
-    put(current, { ...current.value, status: 'closing', updatedAt: now }),
+    current.value.status === 'granted'
+      ? closeGrant(current, now)
+      : put(current, { ...current.value, status: 'closing', updatedAt: now }),
     put(receipt, {
       fingerprint: receipt.value.fingerprint,
       response: { status: 'hold', epoch: owner.epoch },

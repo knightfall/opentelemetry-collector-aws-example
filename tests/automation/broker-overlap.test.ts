@@ -1,4 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
+import { closeGrant, DynamoStore } from '../../automation/store.js';
+import { promiseCommands } from '../fixtures/commands.js';
 import * as aws from '../../automation/aws.js';
 import { readGroup } from '../../automation/broker.js';
 import { reconcileGroup } from '../../automation/broker-reconcile.js';
@@ -483,7 +487,7 @@ it.each(['before', 'after', 'publishing'])(
   },
 );
 
-it.each(['new observation', 'record claim'] as const)(
+it.each(['new observation', 'record claim', 'sustained traffic'] as const)(
   'closes only the exact stopped epoch despite a concurrent %s',
   async (race) => {
     const t = await fixture(1, false);
@@ -495,9 +499,21 @@ it.each(['new observation', 'record claim'] as const)(
       offset: '3',
       attemptId: 'overlap',
     };
+    let closures = 0;
     let granted = false,
       claimed = false;
     vi.spyOn(t.db, 'write').mockImplementation(async (changes) => {
+      if (
+        race === 'sustained traffic' &&
+        changes.some((c) => c.after && 'status' in c.after && c.after.status === 'closing')
+      ) {
+        closures++;
+        if (closures === 1) await dispatchRecord(t.ctx, claim);
+        else if (closures === 2)
+          await dispatchRecord(t.ctx, { ...claim, operation: 'settle', result: 'delivered' });
+        else if (closures === 3)
+          await dispatchRecord(t.ctx, { ...claim, offset: '4', attemptId: 'next-attempt' });
+      }
       if (
         race === 'record claim' &&
         !claimed &&
@@ -529,6 +545,10 @@ it.each(['new observation', 'record claim'] as const)(
     const [, owner, receipt] = await t.snapshot();
     expect(owner.value).toMatchObject({ status: 'closing', epoch: 1 });
     expect(receipt.value).toMatchObject({ response: { status: 'hold', epoch: 1 } });
+    if (race === 'sustained traffic') {
+      expect(closures).toBe(1);
+      expect(owner.value).toMatchObject({ open: '3', next: '3' });
+    }
     if (race === 'record claim') {
       expect(claimed).toBe(true);
       expect(owner.value).toMatchObject({ open: '3' });
@@ -536,6 +556,47 @@ it.each(['new observation', 'record claim'] as const)(
     await expect(dispatchRecord(t.ctx, claim)).rejects.toThrow('OWNER_FENCED');
   },
 );
+
+it('closes only an exact assignment in the AWS transaction while leaving offsets and attempts untouched', async () => {
+  const client = DynamoDBDocumentClient.from(new DynamoDBClient({ region: s.region }));
+  const send = promiseCommands(client).mockResolvedValue({});
+  const db = new DynamoStore(client, 'dispositions', 'offset', () => ({}), 'control');
+  const event = assign(0);
+  const owner = {
+    key: ownerKey(event),
+    stamp: 'prior',
+    value: { event, caller, epoch: 1, status: 'granted', next: '3', open: '3' },
+  };
+  await db.write([closeGrant(owner, 109)]);
+  const request = send.mock.calls[0]![0];
+  expect(request).toBeInstanceOf(TransactWriteCommand);
+  const operations = (request as TransactWriteCommand).input.TransactItems!;
+  expect(operations).toHaveLength(1);
+  const update = operations[0]!.Update!;
+  expect(update).toMatchObject({
+    TableName: 'dispositions',
+    Key: { pk: owner.key.pk, offset: -1 },
+    ExpressionAttributeValues: {
+      ':event': event,
+      ':caller': caller,
+      ':epoch': 1,
+      ':granted': 'granted',
+      ':closing': 'closing',
+      ':now': 109,
+    },
+  });
+  for (const field of ['event', 'caller', 'epoch', 'status'])
+    expect(update.ConditionExpression).toContain('#' + field + ' = :');
+  expect(update.UpdateExpression).toBe('SET #status = :closing, #time = :now, #stamp = :stamp');
+  expect(update.ExpressionAttributeValues![':stamp']).not.toBe(owner.stamp);
+  expect(() => closeGrant({ ...owner, key: eventKey(event) }, 109)).toThrow(
+    'INVALID_GRANT_CLOSURE',
+  );
+  expect(() => closeGrant({ ...owner, key: { ...owner.key, sk: 3 } }, 109)).toThrow(
+    'INVALID_GRANT_CLOSURE',
+  );
+  client.destroy();
+});
 
 it('holds the new grant when its confirmation cannot read the start', async () => {
   const t = await fixture(1, false);

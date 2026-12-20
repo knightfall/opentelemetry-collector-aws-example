@@ -53,6 +53,8 @@ The [record gate](../../collector/render/partition-delivery.ts) and [disposition
 
 When a stopped writer loses its binding during grant confirmation, re-read the group and control records under their current versions. Retry a conflicting closure at most twice. Close the exact event and epoch, keep any in-flight attempt for reconciliation and hold the callback in the same transaction. The retry applies only to local writer validation. Stale Kafka observations cannot close a newer group.
 
+Use a [transactional update](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html) for the granted ownership row. Its condition matches the granted status, caller, assignment event and epoch. Only status, update time and version change. Concurrent record progress cannot overwrite the fence or exhaust its version checks. Only the MSK reconciler receives `UpdateItem` in `TransactWriteItems`, restricted to the disposition table and this deployment's partition prefix with a 64-character suffix. The controller also checks that the sort key is `-1`. Claims and settlements keep their existing partition-local cost.
+
 ## Broker alarm checks
 
 The [CDK checks](../../tests/infrastructure/msk-alarms.test.ts) synthesize created and imported VPCs, three and six brokers, provisioning phases and the WAL control. They verify the [replica, storage and coverage alarms](../specifications/monitoring.md#msk-replica-and-disk-alarms), including query scope, thresholds, periods and SNS alarm and recovery actions. They do not execute the queries or deliver notifications.
