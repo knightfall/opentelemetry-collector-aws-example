@@ -25,7 +25,7 @@ After `PRESERVED`, keep the original and locked image. Replay requires a separat
 
 ### Lost host during a resize
 
-If XFS was measured while EC2 was still optimizing, the attachment baseline may equal the recorded extension time. Require that exact match, the original mapping generation and a later measurement. Keep those fields unchanged while the preservation lease is held and after the source is claimed. A delayed completion cannot replace the measurement or recreate a released growth reservation.
+If XFS was measured while EC2 was still optimizing, the attachment baseline may equal the recorded extension time. Require that exact match, the original mapping generation and a later measurement. An optimization poll waits for an active drain lease to release. An expired lease remains fenced. After a matching preservation claim, the poll records `PRESERVATION_OWNS_GROWTH` without changing the captured measurement or recreating the released reservation.
 
 Keep the outstanding growth intent, including its original phase. Verify the mapping, volume, prior and target sizes, start time and EC2 status against that intent. The device must be at the exact target and the modification must be optimizing or completed. Check this again before snapshot creation. A live or conflicting maintenance owner blocks the claim. Retire a matching failed reservation only when the locked snapshot is recorded. Preserve the observed modification time with that image so later recovery does not depend on EC2 history retention.
 

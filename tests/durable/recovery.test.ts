@@ -1076,7 +1076,20 @@ it.each([
   },
   30000,
 );
-it.each(['claimed', 'lease-race', 'unmounted'] as const)(
+it.each([
+  'claimed',
+  'lease-race',
+  'drain',
+  'expired-lock',
+  'unmounted',
+  'recovering',
+  'quarantined',
+  'partial',
+  'cleared',
+  'wrong-operation',
+  'wrong-status',
+  'wrong-change',
+] as const)(
   'checks preservation before a late optimization write (%s)',
   async (state) => {
     const t = await measuredGrowth();
@@ -1097,10 +1110,57 @@ it.each(['claimed', 'lease-race', 'unmounted'] as const)(
       protectedBy: 'recovery',
       preservedChangeAt: 240,
     };
+    const cases = {
+      recovering: { disposition: 'RETAINED', recoveryStatus: 'RECOVERING' },
+      quarantined: { disposition: 'RETAINED', recoveryStatus: 'QUARANTINED' },
+      partial: { disposition: 'PARKED', recoveryStatus: 'PARKED', lastRecovery: 'attempt' },
+      cleared: { disposition: 'CLEARED', recoveryStatus: 'CLEARED', lastRecovery: 'attempt' },
+      'wrong-operation': {
+        disposition: 'CLEARED',
+        recoveryStatus: 'CLEARED',
+        lastRecovery: 'other',
+      },
+      'wrong-status': { disposition: 'CLEARED', recoveryStatus: 'PARKED', lastRecovery: 'attempt' },
+      'wrong-change': {
+        disposition: 'CLEARED',
+        recoveryStatus: 'CLEARED',
+        lastRecovery: 'attempt',
+        preservedChangeAt: 241,
+      },
+    };
+    const custody =
+      state in cases
+        ? {
+            ...preserved,
+            protectedBy: 'attempt',
+            snapshotId,
+            ...cases[state as keyof typeof cases],
+          }
+        : undefined;
+    let polls = 0;
     t.send.mockImplementation(async (cmd) => {
       if (!(cmd instanceof DescribeVolumesModificationsCommand))
         throw new Error('Unexpected EC2 mutation');
+      polls++;
+      if (state === 'drain' || state === 'expired-lock') {
+        if (polls === 1)
+          await grow.seed('LOCK#' + key, {
+            generation: 2,
+            owner: 'drain',
+            expiresAt: grow.now() + (state === 'drain' ? 120 : -1),
+          });
+        else {
+          expect((await grow.db.get(deployment(example.id, key))).value).toEqual(t.measured);
+          await grow.seed('LOCK#' + key, { generation: 2 });
+        }
+      }
+      if (state === 'lease-race' && polls === 2) {
+        expect((await grow.db.get(deployment(example.id, key))).value).toEqual(t.measured);
+        await grow.seed(key, preserved);
+        await grow.seed('LOCK#' + key, { generation: 2 });
+      }
       if (state === 'claimed') await grow.seed(key, preserved);
+      if (custody) await grow.seed(key, custody);
       if (state === 'unmounted') {
         const { mount: _mount, ...parked } = t.measured;
         await grow.seed(key, {
@@ -1132,6 +1192,14 @@ it.each(['claimed', 'lease-race', 'unmounted'] as const)(
       return write(changes);
     });
     const outcome = await grow.invoke();
+    if (state === 'drain') {
+      expect(outcome).toMatchObject({ status: 'SUCCEEDED', phase: 'FILESYSTEM_VERIFIED' });
+      expect(polls).toBe(2);
+      expect((await grow.db.get(deployment(example.id, key))).value).toMatchObject({
+        growth: { phase: 'COMPLETED', measuredAt: 350 },
+      });
+      return;
+    }
     if (state === 'unmounted') {
       expect(outcome).toMatchObject({ status: 'SUCCEEDED', phase: 'FILESYSTEM_VERIFIED' });
       expect((await grow.db.get(deployment(example.id, key))).value).toMatchObject({
@@ -1140,10 +1208,13 @@ it.each(['claimed', 'lease-race', 'unmounted'] as const)(
       });
       return;
     }
-    expect(outcome).toMatchObject({ status: 'BLOCKED', reasonCode: 'GROWTH_FENCED' });
+    if (state === 'expired-lock' || state.startsWith('wrong-'))
+      expect(outcome).toMatchObject({ status: 'BLOCKED', reasonCode: 'GROWTH_FENCED' });
+    else expect(outcome).toMatchObject({ status: 'NO_OP', phase: 'PRESERVATION_OWNS_GROWTH' });
+    expect(polls).toBe(state === 'lease-race' ? 2 : 1);
     expect(raced).toBe(state === 'lease-race');
     expect((await grow.db.get(deployment(example.id, key))).value).toEqual(
-      state === 'claimed' ? preserved : t.measured,
+      state === 'expired-lock' ? t.measured : (custody ?? preserved),
     );
     expect(
       (await grow.db.get(deployment(example.id, 'GROWING#' + volumeId))).value,
@@ -1267,6 +1338,85 @@ it.each([
     expect(await t.invoke()).toMatchObject({ status: 'BLOCKED' });
     expect(t.v.State).toBe('in-use');
     expect(t.effects).toEqual([]);
+  },
+  30000,
+);
+
+import { retired } from '../../automation/convergence.js';
+it.each([
+  'verified',
+  'missing-lock',
+  'expired',
+  'attached',
+  'wrong-writer',
+  'ongoing',
+  'replay',
+] as const)(
+  'consumes an exact preservation receipt at the refresh gate (%s)',
+  async (fault) => {
+    const t = await setup();
+    await t.seed('HOOK#' + instanceId + '#terminate', {
+      deploymentId: example.id,
+      role: 'ingress',
+      instanceId,
+      transition: 'terminate',
+      attemptId: protection,
+      phase: 'ACKNOWLEDGED',
+      decision: 'CONTINUE',
+      verified: true,
+      maxGap: 20,
+      startedAt: 300,
+      completedAt: 400,
+      deadline: 900,
+    });
+    await t.seed('HOOK_DECISION#' + protection, {
+      instanceId,
+      attemptId: protection,
+      gate: 'DRAINED',
+      decision: 'CONTINUE',
+    });
+    await t.seed('OP#' + protection, { phase: 'SUCCEEDED' });
+    expect(await t.invoke()).toMatchObject({ status: 'SUCCEEDED', phase: 'PRESERVED' });
+    const key = deployment(example.id, 'WAL#' + volumeId);
+    const source = (await t.db.get<WalRecord>(key)).value!;
+    if (fault === 'missing-lock') t.behavior.cooling = true;
+    if (fault === 'attached') t.v.Attachments = [{ InstanceId: instanceId }];
+    if (fault === 'expired') await t.db.seed(key, { ...source, lockExpiresAt: t.now() });
+    if (fault === 'wrong-writer')
+      await t.db.seed(key, { ...source, writerFence: 'COMPUTE_STOPPED' });
+    if (fault === 'replay')
+      await t.db.seed(key, { ...source, disposition: 'RETAINED', recoveryStatus: 'RECOVERING' });
+    if (fault === 'ongoing') await t.seed('OP#' + t.ref.operationId, { phase: 'RUNNING' });
+    const observer = await harness(
+      'refreshCollectors',
+      {
+        kind: 'refresh',
+        role: 'ingress',
+        rollback: false,
+        variant: '00',
+        request: {
+          deploymentId: example.id,
+          operationId: 'refresh',
+          revision: 'r0042',
+          expectedRevision: 'r0041',
+          strategy: 'instance-refresh',
+          schemaVersion: 1,
+        },
+      },
+      async (w) => {
+        const digest = await retired(w, instanceId, 'ingress', 300, w.at + 10);
+        return w.success('RETIRED', digest);
+      },
+      example,
+      t.db,
+      'refresh',
+    );
+    const result = await observer.invoke();
+    if (fault === 'verified') {
+      expect(result).toMatchObject({ status: 'SUCCEEDED', phase: 'RETIRED' });
+      expect((await t.db.get(key)).value).toEqual(source);
+    } else expect(result).toMatchObject({ status: 'BLOCKED' });
+    expect(t.effects).toEqual(['snapshot', 'lock']);
   },
   30000,
 );

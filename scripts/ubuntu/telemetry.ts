@@ -113,7 +113,31 @@ export function metricData(
     }
     if (queue.inFlight !== null) add('InFlightRequests', queue.inFlight, labels);
   }
-  if (observed && observed === queues.length) add('QueueUtilizationPercent', max);
+  const fill = (q: (typeof queues)[number]) => (100 * q.pendingBytes!) / q.capacityBytes!;
+  if (observed && observed === queues.length) {
+    add('QueueUtilizationPercent', max);
+    // A maximum alone can conceal simultaneous pressure on a second queue.
+    add('PressuredQueues', queues.filter((q) => fill(q) >= 85).length);
+  }
+  if (role === 'ebs-ingress' || role === 'msk-egress') {
+    for (const Destination of ['main', 'a', 'b'] as const) {
+      const group = queues.filter((q) => q.destination === Destination);
+      const labels = { Role: role, Destination };
+      const retries =
+        Destination === 'main' ? 0 : Destination === 'a' ? delta.retryA : delta.retryB;
+      const covered =
+        observedErrors &&
+        group.length === 3 &&
+        new Set(group.map((q) => q.signal)).size === 3 &&
+        group.every((q) => q.inFlight !== null);
+      if (retries || (covered && retries !== undefined))
+        add('RetryableDeliveryErrors', retries, labels);
+      if (covered && role === 'ebs-ingress' && observed === queues.length) {
+        add('QueueUtilizationPercent', Math.max(...group.map(fill)), labels);
+        add('PressuredQueues', group.filter((q) => fill(q) >= 85).length, labels);
+      }
+    }
+  }
   return data;
 }
 export class Publisher {
