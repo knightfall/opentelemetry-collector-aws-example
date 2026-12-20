@@ -1,4 +1,5 @@
-import { App, Stage } from 'aws-cdk-lib';
+import { readFileSync } from 'node:fs';
+import { App, Stack, Stage } from 'aws-cdk-lib';
 import { describe, expect, it } from 'vitest';
 import { syntheticEnvironment } from '../infrastructure/synthetic.js';
 import { createCollectorStacks, type Environment } from '../../lib/index.js';
@@ -12,8 +13,18 @@ const dependencies = {
   Automation: ['Collector', 'Monitoring', 'Networking', 'Permissions', 'Storage'],
 };
 
+const { context } = JSON.parse(readFileSync('cdk.json', 'utf8')) as {
+  context: Record<string, string | boolean>;
+};
+
+it('fails example synthesis when a deployment boundary contains no resources', () => {
+  const app = new App({ autoSynth: false, analyticsReporting: false, context });
+  new Stack(app, 'DeliberatelyEmpty');
+  expect(() => app.synth()).toThrow(/CloudFormation-Validate::F0001/);
+});
+
 function synthesize(props: Environment) {
-  const app = new App({ autoSynth: false, analyticsReporting: false });
+  const app = new App({ autoSynth: false, analyticsReporting: false, context });
   const { outputs, ...stacks } = createCollectorStacks(app, 'Example', props);
   const assembly = app.synth();
   expect(assembly.manifest.missing ?? []).toEqual([]);
@@ -23,7 +34,7 @@ function synthesize(props: Environment) {
     const stack = app.node.findChild('Example' + name);
     expect(Object.values(stacks)).toContain(stack);
     const artifact = assembly.getStackByName('Example' + name);
-    expect(Object.keys(artifact.template.Resources ?? {}).length > 0).toBe(name !== 'Automation');
+    expect(Object.keys(artifact.template.Resources ?? {}).length).toBeGreaterThan(0);
     expect(
       artifact.dependencies
         .filter((dep) => dep.id.startsWith('Example') && !dep.id.endsWith('.assets'))

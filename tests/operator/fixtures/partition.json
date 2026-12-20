@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "account": "111122223333",
+  "region": "ap-southeast-2",
+  "deploymentId": "example",
+  "asOf": 1800000000,
+  "revision": "r0042",
+  "mode": "msk",
+  "symptom": {
+    "kind": "offset",
+    "route": "a",
+    "signal": "logs",
+    "partition": 7,
+    "committedNext": "9007199254740993",
+    "logStart": "9007199254740992",
+    "logEnd": "9007199254900993",
+    "paused": true
+  },
+  "windows": [
+    {
+      "kind": "retention",
+      "sampledAt": 1800000000,
+      "route": "a",
+      "signal": "logs",
+      "partition": 7,
+      "retentionSeconds": 86400,
+      "oldestAgeSeconds": 85800
+    },
+    {
+      "kind": "broker",
+      "brokerId": 1,
+      "sampledAt": 1800000000,
+      "availableBytes": 2048000,
+      "bytesPerSecond": 1000,
+      "replicasHealthy": true
+    }
+  ],
+  "fleet": "egress"
+}

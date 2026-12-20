@@ -1,0 +1,324 @@
+import { isDeepStrictEqual } from 'node:util';
+import { ListObjectVersionsCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { replayGraph } from '../collector/render/ebs.js';
+import { s3Objects } from '../lib/releases/aws.js';
+import { verifyReaderLock } from '../lib/releases/collector-lock.js';
+import {
+  objectRefSchema,
+  resolveBindings,
+  verifyObject,
+  type ObjectRef,
+} from '../lib/releases/manifest.js';
+import { checkTemplate } from '../lib/releases/publish.js';
+import { loadRelease } from '../lib/releases/register.js';
+import type { HostPolicy, Routes, StartPermit } from '../scripts/ubuntu/contract.js';
+import { releaseFor } from './admission.js';
+import { bounded, config, env } from './aws.js';
+import { inventoryOf, type Installed } from './configureInventory.js';
+import { deployment, hash, operation, requireEvidence } from './contracts.js';
+import { requireQualified } from './qualification.js';
+import type { RecoveryApproval } from './recovery-approval.js';
+import { bindDestinations, type Selection } from './recovery-evidence.js';
+import { authorization } from './recovery-source.js';
+import { protection, type Guard, type Protected } from './recovery-storage.js';
+import { routeKey, startKey } from './registry.js';
+import type { Run } from './runtime.js';
+import { finalJournal } from './shutdown.js';
+import { check, put, required } from './store.js';
+
+export async function replayAuthority(
+  w: Run,
+  s: Protected,
+  a: RecoveryApproval,
+  now: number,
+  plan?: { templateId: string; templateVersion: number; generation: number; ami: string },
+) {
+  const inventory = await inventoryOf(w.db, w.s);
+  requireQualified(inventory.policies, false);
+  const generation = inventory.fleets.ingress.templateGeneration;
+  const replay = inventory.replay;
+  requireEvidence(
+    replay &&
+      replay.templateId === env('RECOVERY_TEMPLATE_ID') &&
+      Number.isSafeInteger(replay.version) &&
+      replay.version > 0 &&
+      Number.isSafeInteger(generation) &&
+      generation > 0 &&
+      replay.generation === generation,
+    'RECOVERY_CONFIGURATION',
+  );
+  const [policy, approved, routes, release, installed] = await Promise.all([
+    required<HostPolicy>(w.db, deployment(w.s.id, 'HOST_POLICY#wal-replay')),
+    authorization(w, now, a),
+    required<Routes>(w.db, routeKey(w.s.id)),
+    releaseFor(w.s, w.db, a.authorizationRevision),
+    required<Installed>(w.db, deployment(w.s.id, 'INVENTORY')),
+  ]);
+  const p = policy.value;
+  requireEvidence(
+    isDeepStrictEqual(installed.value, inventory) &&
+      (!plan ||
+        (plan.templateId === replay.templateId &&
+          plan.templateVersion === replay.version &&
+          plan.generation === generation &&
+          plan.ami === p.amiId)),
+    'RECOVERY_INVENTORY_CHANGED',
+  );
+  requireEvidence(
+    p.role === 'wal-replay' &&
+      p.account === w.s.account &&
+      p.deploymentId === w.s.id &&
+      p.region === w.s.region &&
+      p.availabilityZones.includes(s.az) &&
+      p.walKeyArn === s.keyArn &&
+      p.journal &&
+      p.runtimeProof &&
+      p.runtimeProof.binarySha256 === s.binaryDigest &&
+      p.runtimeProof.expiresAt > now + 60 &&
+      inventory.policies.some((q) => q.role === 'ebs-ingress') &&
+      isDeepStrictEqual(
+        p,
+        inventory.policies.find((q) => q.role === 'wal-replay'),
+      ) &&
+      (!a.routes.includes('main') || p.runtimeProof.verified.includes('first-insert')),
+    'RUNTIME_NOT_APPROVED',
+  );
+  requireEvidence(
+    a.startId === s.startId &&
+      a.volumeId === s.volumeId &&
+      a.writerFence === s.writerFence &&
+      s.disposition === 'RETAINED' &&
+      s.protectedBy === a.operationId &&
+      a.revision === s.revision &&
+      a.manifestDigest === s.releaseDigest &&
+      release.candidate.sha256 === a.authorizationDigest &&
+      release.approvalExpiresAt > now + 60 &&
+      routes.value.phase === 'OPEN' &&
+      routes.value.routeGeneration === a.routeGeneration &&
+      a.routes.every((r) => routes.value.allowed.includes(r) && release.eligible.includes(r)),
+    'REPLAY_REVOKED',
+  );
+  return {
+    guards: [check(approved, now + 60), check(policy), check(routes), check(installed)],
+    expiresAt: Math.min(
+      w.deadline,
+      a.expiresAt,
+      release.approvalExpiresAt,
+      p.runtimeProof.expiresAt,
+      s.lockExpiresAt,
+    ),
+    ami: p.amiId,
+    generation,
+    templateId: replay.templateId,
+    templateVersion: replay.version,
+  };
+}
+
+function objects(w: Run) {
+  return s3Objects(env('ARTIFACT_BUCKET'), new S3Client(config(w.s)), w.s.account);
+}
+async function manifest(w: Run, revision: string, digest: string, now: number) {
+  const row = await releaseFor(w.s, w.db, revision);
+  requireEvidence(row.candidate.sha256 === digest, 'MANIFEST_DRIFT');
+  const manifest = await loadRelease(
+    {
+      schemaVersion: 1,
+      deploymentId: w.s.id,
+      expectedRevision: row.expectedRevision,
+      candidate: row.candidate,
+    },
+    { deploymentId: w.s.id, mode: 'ebs', now: now * 1000 },
+    objects(w),
+  );
+  requireEvidence(
+    manifest.offlineReader &&
+      'extension' in manifest.storage &&
+      manifest.storage.extension === 'file_storage/wal' &&
+      isDeepStrictEqual(row.destinations, manifest.destinations) &&
+      isDeepStrictEqual(row.credentialRefs, manifest.credentialRefs) &&
+      isDeepStrictEqual(row.credentialVersions, manifest.credentialVersions),
+    'BINDING_CHANGED',
+  );
+  return manifest;
+}
+
+export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApproval) {
+  const context = await w.read('verify-historical-reader', async (now) => {
+    await replayAuthority(w, s, a, now);
+    const original = await manifest(w, s.revision, a.manifestDigest, now);
+    const reader = original.offlineReader;
+    requireEvidence(
+      reader &&
+        reader.sha256 === a.readerDigest &&
+        original.collector.binarySha256 === s.binaryDigest,
+      'UNQUALIFIED_READER',
+    );
+    const ref = { key: reader.objectKey, versionId: reader.versionId, sha256: reader.sha256 };
+    verifyReaderLock(reader, s.revision, original.storage.layout, await objects(w).get(ref));
+    const permit = (await required<StartPermit>(w.db, startKey(w.s.id, s.owner, s.startId))).value;
+    const roles = original.routes.map((r) => r.role);
+    requireEvidence(
+      permit.state === 'STOPPED' &&
+        permit.instanceId === s.owner &&
+        permit.unit === 'collector' &&
+        permit.startId === s.startId &&
+        permit.volumeId === s.volumeId &&
+        permit.filesystemUuid === s.uuid &&
+        permit.queueGeneration === s.queueGeneration &&
+        permit.revision === s.revision &&
+        permit.graphDigest === original.templates.ingress.sha256 &&
+        isDeepStrictEqual([...permit.routes].sort(), [...roles].sort()) &&
+        a.routes.every((r) => roles.includes(r)),
+      'WRITER_MISMATCH',
+    );
+    return { permit, roles, reader: ref, graph: original.templates.ingress };
+  });
+  const baseline = await finalJournal(w, context.permit, s.volumeId);
+  requireEvidence(
+    baseline.digest === a.evidenceDigest &&
+      (!s.journalDigest || s.journalDigest === baseline.digest),
+    'BASELINE_CHANGED',
+  );
+  await w.change('register-baseline', async (now) => {
+    const audit = await w.db.get(operation(w.ref, 'BASELINE'));
+    const receipt = {
+      baseline,
+      snapshotId: s.snapshotId,
+      sourceVolumeId: s.volumeId,
+      uuid: s.uuid,
+      releaseDigest: s.releaseDigest,
+      binaryDigest: s.binaryDigest,
+      revision: s.revision,
+      reader: context.reader,
+      storageDirectory: '/var/lib/otelcol/wal',
+      extension: 'file_storage/wal',
+      queueGeneration: s.queueGeneration,
+    };
+    if (audit.value) {
+      requireEvidence(isDeepStrictEqual(audit.value, receipt), 'BASELINE_CHANGED');
+      return [];
+    }
+    return [
+      ...(await protection(w, s, now)),
+      ...(await replayAuthority(w, s, a, now)).guards,
+      put(audit, receipt),
+    ];
+  });
+  return { roles: context.roles, graph: context.graph, baseline };
+}
+
+async function render(w: Run, original: ObjectRef, queues: string[]) {
+  const bytes = await objects(w).get(original);
+  verifyObject(original, bytes);
+  const body = Buffer.from(
+    replayGraph(new TextDecoder('utf8', { fatal: true }).decode(bytes), queues),
+  );
+  const sha256 = hash(body);
+  checkTemplate({ bytes: body, sha256 });
+  return { body, sha256 };
+}
+
+export async function publishReplayGraph(
+  w: Run,
+  s: Protected,
+  a: RecoveryApproval,
+  copyId: string,
+  selection: Selection,
+  original: ObjectRef,
+  guard: Guard,
+) {
+  const configKey =
+    'recovery/' + w.s.id + '/' + w.ref.operationId + '/' + copyId + '/collector.yaml';
+  const details = await w.read('bind-replay-graph', async (now) => {
+    await replayAuthority(w, s, a, now);
+    const [prior, current] = await Promise.all([
+      manifest(w, s.revision, a.manifestDigest, now),
+      manifest(w, a.authorizationRevision, a.authorizationDigest, now),
+    ]);
+    const binding = bindDestinations(
+      resolveBindings(prior),
+      resolveBindings(current),
+      selection.roles,
+    );
+    requireEvidence(
+      selection.roles.every((r) => a.routes.includes(r)) &&
+        isDeepStrictEqual(prior.templates.ingress, original),
+      'UNAUTHORIZED_SELECTION',
+    );
+    const { sha256 } = await render(w, original, selection.queues);
+    return { sha256, binding };
+  });
+  const { sha256, binding } = details;
+  const replayConfig = await w.effect<ObjectRef>({
+    id: 'publish-' + copyId,
+    verb: 'publish-graph',
+    interval: 5,
+    seconds: 90,
+    parameters: {
+      key: configKey,
+      sha256,
+      inspectionDigest: selection.inspectionDigest,
+      credentialDigest: binding.credentialDigest,
+      authorizationDigest: a.authorizationDigest,
+    },
+    guard,
+    issue: async () => {
+      // Regenerate inside the issuing step. Neither YAML nor secret values enter history.
+      const result = await render(w, original, selection.queues);
+      requireEvidence(result.sha256 === sha256, 'GRAPH_CHANGED');
+      const put = await new S3Client(config(w.s)).send(
+        new PutObjectCommand({
+          Bucket: env('ARTIFACT_BUCKET'),
+          ExpectedBucketOwner: w.s.account,
+          Key: configKey,
+          Body: result.body,
+          ChecksumAlgorithm: 'SHA256',
+          IfNoneMatch: '*',
+          ServerSideEncryption: 'aws:kms',
+          SSEKMSKeyId: env('ARTIFACT_KEY_ARN'),
+        }),
+        bounded(),
+      );
+      return put.VersionId;
+    },
+    observe: async (version) => {
+      const listed = await new S3Client(config(w.s)).send(
+        new ListObjectVersionsCommand({
+          Bucket: env('ARTIFACT_BUCKET'),
+          ExpectedBucketOwner: w.s.account,
+          Prefix: configKey,
+          MaxKeys: 2,
+        }),
+        bounded(),
+      );
+      const versions = listed.Versions ?? [];
+      requireEvidence(
+        !listed.IsTruncated && !listed.DeleteMarkers?.length && versions.length <= 1,
+        'AMBIGUOUS_GRAPH',
+      );
+      const item = versions[0];
+      if (!item) return { state: 'waiting' };
+      const parsed = objectRefSchema.safeParse({
+        key: item.Key,
+        versionId: item.VersionId,
+        sha256,
+      });
+      requireEvidence(
+        parsed.success &&
+          parsed.data.key === configKey &&
+          item.IsLatest &&
+          (!version || version === item.VersionId),
+        'GRAPH_VERSION',
+      );
+      verifyObject(parsed.data, await objects(w).get(parsed.data));
+      return { state: 'verified', result: parsed.data };
+    },
+  });
+  return {
+    ...binding,
+    replayConfig,
+    queues: selection.queues,
+    authorizationRevision: a.authorizationRevision,
+    authorizationDigest: a.authorizationDigest,
+  };
+}

@@ -11,6 +11,7 @@ bash tests/fixtures/wal/build-reader.sh
 npm run test:integration -- wal
 npm run test:resilience -- wal
 npm run test:automation -- journal
+npm run test:durable -- drain growth recovery
 ```
 
 The [Go probe](../../tests/fixtures/wal/probe.sh) builds with its own module and build caches under `.local/queue-go`. Prepare the dependencies before using `GOPROXY=off`. The [synthetic reader](../../tests/fixtures/wal/reader_test.go) runs only in a test executable. Production [mount and identity checks](../../scripts/ubuntu/wal-reader/main.go) remain mandatory.
@@ -45,6 +46,12 @@ The [public Go queue and storage harness](../../tests/fixtures/wal/probe/queue_t
 
 **V08 failed its no-loss criterion.** An apparently empty store cannot prove delivery. Even a correct snapshot taken after these faults may contain no trace of the missing item. The [runtime gate](../../collector/render/guards.ts) therefore refuses both EBS roles on these bytes. Require a reviewed replacement preserving acknowledged items across these failures and an independent append-only evidence service. Requalify the reader, queue layout, event ordering and sender together. An operator approval alone cannot pass this gate.
 
+## Resuming a resize
+
+The [12 growth cases](../../tests/durable/growth.test.ts) resume after the original request, usable block device, XFS extension and first fresh filesystem measurement. The worker waits for both EC2 views to converge within its original deadline. A target of 600 GiB conflicts with the recorded 515 GiB expansion. A different volume generation blocks a change even if it appears during the final status poll. The pressure and alarm paths never issue a second modification to resolve uncertainty.
+
+The [WAL monitor](../../automation/monitor-wal.ts) tolerates an absent change or the previous completed modification for less than 120 seconds immediately after an authorized request. The [alarm cases](../../tests/monitoring/wal.test.ts) exercise both sides of that boundary. The grace period only affects reporting. The host cannot grow the filesystem without confirmed device geometry. If a draining host delegates the extension, the [earlier of the two deadlines](../../automation/growth-queue.ts) applies. The [drain tests](../../tests/durable/drain.test.ts) deny a 95-second remaining window and reject an expired owner even when its state still reads `RUNNING`.
+
 ## What remains open
 
-See the [host evidence](host.md) for the VM checks. Durable recovery and growth, live attachment evidence and the full outage test are separate prerequisites to a production claim.
+The [durable growth test](../../tests/durable/growth.test.ts) observed one modification and one filesystem operation after a lost API response. The control record reached `COMPLETED` at 515 GiB. The [guest tests](host.md) exercise XFS on disposable virtual devices. Follow [recovery ownership](recovery.md) for the independent inventory, retention and replay procedure. V09 and V20 still require authorized CloudWatch, EBS, KMS and lifecycle evidence in the target Region. V22 requires a separately funded 24-hour outage and measured catch-up.

@@ -98,6 +98,17 @@ npm run test:integration
 
 The component setup downloads and checks the pinned JRE, ClickHouse, Kafka and Toxiproxy into `.local/components`. The local synthetic reader needs Go 1.27.4 and the locked modules. For an isolated Compose run, put the verified binary at `.local/bin/otelcol-contrib` and run `bash docker/check.sh smoke` or `bash docker/check.sh delivery`. The [Compose project](../../docker/compose.yaml) has no external network. It uses private scratch volumes and removes only that project's volumes at exit. Run integrations serially because the forwarder and marker ports are fixed.
 
+On Linux, the Docker Compose CLI also ran this suite against an existing rootless Podman socket. Keep the socket private to your login. This example limits the setting to one command. The network-disabled test containers use the host's verified binaries through read-only mounts. Component and dependency preparation needs download access before the isolated run.
+
+```bash
+install -d -m 700 .local/bin
+install -m 700 "$OTELCOL_BINARY" .local/bin/otelcol-contrib
+test -S "$XDG_RUNTIME_DIR/podman/podman.sock"
+DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock" GOPROXY=off bash docker/check.sh delivery
+```
+
+At [the delivery merge](https://github.com/knightfall/opentelemetry-collector-aws-example/commit/499205dbe5dd3a89abfa1e6df2aaf3b60d479789) the isolated profile contains 27 tests in nine files. They passed in 232.62 seconds on the [reviewed branch](https://github.com/knightfall/opentelemetry-collector-aws-example/commit/685dda1f5029b3e8b969ed331e5fbfc4c8c2ba64). The producer test disconnects its audit reader before the two-broker outage. After all replicas rejoin it clears any dependency on earlier reads by consuming the retained records from the start. It must find the original two-replica write and the successful retry, and reject the oversized ID. Two isolated repeats passed before the complete run.
+
 The [forwarder isolation checks](../../tests/integration/smoke.test.ts) hold all 12 requests for one destination, expect a local 503 for its thirteenth request, and require the other destination to deliver while all 12 remain held. Run the case in both directions. Rotate only the selected credential. The old configuration must receive a 401 on that route, while the unchanged credential still works. After the drained restart, both new client connections must succeed. Each direct client probe closes its socket so it cannot reuse a connection to the retired forwarder.
 
 The [delivery matrix](../../tests/integration/delivery.test.ts) reconciles both modes, three signals, three transports and four route combinations. Each mode's latest local report had 36 cells, 108 accepted sends, 252 ClickHouse rows and 54 accepted requests at each optional route, with zero missing, duplicate or unexpected rows. The native run writes per-cell counts in `.local/integration/delivery-{ebs,msk}.json`. An earlier MSK run saw four additional ClickHouse metric rows. Its cause remains unconfirmed. The separate [projection test](../../tests/integration/projection.test.ts) reproduced four repeated inserts after one family was denied. Treat multi-table retries as potentially duplicating data. The projection contract also limits exact integers, requires string log bodies and records the selected event or observed timestamp.

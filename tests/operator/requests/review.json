@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "deploymentId": "example",
+  "kind": "recover",
+  "approvalId": "review-1",
+  "document": {
+    "key": "approvals/recovery/review-1.json",
+    "versionId": "synthetic-object-version",
+    "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  }
+}

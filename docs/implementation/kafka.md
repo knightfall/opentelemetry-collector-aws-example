@@ -8,6 +8,7 @@ Use Node.js 24, `npm ci`, the verified Collector binary and the [local component
 
 ```bash
 npm run test:automation -- broker-overlap broker-reconcile partition
+npm run test:monitoring -- broker
 npm run test:integration -- kafka
 npm run test:resilience -- kafka
 ```
@@ -36,6 +37,7 @@ The 2026-12-20 local checks used synthetic data. The expiry probe was repeated s
 
 ## Controller and guard evidence
 
+The [rollback checks](offsets.md#rollback-before-the-ingress-change) cover a stopped optional reader while producers still use the original flags. Monitoring continues to account for retained lag, sealed offsets and retention risk through the approved restart window. Those checks use synthetic controller inputs. The broker experiments above concern the live local Kafka clients.
 
 The [overlap tests](../../tests/automation/broker-overlap.test.ts) suspend a broker request while a newer observation, assignment or revocation changes the ledger. Each reconciliation pins the relevant group versions and callback identities before observing Kafka. An assignment wakeup validates the entire membership map and processes just its own partition. The scheduled sweep processes every partition. A delayed observation, including one with the same timestamp, cannot revoke a newer grant, seal a different assignment or replace its proof. The control transaction checks the sampled partition version. A superseded sweep omits lag, trend and any zero-gap report. Genuine gaps remain visible.
 

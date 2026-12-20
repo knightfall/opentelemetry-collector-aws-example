@@ -131,6 +131,39 @@ The complete candidate run passed all seven boots between 03:08 and 03:26 UTC on
 
 These unsigned test packages skip distribution tests and have no authorized production path. Never install them on a workstation, an AMI or a running fleet. Production needs an independently reviewed, supported Canonical image with the required behavior, regular security updates and a fresh positive probe on each boot. Do not change the AMI owner requirement or weaken the port policy.
 
+## Clean rebuild after the writer dependency update
+
+On 2026-12-20 a separate, clean checkout of [`f95d9b89a73f1e7c1100b0c2e6ed2a5e4aaf4ae2`](https://github.com/knightfall/opentelemetry-collector-aws-example/commit/f95d9b89a73f1e7c1100b0c2e6ed2a5e4aaf4ae2) used Node 24.22.3, npm 11.19.1 and Go 1.27.4. The checks used `npm ci --offline --ignore-scripts --no-audit --no-fund`, the local Go toolchain with `GOPROXY=off` and the previously verified guest and package caches. Both Go modules passed `go mod verify`.
+
+Two runs of `npm run package:host` with the same inputs and distinct output directories produced byte-identical archives, locks, runtime bundles, native modules, forwarders and embedded writer executables. The following digests identify this clean rebuild separately from the earlier guest test.
+
+| File | SHA-256 |
+| --- | --- |
+| `bootstrap.tar.gz` | `f46716c89aea0a6cdd1871a312358da891a05cc49c87544a1b9bef3f2976a039` |
+| `bootstrap-lock.json` | `150504607090ce0e22ba4fcd824d4ba30ab00a78f2b6fe9d6b4a573e5f95a8bb` |
+| `runtime.cjs` | `11028c269c5e3d4df795828e44398d1fd4bd2949a52982f3ff78ee153081834b` |
+| `native.node` | `c47b6a1767b58e78f38bf9e2212582e05a659bb9a446ba33d5e795e26df703c1` |
+| `forwarder.mjs` | `14b84a10e1152a929afe71ec6a2b38be5cb23ce47204e872790f00d25e5edbab` |
+| `otel-writer-check` in the archive | `7293a1881291e9fda79a655e52b557cc8f2747bec7144a5c145a8596b72dfdeb` |
+| Separately built WAL reader | `b053eb5d89cd81fd85804d26242ad304324dad100419e2c6a04ddec8e3b70507` |
+
+`go version -m -json` confirmed that both writer copies and the independently built reader recorded the complete commit above as `vcs.revision`, `vcs.modified=false`, Linux amd64, `-trimpath=true` and `CGO_ENABLED=0`. All 16 linked writer dependency checksums matched [the writer's go.sum](../../collector/schema/writer-check/go.sum), including `github.com/klauspost/compress` v1.20.2, `go.opentelemetry.io/otel` v1.47.0 and `go.opentelemetry.io/otel/trace` v1.47.0. The reader also passed [the build metadata check](../../lib/releases/collector-lock.ts). This verifies the local binaries only. An immutable release still requires independent provenance and manifest verification.
+
+### Seven boots of the clean rebuild
+
+The offline `npm run test:host` run passed all seven phases from 03:34 to 03:53 UTC on 2026-12-20. It used the same signed Ubuntu image and test-only systemd pair identified above. The guest input record matched the clean bootstrap, lock and forwarder digests. The harness rebuilt the WAL reader separately and obtained the same SHA-256.
+
+| Boot | Observed result |
+| --- | --- |
+| `candidate` | The isolated guest verified the test archive, installed the two amd64 packages and rebooted. |
+| `seed` | Both wildcard and loopback checks passed before and after the forwarder ran. TCP 8889 left `TIME-WAIT` before the second check. The unauthorized Collector start was refused. Readiness expiry, peer checks and full observer storage passed. |
+| `create` | The unprivileged service verified the new XFS mount. The fixture created queue data and translated the CloudWatch Agent configuration. |
+| `copy` | The reader inspected three queues on the read-only copy, verified item counts and content digests and exited. The replacement volume dimension passed and the mount was released. |
+| `grow` | The original mounted filesystem grew from 512 MiB to 1 GiB. Repeating growth preserved its block count. It unmounted cleanly. |
+| `interrupt`, `hold` | A restart preserved the interrupted creation record. The second attempt was refused and the disk remained blank. |
+
+The harness returned zero, removed the writable guest disks and left the source checkout clean. This run verified packaging and installation of the updated writer. It did not exercise a live ClickHouse connection, AWS credentials or production startup.
+
 ## Evidence still required
 
 Use [V11 and V12](../testing/scenarios.md#v11-ubuntu-bootstrap-and-volume-identity) for real launch and drain qualification, [V17](../testing/scenarios.md#v17-monitoring-and-notification) for metric delivery and [V20](../testing/scenarios.md#v20-live-ebs-recovery) for AWS recovery. The local fixtures cannot verify IMDS, managed SSM status, EC2 attachment and KMS enforcement, real NLB traffic, CloudWatch delivery, private API receipts, durable dispatch hooks or an end-to-end protected replay. A clean-source reader provenance check and a retained, versioned release with a qualified binary are separate release gates.
