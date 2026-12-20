@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { StartPermit, Slot } from '../scripts/ubuntu/contract.js';
 import { roles } from './admission.js';
 import {
@@ -17,6 +18,7 @@ import {
   hash,
   identifier,
   instanceId,
+  nameFor,
   operationKey,
   requireEvidence,
   workKey,
@@ -24,7 +26,7 @@ import {
   type OperationRow,
   type WorkRow,
 } from './contracts.js';
-import { functionArn, reference } from './dispatch.js';
+import { dispatchGraceSeconds, functionArn, reference, sameDispatch } from './dispatch.js';
 import type { DrainReceipt } from './drainCollector.js';
 import type { WalRecord } from './growth.js';
 import {
@@ -38,9 +40,15 @@ import {
 import { emit } from './metrics.js';
 import { blockKey, fence, sweep, visit, type Incident } from './monitor-guard.js';
 import { watchServices, type FleetView, type WatchServices } from './monitor-fleet.js';
+import { hookStatus } from './monitor-hook-status.js';
 import { check, put, required, type Change, type Present, type Store } from './store.js';
 
-type Report = { RetainedHosts: number; HeartbeatAgeSeconds: number; HookIncidents: number };
+type Report = {
+  RetainedHosts: number;
+  HeartbeatAgeSeconds: number;
+  HookIncidents: number;
+  RetentionCheckSuccess: number;
+};
 const hex = (v?: string) => /^[0-9a-f]{64}$/.test(v ?? '');
 const ready = (status: unknown) =>
   !!status && typeof status === 'object' && 'accepted' in status && status.accepted === true;
@@ -200,6 +208,11 @@ async function reconcileHook(
   requireEvidence(
     w.workflow === workflow &&
       w.functionArn === functionArn(s, s.id, workflow) &&
+      w.executionName === nameFor(s, workflow, ref) &&
+      w.payload === JSON.stringify(ref) &&
+      !w.parent &&
+      w.deploymentId === s.id &&
+      w.attempt === ref.attempt &&
       w.operationId === h.attemptId &&
       w.workId === 'root' &&
       (input.kind === 'launch' || input.kind === 'drain') &&
@@ -207,12 +220,66 @@ async function reconcileHook(
       input.instanceId === id &&
       input.hookAttempt === h.attemptId &&
       input.role === h.role &&
+      op.value.deploymentId === s.id &&
+      op.value.attempt === ref.attempt &&
       op.value.operationId === h.attemptId &&
-      w.executionArn &&
-      matchesExecution(w, w.executionArn),
+      isDeepStrictEqual(input, op.value.request) &&
+      w.deadline === op.value.deadline,
     'HOOK_WORKER_IDENTITY',
   );
-  const status = await aws.status(w.executionArn, w);
+  let executionArn = w.executionArn;
+  if (!executionArn) {
+    requireEvidence(
+      h.phase === 'WAITING' &&
+        op.value.phase === 'RUNNING' &&
+        w.phase === 'PREPARED' &&
+        w.updatedAt === op.value.startedAt &&
+        w.updatedAt >= h.startedAt &&
+        w.updatedAt <= now + 5 &&
+        w.deadline > now,
+      'HOOK_WORKER_IDENTITY',
+    );
+    if (now - w.updatedAt < dispatchGraceSeconds) return;
+    // Invoke can return while discovery is in flight. Re-read the receipt and
+    // never turn an old PREPARED snapshot into a permanent deployment incident.
+    const candidate = await aws.lookup(w);
+    const current = await required<WorkRow>(db, worker.key);
+    const acknowledged = current.value.executionArn;
+    requireEvidence(
+      sameDispatch(w, current.value) && (!candidate || !acknowledged || acknowledged === candidate),
+      'HOOK_WORKER_IDENTITY',
+    );
+    executionArn = acknowledged ?? candidate;
+    if (!executionArn) {
+      try {
+        await fence(
+          db,
+          s.id,
+          {
+            at: now,
+            instanceId: id,
+            operationId: h.attemptId,
+            reasonCode: 'HOOK_DISPATCH_UNKNOWN',
+          },
+          [check(op), check(worker)],
+        );
+        report.HookIncidents++;
+      } catch (error) {
+        if (!(error instanceof Blocked && error.code === 'CONFLICT')) throw error;
+      }
+      return;
+    }
+  }
+  requireEvidence(matchesExecution(w, executionArn), 'HOOK_WORKER_IDENTITY');
+  const final = launch
+    ? state === 'InService' && view.members.has(id) && view.machines.get(id) === 'running'
+    : !state && !view.members.has(id) && view.machines.get(id) === 'terminated';
+  const status = await hookStatus(s, db, aws, row, op, worker, executionArn, now, final);
+  if (typeof status !== 'string') {
+    report.RetentionCheckSuccess = 0;
+    if (status.fenced) report.HookIncidents++;
+    return;
+  }
   if (status === 'RUNNING') {
     requireEvidence(
       (op.value.phase === 'RUNNING' || op.value.phase === 'SUCCEEDED') &&
@@ -253,9 +320,6 @@ async function reconcileHook(
       hex(d.digest),
     'HOOK_DECISION_MISMATCH',
   );
-  const final = launch
-    ? state === 'InService' && view.members.has(id) && view.machines.get(id) === 'running'
-    : !state && !view.members.has(id) && view.machines.get(id) === 'terminated';
   if (!final) {
     requireEvidence(
       now - h.completedAt < 180 && !state?.endsWith(':Retained'),
@@ -416,7 +480,12 @@ async function monitorRole(
 }
 
 export async function watch(s: Scope, db: Store, aws: WatchServices, now: number) {
-  const report: Report = { RetainedHosts: 0, HeartbeatAgeSeconds: 0, HookIncidents: 0 };
+  const report: Report = {
+    RetainedHosts: 0,
+    HeartbeatAgeSeconds: 0,
+    HookIncidents: 0,
+    RetentionCheckSuccess: 1,
+  };
   const hooks = await db.list<Hook>(deployment(s.id, '').pk, 'HOOK#', 4096);
   requireEvidence(
     hooks.every((h) => roles(s).includes(h.value.role)),
@@ -445,7 +514,7 @@ export function handler(event: unknown, context: LambdaIdentity) {
       const report = await stepBudget.run(Date.now() + 50000, () =>
         watch(s, db, watchServices(s), clock()),
       );
-      await emit(s, { ...report, RetentionCheckSuccess: 1 });
+      await emit(s, report);
       return report;
     } catch {
       await Promise.allSettled([

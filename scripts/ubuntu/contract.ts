@@ -240,6 +240,7 @@ export type StartPermit = Slot & {
   recoveryGeneration?: number;
   credentialDigest?: string;
   invocationId?: string;
+  pid?: number;
   processStart?: string;
   probeId?: string;
   markerVerdict?: 'PASS' | 'FAIL';

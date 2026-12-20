@@ -22,6 +22,8 @@ import { hookKey, type Hook } from './hooks.js';
 import { diskPressure } from './metrics.js';
 import { alarmServices, bindAlarms, retireAlarms, type AlarmApi } from './monitor-alarms.js';
 import { visit } from './monitor-guard.js';
+import { validateExtensionRetry } from './monitor-extension.js';
+import type { WorkServices } from './monitor-work.js';
 import { recoveryInventory } from './monitor-recovery.js';
 import { check, put, required, type Present, type Store } from './store.js';
 import { verifiedWriterExit } from './writer-exit.js';
@@ -264,8 +266,15 @@ async function inspect(s: Scope, db: Store, api: WalApi, row: Disk, observeTrans
   return { size, pressure, writer, permit };
 }
 
-export async function validateStorageRetry(s: Scope, db: Store, api: WalApi, work: WorkRow) {
+export async function validateStorageRetry(
+  s: Scope,
+  db: Store,
+  api: WalApi,
+  work: WorkRow,
+  status: WorkServices['status'],
+) {
   const i = work.input;
+  if (i.kind === 'extend') return validateExtensionRetry(s, db, api, work, i, status);
   requireEvidence(s.mode === 'ebs' && (i.kind === 'grow' || i.kind === 'preserve'), 'WRONG_MODE');
   const row = await required<WalRecord>(db, location(s, i.volumeId));
   const w = row.value;
@@ -528,7 +537,8 @@ export function walServices(s: Scope, now: () => number): WalApi {
         return;
       }
       requireEvidence(m.StartTime && Number.isFinite(m.StartTime.getTime()), 'GROWTH_STALLED');
-      changeState(m, w.volumeId, intent.size, intent.target, intent.startedAt);
+      const state = changeState(m, w.volumeId, intent.size, intent.target, intent.startedAt);
+      requireEvidence(intent.phase === 'REQUESTED' || state !== 'waiting', 'GROWTH_STALLED');
     },
   };
 }
