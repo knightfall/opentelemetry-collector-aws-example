@@ -1,0 +1,404 @@
+import type { Destination, HostInspection, StartPermit } from '../scripts/ubuntu/contract.js';
+import { invokeControl } from './aws.js';
+import { canonical, deployment, hash, requireEvidence } from './contracts.js';
+import { exited, sameProcess } from './drain.js';
+import type { WalRecord } from './growth.js';
+import {
+  validateCoverage,
+  validateInterval,
+  type CoverageRequest,
+  type Interval,
+  type IntervalRequest,
+} from './readJournal.js';
+import { currentUnit, pendingKey, retireUnit, transitionUnit, type Rollout } from './registry.js';
+import type { Run } from './runtime.js';
+import { command, inspect } from './ssm.js';
+import type { FleetRole } from './start.js';
+import { check, put, required } from './store.js';
+
+export function approvedParks(
+  p: StartPermit,
+  pending: Pick<Rollout, 'disabled' | 'approved' | 'grantsState' | 'revision'> | undefined,
+  requested: Destination[],
+  revision?: string,
+) {
+  const authorized =
+    pending?.grantsState === 'OPEN' && pending.revision !== p.revision
+      ? pending.disabled.filter(
+          (r) => r !== 'main' && !pending.approved.includes(r) && p.routes.includes(r),
+        )
+      : [];
+  requireEvidence(
+    (!revision || pending?.revision === revision) && requested.every((r) => authorized.includes(r)),
+    'PARK_UNAUTHORIZED',
+  );
+  return authorized;
+}
+export function journalDisposition(
+  p: StartPermit,
+  queues: Interval['queues'],
+  authorized: readonly Destination[],
+) {
+  const keys = new Set(
+    p.routes.flatMap((r) => ['metrics', 'traces', 'logs'].map((s) => r + '/' + s)),
+  );
+  const parked = new Set<Destination>();
+  for (const q of queues) {
+    requireEvidence(
+      keys.delete(q.route + '/' + q.signal) &&
+        BigInt(q.admitted) === BigInt(q.delivered) + BigInt(q.pending),
+      'JOURNAL_MISMATCH',
+    );
+    if (BigInt(q.pending) > 0n) {
+      requireEvidence(q.route !== 'main' && authorized.includes(q.route), 'DELIVERY_INCOMPLETE');
+      parked.add(q.route);
+    }
+  }
+  requireEvidence(keys.size === 0, 'QUEUE_UNACCOUNTED');
+  return { parked: [...parked].sort(), disposition: parked.size ? 'PARKED' : 'CLEAN_EMPTY' };
+}
+export const walKey = (id: string, volume: string) => deployment(id, 'WAL#' + volume);
+export function verifyOpen(p: StartPermit, wal: WalRecord, x: HostInspection) {
+  const mount = x.mount;
+  requireEvidence(
+    p.volumeId &&
+      wal.volumeId === p.volumeId &&
+      wal.startId === p.startId &&
+      wal.disposition === 'OPEN' &&
+      wal.owner === p.instanceId &&
+      wal.uuid &&
+      wal.uuid === p.filesystemUuid &&
+      wal.queueGeneration === p.queueGeneration &&
+      wal.revision === p.revision &&
+      !wal.protectedBy &&
+      mount &&
+      mount.writable &&
+      mount.bootId === p.bootId &&
+      mount.volumeId === wal.volumeId &&
+      mount.filesystemUuid === wal.uuid &&
+      wal.mount?.mountId === mount.mountId &&
+      wal.mount.bootId === mount.bootId &&
+      wal.mount.serial === mount.serial &&
+      wal.mount.device === mount.device &&
+      wal.mount.majorMinor === mount.majorMinor,
+    'WAL_REPLACED',
+  );
+}
+export type StopGate = {
+  gateDigest: string;
+  times: number[];
+  parked: Destination[];
+  assignments?: object;
+  coverage?: { observedAt: number; digest: string; through: string; windowDigest: string };
+};
+
+// Only the independent journal can attest that outstanding calls remain
+// recoverable from persistent storage. This evidence never certifies exit.
+export async function protectPark(
+  w: Run,
+  p: StartPermit,
+  x: HostInspection,
+  gate: StopGate,
+  deadline: number,
+): Promise<StopGate> {
+  if (!gate.parked.length) return gate;
+  requireEvidence(p.volumeId && p.queueGeneration && x.drain, 'NO_QUEUE_IDENTITY');
+  const query: CoverageRequest = {
+    schemaVersion: 1,
+    kind: 'park-coverage',
+    deploymentId: w.s.id,
+    operationId: w.ref.operationId,
+    sourceVolumeId: p.volumeId,
+    volumeId: p.volumeId,
+    queueGeneration: p.queueGeneration,
+    startId: p.startId,
+    sampledAt: x.sampledAt,
+    gateDigest: gate.gateDigest,
+  };
+  const proof = await w.read(
+    'attest-parked-work',
+    async (now) => {
+      const result = validateCoverage(query, await invokeControl(w.s, 'readJournal', query));
+      const queues = x.drain!.queues;
+      requireEvidence(
+        result.observedAt >= now - 15 &&
+          result.observedAt <= now + 5 &&
+          result.queues.length === queues.length &&
+          queues.every((q) => {
+            const item = result.queues.find(
+              (r) => r.route === q.destination && r.signal === q.signal,
+            );
+            const pending = (q.inFlight ?? 0) > 0 || (q.pendingBytes ?? 0) > 0;
+            return (
+              item &&
+              item.dispatchedCalls === q.inFlight &&
+              (pending
+                ? gate.parked.includes(q.destination) && BigInt(item.persistedItems) > 0n
+                : BigInt(item.persistedItems) === 0n)
+            );
+          }),
+        'PARK_COVERAGE_GAP',
+      );
+      return {
+        observedAt: result.observedAt,
+        digest: result.digest,
+        through: result.through,
+        windowDigest: query.gateDigest,
+      };
+    },
+    deadline,
+  );
+  return { ...gate, coverage: proof, gateDigest: hash(canonical(proof)) };
+}
+export async function stopUnits(
+  w: Run,
+  role: FleetRole,
+  p: StartPermit,
+  x: HostInspection,
+  gate: StopGate,
+  limit: number,
+) {
+  const id = p.instanceId;
+  sameProcess(p, x);
+  const forwarder = await w.read(
+    'identify-forwarder',
+    () => currentUnit(w.db, w.s.id, id, 'forwarder'),
+    limit,
+  );
+  if (forwarder) {
+    sameProcess(forwarder, x);
+    requireEvidence(
+      forwarder.state === 'RUNNING' && forwarder.revision === p.revision,
+      'FOREIGN_FORWARDER',
+    );
+  } else
+    requireEvidence(
+      ['STOPPED', 'ABSENT'].includes(x.forwarder.state) &&
+        x.forwarder.queuedJob === false &&
+        !x.forwarder.pid &&
+        x.forwarder.listeners?.length === 0 &&
+        x.forwarder.slot === null,
+      'UNKNOWN_FORWARDER',
+    );
+  const reason = role === 'egress' ? 'WITHDRAW' : role === 'replay' ? 'REPLAY_COMPLETE' : 'DRAINED';
+  const deadline = Math.min(limit, w.at + 90);
+  let observed = x;
+  for (const unit of forwarder ? [p, forwarder] : [p]) {
+    const label = 'stop-' + unit.unit + '-' + unit.startId;
+    await w.change(
+      'authorize-stop',
+      async (now) => {
+        const evidence = await w.db.get<{ gateDigest: string }>(
+          deployment(w.s.id, 'STOP#' + id + '#' + unit.startId),
+        );
+        if (evidence.value) {
+          requireEvidence(evidence.value.gateDigest === gate.gateDigest, 'STOP_CONFLICT');
+          return [];
+        }
+        const changes = await transitionUnit(w.db, w.s.id, unit, 'RUNNING', {
+          ...unit,
+          state: 'STOPPING',
+          stopRequestedAt: now,
+          stopExpiresAt: Math.min(now + 90, deadline),
+        });
+        if (unit.unit === 'collector') {
+          requireEvidence(gate.times.length && gate.times.at(-1)! >= now - 15, 'STALE_DRAIN');
+          if (role === 'ingress' && p.volumeId) {
+            const wal = await required<WalRecord>(w.db, walKey(w.s.id, p.volumeId));
+            const pending = await w.db.get<Rollout>(pendingKey(w.s.id));
+            verifyOpen(p, wal.value, x);
+            approvedParks(p, pending.value, gate.parked);
+            if (gate.parked.length)
+              requireEvidence(
+                gate.coverage &&
+                  gate.coverage.observedAt >= now - 15 &&
+                  gate.coverage.observedAt <= now + 3 &&
+                  hash(canonical(gate.coverage)) === gate.gateDigest,
+                'PARK_COVERAGE_UNKNOWN',
+              );
+            changes.push(check(pending), check(wal));
+          }
+        }
+        return [
+          ...changes,
+          put(evidence, {
+            ...gate,
+            reason,
+            phase: 'STOP_ALLOWED',
+            unit: unit.unit,
+            operationId: w.ref.operationId,
+            startId: unit.startId,
+            bootId: unit.bootId,
+            invocationId: unit.invocationId,
+            revision: unit.revision,
+            hostGeneration: w.lease('HOST#' + id).generation,
+            at: now,
+            ...(unit.volumeId
+              ? {
+                  volumeId: unit.volumeId,
+                  queueGeneration: unit.queueGeneration,
+                  queues: x.drain?.queues ?? [],
+                }
+              : {}),
+          }),
+        ];
+      },
+      deadline,
+    );
+    await command(
+      w,
+      id,
+      role,
+      label,
+      {
+        verb: 'stop',
+        unit: unit.unit,
+        expectedRevision: unit.revision,
+        startId: unit.startId,
+        isolated: true,
+        reason,
+        gateDigest: gate.gateDigest,
+      },
+      deadline,
+    );
+    observed = await inspect(w, id, role, label + '-exit', deadline);
+    exited(observed, unit, unit.unit === 'collector' && (role === 'replay' || w.s.mode === 'msk'));
+    await w.change(
+      'confirm-exit',
+      async (now) => {
+        const receipt = await w.db.get<{ startId: string }>(
+          deployment(w.s.id, 'EXIT#' + id + '#' + unit.startId),
+        );
+        if (receipt.value?.startId === unit.startId) return [];
+        requireEvidence(!receipt.value && observed.sampledAt >= now - 15, 'EXIT_CHANGED');
+        return [
+          ...(await retireUnit(w.db, w.s.id, unit, false)),
+          put(receipt, {
+            startId: unit.startId,
+            at: now,
+            gateDigest: gate.gateDigest,
+            operationId: w.ref.operationId,
+            digest: hash(canonical(observed)),
+          }),
+        ];
+      },
+      deadline,
+    );
+  }
+  return observed;
+}
+export async function finalJournal(w: Run, p: StartPermit, sourceVolumeId: string) {
+  requireEvidence(p.volumeId && p.queueGeneration, 'NO_QUEUE_IDENTITY');
+  const query: IntervalRequest = {
+    schemaVersion: 1,
+    deploymentId: w.s.id,
+    operationId: w.ref.operationId,
+    sourceVolumeId,
+    volumeId: p.volumeId,
+    startId: p.startId,
+    queueGeneration: p.queueGeneration,
+  };
+  return w.read('read-closed-journal', async () =>
+    validateInterval(query, await invokeControl(w.s, 'readJournal', query)),
+  );
+}
+export async function unmount(
+  w: Run,
+  id: string,
+  role: 'ingress' | 'replay',
+  volumeId: string,
+  revision: string,
+  uuid: string,
+  boot: string,
+  sourceGeneration?: number,
+) {
+  const label = 'unmount-' + volumeId;
+  await command(w, id, role, label, {
+    verb: 'unmount-wal',
+    expectedRevision: revision,
+    filesystemUuid: uuid,
+    volumeId,
+    volumeGeneration: w.lease('WAL#' + volumeId).generation,
+    ...(sourceGeneration ? { sourceGeneration } : {}),
+  });
+  const x = await inspect(w, id, role, label + '-proof');
+  requireEvidence(
+    x.bootId === boot &&
+      x.mount === null &&
+      [x.collector, x.forwarder].every(
+        (u) =>
+          ['STOPPED', 'ABSENT'].includes(u.state) &&
+          !u.pid &&
+          u.queuedJob === false &&
+          u.slot === null &&
+          u.listeners?.length === 0,
+      ),
+    'UNMOUNT_UNCONFIRMED',
+  );
+  await w.change('confirm-unmounted', async (now) => {
+    const wal = await required<WalRecord>(w.db, walKey(w.s.id, volumeId));
+    requireEvidence(
+      wal.value.volumeId === volumeId &&
+        wal.value.owner === id &&
+        wal.value.uuid === uuid &&
+        ['CLEAN_EMPTY', 'PARKED', 'REPLAY_STOPPED', 'INSPECT_ATTACHED'].includes(
+          wal.value.disposition,
+        ),
+      'WAL_STATE',
+    );
+    const next = { ...wal.value, unmountedAt: now };
+    delete next.mount;
+    return [put(wal, next)];
+  });
+}
+export async function settleDisk(
+  w: Run,
+  p: StartPermit,
+  x: HostInspection,
+  gate: StopGate,
+  terminating: boolean,
+) {
+  const { instanceId: id, volumeId, filesystemUuid } = p;
+  requireEvidence(volumeId && filesystemUuid, 'MISSING_WAL');
+  const interval = await finalJournal(w, p, volumeId);
+  if (gate.coverage)
+    requireEvidence(
+      BigInt(interval.through) >= BigInt(gate.coverage.through),
+      'JOURNAL_REGRESSION',
+    );
+  const result = journalDisposition(p, interval.queues, gate.parked);
+  // The journal is authoritative after exit. A permitted parked queue can finish
+  // while the process is stopping. journalDisposition rejects any new backlog.
+  await w.change('certify-wal', async (now) => {
+    const wal = await required<WalRecord>(w.db, walKey(w.s.id, volumeId));
+    const audit = await w.db.get<{ digest: string }>(
+      deployment(w.s.id, 'INTERVAL#' + volumeId + '#' + p.startId),
+    );
+    if (audit.value) {
+      requireEvidence(
+        audit.value.digest === interval.digest && wal.value.disposition === result.disposition,
+        'WAL_CONFLICT',
+      );
+      return [];
+    }
+    verifyOpen(p, wal.value, x);
+    requireEvidence(x.bootId === p.bootId && x.collector.state === 'STOPPED', 'EXIT_UNVERIFIED');
+    const pending = await w.db.get<Rollout>(pendingKey(w.s.id));
+    approvedParks(p, pending.value, result.parked);
+    return [
+      check(pending),
+      put(audit, interval),
+      put(wal, {
+        ...wal.value,
+        ...result,
+        lastDispositionAt: now,
+        journalDigest: interval.digest,
+        gateDigest: gate.gateDigest,
+        ...(terminating || result.parked.length ? { protectedBy: w.ref.operationId } : {}),
+      }),
+    ];
+  });
+  if (terminating || result.parked.length)
+    await unmount(w, id, 'ingress', volumeId, p.revision, filesystemUuid, p.bootId);
+  return { ...result, volumeId, journalDigest: interval.digest };
+}

@@ -1,0 +1,487 @@
+import { DescribeVolumesModificationsCommand, ModifyVolumeCommand } from '@aws-sdk/client-ec2';
+import { bounded, env, type Scope } from './aws.js';
+import { inventoryOf } from './configureInventory.js';
+import { compute, describeVolume, exactAttachment, inspectInstance, tag } from './compute.js';
+import { Blocked, deployment, requireEvidence, type WorkflowInput } from './contracts.js';
+import {
+  checkBudget,
+  changeState,
+  diskBinding,
+  GiB,
+  growthTarget,
+  verifyGeometry,
+  type GrowthIntent,
+  type WalRecord,
+} from './growth.js';
+import { enqueue, dequeue, hostAvailability, verifyDelegation } from './growth-queue.js';
+import { diskPressure, emit } from './metrics.js';
+import { limits, storageUsage, changesInProgress } from './quotas.js';
+import { durable, type Run } from './runtime.js';
+import { command, inspect } from './ssm.js';
+import { put, required, type Store } from './store.js';
+
+type Grow = Extract<WorkflowInput, { kind: 'grow' }>;
+export async function activeWal(db: Store, s: Scope, input: Grow) {
+  const row = await required<WalRecord>(
+    db,
+    deployment(s.id, 'WAL#' + input.volumeId),
+    'UNKNOWN_VOLUME',
+  );
+  const w = row.value;
+  requireEvidence(
+    s.mode === 'ebs' &&
+      w.volumeId === input.volumeId &&
+      w.owner === input.instanceId &&
+      w.mappingGeneration === input.mappingGeneration &&
+      w.disposition === 'OPEN' &&
+      w.uuid &&
+      w.mount &&
+      !w.sourceVolumeId &&
+      !w.protectedBy &&
+      !w.purpose,
+    'VOLUME_NOT_ACTIVE',
+  );
+  requireEvidence(
+    !w.growth ||
+      w.growth.phase === 'COMPLETED' ||
+      w.growth.mappingGeneration === w.mappingGeneration,
+    'GROWTH_MAPPING',
+  );
+  diskBinding(w);
+  return row;
+}
+export async function verifyDisk(s: Scope, wal: WalRecord) {
+  const [node, v] = await Promise.all([
+    inspectInstance(s, wal.owner, 'ingress'),
+    describeVolume(s, wal.volumeId),
+  ]);
+  requireEvidence(
+    node.az === wal.az &&
+      tag(v.Tags, 'StorageRole') === 'wal' &&
+      tag(v.Tags, 'Fleet') === 'ingress' &&
+      tag(v.Tags, 'AllowWalGrowth') === 'true' &&
+      exactAttachment(v, node, env('WAL_KEY_ARN')) &&
+      v.Size,
+    'DISK_IDENTITY',
+  );
+  return v.Size;
+}
+export async function modification(s: Scope, id: string) {
+  const result = await compute(s).send(
+    new DescribeVolumesModificationsCommand({ VolumeIds: [id] }),
+    bounded(),
+  );
+  const v = result.VolumesModifications?.[0];
+  requireEvidence(
+    !result.NextToken &&
+      (result.VolumesModifications?.length ?? 0) <= 1 &&
+      (!v || v.VolumeId === id),
+    'MODIFICATION_UNKNOWN',
+  );
+  return v;
+}
+async function verifyHost(w: Run, wal: WalRecord, label: string) {
+  const observed = await inspect(w, wal.owner, 'ingress', label);
+  const live = observed.mount;
+  requireEvidence(
+    live &&
+      live.mountId === wal.mount?.mountId &&
+      live.bootId === wal.mount.bootId &&
+      observed.bootId === live.bootId &&
+      live.majorMinor === wal.mount.majorMinor &&
+      live.device === wal.mount.device &&
+      live.serial === wal.mount.serial &&
+      live.uid === 981 &&
+      live.gid === 981 &&
+      live.mode === 0o700 &&
+      live.writable &&
+      live.filesystemUuid === wal.uuid &&
+      live.volumeId === wal.volumeId &&
+      observed.collector.state === 'RUNNING' &&
+      observed.collector.startId === wal.startId &&
+      observed.collector.runningRevision === wal.revision,
+    'MOUNT_CHANGED',
+  );
+  return observed.sampledAt;
+}
+function sameChange(growth: GrowthIntent | undefined, plan: GrowthIntent) {
+  requireEvidence(
+    growth &&
+      growth.operationId === plan.operationId &&
+      growth.target === plan.target &&
+      growth.size === plan.size &&
+      growth.mappingGeneration === plan.mappingGeneration,
+    'GROWTH_FENCED',
+  );
+  return growth;
+}
+
+async function planGrowth(w: Run, input: Grow, wal: WalRecord, sampledAt: number) {
+  const size = await w.read('verify-attachment', () => verifyDisk(w.s, wal));
+  const pressure = await w.read('remeasure-pressure', (now) => diskPressure(w.s, wal, now));
+  if (!pressure.trigger) return null;
+  const settings = await w.read('approved-budget', async () => {
+    const { buffer, policy } = await inventoryOf(w.db, w.s);
+    requireEvidence(
+      buffer.durability === 'ebs' &&
+        policy.costCeilingRef &&
+        buffer.maxWalGiB === Number(env('MAX_WAL_GIB')),
+      'MISSING_CEILING',
+    );
+    return { ceiling: buffer.maxWalGiB, reserve: (buffer.reserveGiB ?? 8) * GiB };
+  });
+  const latest = pressure.latest;
+  requireEvidence(
+    latest.total <= size * GiB && latest.total >= size * GiB * 0.95,
+    'METRIC_SIZE_MISMATCH',
+  );
+  const approved = growthTarget({
+    ...settings,
+    size,
+    used: latest.total - latest.free,
+    bytesPerSecond: pressure.bytesPerSecond,
+  });
+  const { target } = approved;
+  const quota = await w.read('read-gp3-quotas', () => limits(w.s));
+  const totalGiB = await w.read('read-gp3-usage', () => storageUsage(w.s));
+  const modifyingGiB = await w.read('read-gp3-changes', () => changesInProgress(w.s));
+  const history = await w.read('modification-budget', async (now) => {
+    const m = await modification(w.s, wal.volumeId);
+    requireEvidence(
+      !m || (m.ModificationState === 'completed' && m.StartTime && m.TargetSize === size),
+      'MODIFICATION_OUTSTANDING',
+    );
+    const observed = m?.StartTime ? Math.floor(m.StartTime.getTime() / 1000) : 0;
+    const previous = wal.modificationTimes ?? [];
+    // Refuse an unexplained modification in a window for which our own issuance ledger is incomplete.
+    requireEvidence(
+      !observed || observed <= now - 86400 || previous.includes(observed),
+      'UNTRACKED_MODIFICATION',
+    );
+    const history = previous.filter((time) => time > now - 86400);
+    checkBudget({ now, size, target, history, ...quota, totalGiB, modifyingGiB });
+    return history;
+  });
+  await w.write('report-growth-limits', () =>
+    emit(w.s, {
+      WalForecastClipped: approved.clipped ? 1 : 0,
+      WalGrowthCapped: approved.capped ? 1 : 0,
+      WalForecastMissing: pressure.trend === 'unknown' ? 1 : 0,
+    }),
+  );
+  const plan: GrowthIntent = {
+    operationId: w.ref.operationId,
+    size,
+    target,
+    startedAt: w.at,
+    mappingGeneration: input.mappingGeneration,
+    phase: 'REQUESTED',
+    originalBytes: latest.total,
+  };
+  const usable = await w.effect<{ start: number }>({
+    id: 'resize-' + wal.volumeId,
+    verb: 'ModifyVolume',
+    parameters: { ...plan, volumeId: wal.volumeId },
+    interval: 30,
+    seconds: Math.max(1, w.deadline - w.at - 90),
+    prepare: async () => {
+      const current = await activeWal(w.db, w.s, input);
+      const g = current.value.growth;
+      if (g && g.phase !== 'COMPLETED') {
+        sameChange(g, plan);
+        return [];
+      }
+      return [put(current, { ...current.value, growth: plan })];
+    },
+    guard: async (now) => {
+      const current = await activeWal(w.db, w.s, input);
+      sameChange(current.value.growth, plan);
+      requireEvidence(
+        now - sampledAt <= 120 &&
+          now - latest.time <= 180 &&
+          diskBinding(current.value).identity === diskBinding(wal).identity &&
+          (await verifyDisk(w.s, wal)) === size,
+        'PRESSURE_STALE',
+      );
+      const prior = await modification(w.s, wal.volumeId);
+      requireEvidence(
+        !prior || prior.ModificationState === 'completed',
+        'MODIFICATION_OUTSTANDING',
+      );
+      return [{ before: current }];
+    },
+    issue: async () => {
+      const result = await compute(w.s).send(
+        new ModifyVolumeCommand({ VolumeId: wal.volumeId, Size: target }),
+        bounded(),
+      );
+      return result.VolumeModification?.StartTime?.toISOString();
+    },
+    observe: async () => {
+      const m = await modification(w.s, wal.volumeId);
+      if (changeState(m, wal.volumeId, size, target, plan.startedAt) === 'waiting' || !m?.StartTime)
+        return { state: 'waiting' };
+      if ((await verifyDisk(w.s, wal)) !== target) return { state: 'waiting' };
+      return { state: 'verified', result: { start: Math.floor(m.StartTime.getTime() / 1000) } };
+    },
+    commit: async ({ start }) => {
+      const current = await activeWal(w.db, w.s, input);
+      sameChange(current.value.growth, plan);
+      return [
+        put(current, {
+          ...current.value,
+          modificationTimes: [...history, start],
+          growth: { ...plan, phase: 'USABLE', changedAt: start },
+        }),
+      ];
+    },
+  });
+  return { ...plan, phase: 'USABLE' as const, changedAt: usable.start };
+}
+
+async function interruptedChange(w: Run, wal: WalRecord, plan: GrowthIntent) {
+  // The first read after a lost response may still show the old volume.
+  // Reserve time for the host step and never renew the original deadline.
+  const limit = Math.min(w.deadline, plan.startedAt + 12 * 3600) - 90;
+  const interval = 30;
+  const polls = Math.ceil((limit - w.at) / interval);
+  for (let i = 0; i < polls; i++) {
+    const when = await w.read(
+      'inspect-interrupted-change',
+      async () => {
+        const m = await modification(w.s, wal.volumeId);
+        if (
+          !m?.StartTime ||
+          changeState(m, wal.volumeId, plan.size, plan.target, plan.startedAt) === 'waiting'
+        )
+          return null;
+        const size = await verifyDisk(w.s, wal);
+        requireEvidence(size === plan.size || size === plan.target, 'MODIFICATION_CONFLICT');
+        return size === plan.target ? Math.floor(m.StartTime.getTime() / 1000) : null;
+      },
+      limit,
+    );
+    if (when !== null) return when;
+    if (w.at + interval >= limit || i + 1 === polls) break;
+    await w.wait(interval, limit);
+  }
+  throw new Blocked('MODIFICATION_UNRESOLVED');
+}
+
+async function extendFilesystem(w: Run, input: Grow, wal: WalRecord, plan: GrowthIntent) {
+  const { target } = plan;
+  w.lease('HOST#' + wal.owner);
+  const volume = await w.lock('WAL#' + wal.volumeId, 'volume-extend');
+  const check = await w.read('verify-post-modification', async () => {
+    const current = (await activeWal(w.db, w.s, input)).value;
+    const g = sameChange(current.growth, plan);
+    requireEvidence(
+      (g.phase === 'USABLE' || g.phase === 'EXTENDED') &&
+        current.uuid &&
+        (await verifyDisk(w.s, current)) === target &&
+        diskBinding(current).identity === diskBinding(wal).identity,
+      'RESIZE_UNVERIFIED',
+    );
+    return { uuid: current.uuid, phase: g.phase };
+  });
+  await verifyHost(w, wal, 'inspect-before-extend');
+  if (check.phase === 'USABLE') {
+    const result = await command(w, wal.owner, 'ingress', 'extend-xfs', {
+      verb: 'grow-wal',
+      expectedRevision: wal.revision,
+      filesystemUuid: check.uuid,
+      volumeId: wal.volumeId,
+      volumeGeneration: volume.generation,
+      targetGiB: target,
+    });
+    const geometryBytes = verifyGeometry(target, plan.originalBytes, result.geometry);
+    await w.change('record-extension', async (now) => {
+      const current = await activeWal(w.db, w.s, input);
+      const g = sameChange(current.value.growth, plan);
+      return [
+        put(current, {
+          ...current.value,
+          growth: { ...g, phase: 'EXTENDED', geometryBytes, changedAt: now },
+        }),
+      ];
+    });
+  }
+  await verifyHost(w, wal, 'inspect-grown-xfs');
+  await w.unlockAll();
+}
+
+async function takeHost(w: Run, wal: WalRecord, tag: string) {
+  try {
+    await w.lock('HOST#' + wal.owner, tag);
+    return true;
+  } catch (error) {
+    if (error instanceof Blocked && ['LEASE_BUSY', 'LOCK_CHANGED'].includes(error.code))
+      return false;
+    throw error;
+  }
+}
+async function witness(w: Run, wal: WalRecord, key: string) {
+  for (let i = 0; i < 120; i++) {
+    const availability = await hostAvailability(w, wal);
+    if (availability.at) return availability.at;
+    if (availability.free && (await takeHost(w, wal, 'verify-host-' + i))) {
+      await w.lock(key, 'verify-volume');
+      const sampledAt = await verifyHost(w, wal, 'inspect-original');
+      await w.unlockAll();
+      return sampledAt;
+    }
+    await w.wait(15);
+  }
+  throw new Blocked('NO_MOUNT_WITNESS');
+}
+async function extendOrDelegate(w: Run, input: Grow, wal: WalRecord, plan: GrowthIntent) {
+  for (let i = 0; i < 120; i++) {
+    const progress = await w.read('extension-progress', async () =>
+      sameChange((await activeWal(w.db, w.s, input)).value.growth, plan),
+    );
+    if (progress.phase === 'EXTENDED') return;
+    requireEvidence(progress.phase === 'USABLE', 'GROWTH_FENCED');
+    const a = await hostAvailability(w, wal);
+    if (a.free && (await takeHost(w, wal, 'host-extend-' + i))) {
+      await extendFilesystem(w, input, wal, plan);
+      return;
+    }
+    // A drain with the host lease may delegate the exact extension on our behalf.
+    await w.wait(15);
+  }
+  throw new Blocked('EXTENSION_DELAYED');
+}
+export async function expand(w: Run) {
+  const input = w.input;
+  if (input.kind === 'extend') {
+    const source = { ...input, kind: 'grow' as const };
+    const { wal, plan } = await w.read('confirm-delegation', async () => {
+      const wal = (await activeWal(w.db, w.s, source)).value;
+      const plan = await verifyDelegation(w, input, wal);
+      return { wal, plan };
+    });
+    await extendFilesystem(w, source, wal, plan);
+    return w.success('XFS_EXTENDED', wal.revision);
+  }
+  requireEvidence(input.kind === 'grow' && w.s.mode === 'ebs' && !w.row.parent, 'WRONG_MODE');
+  const wal = await w.read(
+    'verified-volume',
+    async () => (await activeWal(w.db, w.s, input)).value,
+  );
+  const key = 'WAL#' + wal.volumeId;
+  // Measurement and removal from the maintenance queue are one transaction.
+  // A resumed EC2 optimization poll must not recreate that reservation.
+  if (wal.growth?.phase !== 'EXTENDED' || !wal.growth.measuredAt) await enqueue(w, wal);
+  let plan: GrowthIntent;
+  if (wal.growth && wal.growth.phase !== 'COMPLETED') {
+    // A controller successor may only finish the original exact target. It cannot grow again.
+    plan = wal.growth;
+    if (plan.phase === 'REQUESTED') {
+      await w.lock(key, 'adopt-original');
+      const retained = plan;
+      const when = await interruptedChange(w, wal, retained);
+      await w.change('adopt-positive-readback', async () => {
+        const current = await activeWal(w.db, w.s, input);
+        const growth = sameChange(current.value.growth, retained);
+        return [
+          put(current, {
+            ...current.value,
+            modificationTimes: [...new Set([...(current.value.modificationTimes ?? []), when])],
+            growth: { ...growth, phase: 'USABLE', changedAt: when },
+          }),
+        ];
+      });
+      await w.unlockAll();
+    }
+  } else {
+    const sampledAt = await witness(w, wal, key);
+    await w.lock(key, 'poll-device');
+    const target = await planGrowth(w, input, wal, sampledAt);
+    if (!target) {
+      await w.change('pressure-relieved', () => dequeue(w, wal));
+      return w.success('PRESSURE_CLEARED', wal.revision, true);
+    }
+    plan = target;
+    await w.unlockAll();
+  }
+  await extendOrDelegate(w, input, wal, plan);
+  const changed = await w.read('read-confirmed-growth', async () =>
+    sameChange((await activeWal(w.db, w.s, input)).value.growth, plan),
+  );
+  requireEvidence(
+    changed.phase === 'EXTENDED' && changed.changedAt && changed.geometryBytes,
+    'NO_XFS_EVIDENCE',
+  );
+  // Hold no host or volume lease while waiting for CloudWatch or the
+  // potentially hours-long optimization. The immutable growth intent blocks
+  // further modifications. Transfer control back to shutdown after XFS proof.
+  let measuredAt = changed.measuredAt ?? 0;
+  for (let i = 0; i < 1440; i++) {
+    const state = await w.read('final-capacity', async (now) => {
+      const m = await modification(w.s, wal.volumeId);
+      const status = changeState(m, wal.volumeId, plan.size, plan.target, plan.startedAt);
+      if (status === 'waiting') return null;
+      if (measuredAt) return { status, at: measuredAt };
+      const current = (await activeWal(w.db, w.s, input)).value;
+      sameChange(current.growth, plan);
+      requireEvidence(
+        (await verifyDisk(w.s, current)) === plan.target &&
+          diskBinding(current).identity === diskBinding(wal).identity,
+        'MODIFICATION_CONFLICT',
+      );
+      const pressure = await diskPressure(w.s, current, now);
+      const p = pressure.latest;
+      if (p.time <= changed.changedAt!) return null;
+      requireEvidence(
+        p.free > 0 &&
+          p.total > plan.originalBytes &&
+          p.total >= changed.geometryBytes! * 0.95 &&
+          p.total <= plan.target * GiB,
+        'EXTENSION_METRICS',
+      );
+      return { status, at: p.time };
+    });
+    if (state && (!measuredAt || state.status === 'completed')) {
+      const complete = state.status === 'completed';
+      await w.change(complete ? 'close-growth' : 'confirm-measurement', async (now) => {
+        const current = await required<WalRecord>(w.db, deployment(w.s.id, key));
+        // Shutdown may have unmounted a measured filesystem while EC2 was still
+        // optimizing. Bind completion to the original mapping even in that case.
+        requireEvidence(
+          current.value.mappingGeneration === plan.mappingGeneration &&
+            current.value.volumeId === wal.volumeId &&
+            current.value.owner === wal.owner,
+          'GROWTH_MAPPING',
+        );
+        const g = sameChange(current.value.growth, plan);
+        if (g.phase === 'COMPLETED') return [];
+        requireEvidence(
+          g.phase === 'EXTENDED' && (!g.measuredAt || g.measuredAt === state.at),
+          'GROWTH_FENCED',
+        );
+        if (!measuredAt)
+          requireEvidence(
+            diskBinding(current.value).identity === diskBinding(wal).identity,
+            'DISK_CHANGED',
+          );
+        return [
+          ...(measuredAt ? [] : await dequeue(w, current.value)),
+          put(current, {
+            ...current.value,
+            attachedAt: g.changedAt,
+            growth: {
+              ...g,
+              measuredAt: state.at,
+              ...(complete ? { phase: 'COMPLETED', completedAt: now } : {}),
+            },
+          }),
+        ];
+      });
+      if (complete) return w.success('FILESYSTEM_VERIFIED', wal.revision);
+      measuredAt = state.at;
+    }
+    await w.wait(30);
+  }
+  throw new Blocked('MODIFICATION_DEADLINE');
+}
+export const handler = durable('expandWalVolume', expand);

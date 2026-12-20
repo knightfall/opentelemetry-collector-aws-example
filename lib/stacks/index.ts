@@ -1,3 +1,4 @@
+import { monitoringResources } from './monitoring.js';
 import { collectorResources } from './collector.js';
 import { permissionsResources } from './permissions.js';
 import { storageResources } from './storage.js';
@@ -61,6 +62,7 @@ export function createCollectorStacks(
   const network = networkingResources(networking, props);
   const store = storageResources(storage, props, network);
   const access = permissionsResources(permissions, props, store);
-  collectorResources(collector, props, { network, store, access });
+  const fleets = collectorResources(collector, props, { network, store, access });
+  monitoringResources(monitoring, props, network, fleets, outputs.dashboardName);
   return { networking, storage, permissions, collector, monitoring, automation, outputs };
 }

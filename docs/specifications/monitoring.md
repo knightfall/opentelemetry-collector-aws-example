@@ -24,6 +24,12 @@ Record boot ID, systemd invocation, process start, revision, enabled components,
 
 Scrape the local forwarder's `127.0.0.1:8889/metrics` from the host agent. Require per-route request outcomes, active requests, latency, authentication and TLS failures, malformed replies and OTLP partial rejection counts by signal. Derive retries only from explicit evidence. Report first-event behavior and expected series for inactive routes. The ingress `otel-readiness` service publishes expiry for the certificate actually served on each listener. Check the presented chain, earliest relevant expiry and hostname using a private synthetic probe. Alert when time remaining crosses 30 days or 7 days, or an expected measurement disappears.
 
+### Scale out from measured fleet signals
+
+Only serving groups have a scale-out policy. A three-minute alarm adds one host up to the group's configured maximum with 300 seconds of warmup. EBS ingress uses the maximum `CapacityPressure` across its hosts. A host reports pressure when verified local space runs out or an observed exporter queue reaches 85% of its byte limit. Recover the original backlog on its writer or through controlled replay. Additional hosts can accept new connections but cannot clear another writer's queue.
+
+MSK uses [detailed EC2 metrics by Auto Scaling group](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/GetMetricAutoScalingGroup.html). Each group needs three consecutive one-minute averages at or above 70% `CPUUtilization`. Ingress and egress scale independently. The example threshold requires load qualification. A blocked sink can have low CPU and growing lag. Alert on stalled partitions and remaining retention independently, and size egress against the number of usable partitions. Never scale in or authorize a release from these alarms. Missing capacity samples cannot add hosts.
+
 ### Sender accounting
 
 T28 supplies a host observer for both MSK roles and WAL replay. Require synchronous sender instrumentation in the qualified release. The example YAML supplies none. Block automatic delivery if coverage of every send and retry cannot be proven on the deployed binary.
@@ -46,6 +52,8 @@ Monitoring owns alarm definitions, action destinations and the dashboard. Automa
 3. On remap revoke the old binding for mutations immediately, increment its generation, require fresh samples on the new mapping and reset the trend. Reject stale events even if the device path is reused. Keep unresolved old mappings visible until ownership and handoff reconcile. Remove obsolete **alarm instances** only after verified retirement or replacement. Preserve the history, retained-data and cost controls independently. Alert on discovery failure, drift, exhausted alarm quotas or any eligible WAL left without coverage.
 
 For `disk_used_percent` use 60-second periods, thresholds of at least 60%, 70% and 85%, and respectively three of three, three of three and one of one periods. Missing points cannot satisfy pressure thresholds. Independently check timestamp continuity for each required metric every minute. Three missing samples trigger the observability alarm. Alarm state alone cannot authorise a write. Re-read and validate consecutive timestamps, dimensions and the actual volume under the lease.
+
+During the first 120 seconds of a `REQUESTED` resize, `DescribeVolumesModifications` may show no record or the preceding completed change to the original size. Keep polling. Neither response authorizes a duplicate request. Set `WalGrowthStalled` on the next sweep at or beyond 120 seconds without a current record. An explicit failure, conflicting current target, changed attachment generation, or lost proof after a usable result requires immediate attention. The original 12-hour workflow deadline still applies. See the [restart cases](../../tests/durable/growth.test.ts) and [monitoring checks](../../tests/monitoring/wal.test.ts).
 
 ### Direct Kafka observations
 
