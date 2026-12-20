@@ -88,11 +88,15 @@ For example, `-c otlpUrlEnabled=false -c otlpHeadersEnabled=true -c strategy=ssm
 
 Only a separately authorized initial deployment uses the [bootstrap operation](../automation/protocol.md#bootstrap-only). It is never a release-time override for an existing deployment. Return the registration alias ARN to authorized publishers.
 
-The planned public outputs are internal ingest DNS, ports, required TLS trust information, active revision parameter name, dashboard URL, dispatcher alias and deployment identifier. Restrict worker aliases to internal automation identities and authorized operational inspection. Restrict operational resource references to operators. Never return secret values or signed URLs.
+The [CDK return value](../../lib/types.ts) includes internal ingest DNS, ports, a trust bundle reference, the active revision parameter name, dashboard name and URL, registration and deployment aliases, workflow aliases and the deployment identifier. [Reserved names](../../lib/stacks/outputs.ts) do not publish CloudFormation outputs. Restrict worker aliases to internal automation identities and authorized operational inspection. Restrict operational resource references to operators. Never return secret values or signed URLs.
 
 ## Compatibility and migration
 
 The renderer must produce role-specific configurations. Validate each combination with the pinned binary before publication. Treat changes to storage identity, endpoint identity, secret access scope, OS, binary, network or fleet topology as incompatible with an in-place configuration update. Validate replay compatibility using a copy of a known queue before a binary upgrade. Keep the last compatible runtime available to recovery hosts.
+
+The example supports at most 256 partitions per signal. Set `egress.max` no higher than 128 or the partition count, whichever is smaller. These are limits of the observer and its validation contract. Only the Kafka observer can return a group snapshot up to 512 KiB, which accommodates maximum-length member IDs and 64-bit offsets. Other control responses remain limited to 96,000 bytes.
+
+Each provisioned MSK destination has three consumer groups, including when that destination is switched off. Fix their role-to-destination mapping when installing the inventory. Both deployment paths may change eligibility for an existing group. Adding a group, removing a group or changing its backend identity requires a separate deployment and a reviewed cutover. A new consumer cannot join safely without seeded offsets, grants and lag monitoring. Neither a refresh nor a new inventory digest authorizes that migration.
 
 For a durability migration, create a separate deployment and verify synthetic ingestion. Record source and destination cutover cohorts, move retry-capable clients in batches, then stop new admissions on the old fleet. Keep the old fleet and storage readable until eligible data is accounted for, including parked work. On reversal, route new traffic to the healthy prior deployment, then reconcile data already accepted by the new one. Do not repurpose an EBS queue as a Kafka offset or assume automatic cross-backend replay.
 

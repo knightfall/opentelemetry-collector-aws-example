@@ -8,6 +8,7 @@ import {
   resolveConfig,
 } from '../../lib/index.js';
 import { examplePlan } from '../../bin/fixtures.js';
+import { stageArguments } from '../../tools/stage-release.js';
 
 const source = readFileSync('examples/ebs.yaml', 'utf8');
 const app = (context: Record<string, unknown> = {}) => new App({ autoSynth: false, context });
@@ -94,4 +95,66 @@ it('preserves a previously disabled B, validates the active predecessor and appl
       expectedRevision: 'r0041',
     }),
   ).toThrow(/incompatible/);
+});
+it('parses explicit publisher switches and excludes duplicate or unrelated controls', () => {
+  const cmd = ['INPUT', '--local', 'OUTPUT'];
+  expect(
+    stageArguments([
+      ...cmd,
+      '--otlp-url-enabled=false',
+      '--otlpHeadersEnabled',
+      'true',
+      '--strategy',
+      'ssm',
+    ]),
+  ).toEqual({ folder: 'INPUT', mode: '--local', target: 'OUTPUT', flags: desired });
+  for (const bad of [
+    ['--otlp-url-enabled=false', '--otlpUrlEnabled=false'],
+    ['--strategy=ssm', '--strategy=instance-refresh'],
+    ['--strategy=bootstrap'],
+    ['--otlp-url-enabled=TRUE'],
+    ['--otlpHeadersEnabled', '0'],
+    ['--otlp-headers-enabled'],
+    ['--otlp-url-enabled='],
+    ['--otlp-url-enabled=true=foo'],
+    ['--otlp-headers-enabled= false'],
+    ['--endpoint=do-not-print'],
+    ['--publish', 'EXTRA'],
+  ]) {
+    const attempt = () => stageArguments([...cmd, ...bad]);
+    expect(attempt).toThrow();
+    expect(attempt).not.toThrow(/do-not-print/);
+  }
+  for (const bad of [
+    ['INPUT', '--local', '--strategy=ssm'],
+    ['INPUT', '--preview', 'OUTPUT'],
+    ['INPUT', '--publish'],
+    ['--unknown', '--publish', 'BUCKET'],
+  ])
+    expect(() => stageArguments(bad)).toThrow();
+});
+
+it.each([
+  ['true', 'true'],
+  ['true', 'false'],
+  ['false', 'true'],
+  ['false', 'false'],
+] as const)('matches CDK selections A=%s and B=%s to direct publisher arguments', (a, b) => {
+  const direct = stageArguments([
+    'folder',
+    '--publish',
+    'bucket',
+    '--otlp-url-enabled',
+    a,
+    '--otlp-headers-enabled=' + b,
+    '--strategy=instance-refresh',
+  ]);
+  const fromCdk = resolveCdkConfig(app({ otlpUrlEnabled: a, otlpHeadersEnabled: b }), source);
+  const fromPublisher = resolveConfig(source, { flags: direct.flags });
+  expect(fromPublisher).toEqual(fromCdk);
+  expect(releasePreview(fromCdk).eligible).toEqual({
+    main: true,
+    a: a === 'true',
+    b: b === 'true',
+  });
 });

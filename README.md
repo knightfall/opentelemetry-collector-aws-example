@@ -27,7 +27,7 @@ npm run cdk:nag
 AWS_EC2_METADATA_DISABLED=true npm run synth:matrix
 ```
 
-The first command that synthesizes the app uses EBS. Networking and Storage now contain resources. Permissions, Collector, Monitoring and Automation remain empty boundaries. Each run writes six templates to `cdk.out/`. The example acknowledges only the empty-template warning (`CloudFormation-Validate::F0001`) on stacks with no resources. Do not deploy these templates. The returned names and ARNs describe planned resources. They do not point to running services.
+The first command that synthesizes the app uses EBS. Networking, Storage and Permissions now contain resources. Collector, Monitoring and Automation remain empty boundaries. Each run writes six templates to `cdk.out/`. The example acknowledges only the empty-template warning (`CloudFormation-Validate::F0001`) on stacks with no resources. Do not deploy these templates. The returned names and ARNs describe planned resources. They do not point to running services.
 
 Run `bash docker/offline.sh` to exercise the offline suites, CDK Nag and the four synthesis profiles in a container with networking disabled. See the [AWS Emulator and MiniStack setup](docs/implementation/emulators.md) for separate loopback-only API checks.
 
@@ -41,6 +41,8 @@ Use [CDK context](docs/implementation/switches.md) to preview an SSM change on t
 AWS_EC2_METADATA_DISABLED=true npm run synth -- -c network=import -c durability=msk \
   -c otlpUrlEnabled=false -c otlpHeadersEnabled=true -c strategy=ssm
 ```
+
+Use the [release handoff](docs/implementation/delivery.md) for local packaging, readback, independent approval and registration. The control-plane handlers still need their deployment stack.
 
 ## Technical examples
 
