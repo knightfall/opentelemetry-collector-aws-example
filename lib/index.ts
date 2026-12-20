@@ -22,10 +22,11 @@ export {
 } from './configuration/resolve.js';
 export { calculateCapacity, type CapacityEvidence } from './configuration/capacity.js';
 export { projectEnvironment, type DeploymentInventory } from './configuration/project.js';
+export { validateTopicReadback, type TopicReadback } from './constructs/msk.js';
+export { verifyFleetChange, type FleetInventory } from './constructs/fleet.js';
 export {
   readReleaseContext,
   resolveCdkConfig,
   releasePreview,
   type ReleaseOverrides,
 } from './configuration/context.js';
-export { validateTopicReadback, type TopicReadback } from './constructs/msk.js';

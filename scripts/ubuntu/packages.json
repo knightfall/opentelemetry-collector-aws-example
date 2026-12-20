@@ -1,0 +1,25 @@
+{
+  "node": {
+    "version": "24.22.3",
+    "sha256": "a7ec1b37e6ff9d187e4198c5b6df9a4eb1c74dd31804fb3bac55cc4ceca1ac01"
+  },
+  "agent": {
+    "version": "1.300075.0b2061-1",
+    "sha256": "7b22430a255ebdeae68398f83b1e36d10194c5dc8824526c0d4f26ce3b6ea696",
+    "fingerprint": "937616F3450B7D806CBD9725D58167303B789C72"
+  },
+  "imagePackages": {
+    "ca-certificates": "20261130ubuntu0.24.04.1",
+    "curl": "8.5.0-2ubuntu10.16",
+    "nftables": "1.0.9-1ubuntu0.2",
+    "util-linux": "2.39.3-9ubuntu6.7",
+    "xfsprogs": "6.6.0-1ubuntu2.1"
+  },
+  "snapshot": {
+    "suite": "noble",
+    "indexSha256": "2a6a199e1031a5c279cb346646d594993f35b1c03dd4a82aaa0323980dd92451",
+    "debs": {
+      "nvme-cli_2.8-1build2_amd64.deb": "c72508ea37764cacd14f3194ac656479106ebb665d6e373ff33eb9862c587d45"
+    }
+  }
+}

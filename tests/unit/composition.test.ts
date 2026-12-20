@@ -24,7 +24,7 @@ function synthesize(props: Environment) {
     expect(Object.values(stacks)).toContain(stack);
     const artifact = assembly.getStackByName('Example' + name);
     expect(Object.keys(artifact.template.Resources ?? {}).length > 0).toBe(
-      ['Networking', 'Storage', 'Permissions'].includes(name),
+      ['Networking', 'Storage', 'Permissions', 'Collector'].includes(name),
     );
     expect(
       artifact.dependencies

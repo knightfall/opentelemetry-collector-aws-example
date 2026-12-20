@@ -1,0 +1,14 @@
+GRANT SHOW COLUMNS, INSERT ON `otel`.`otel_traces` TO otel_writer;
+GRANT SHOW COLUMNS, INSERT ON `otel`.`otel_logs` TO otel_writer;
+GRANT SHOW COLUMNS, INSERT ON `otel`.`otel_metrics_gauge` TO otel_writer;
+GRANT SHOW COLUMNS, INSERT ON `otel`.`otel_metrics_sum` TO otel_writer;
+GRANT SHOW COLUMNS, INSERT ON `otel`.`otel_metrics_histogram` TO otel_writer;
+GRANT SHOW COLUMNS, INSERT ON `otel`.`otel_metrics_exponential_histogram` TO otel_writer;
+GRANT SHOW COLUMNS, INSERT ON `otel`.`otel_metrics_summary` TO otel_writer;
+GRANT SELECT ON `otel`.`otel_marker_traces` TO otel_verifier;
+GRANT SELECT ON `otel`.`otel_marker_logs` TO otel_verifier;
+GRANT SELECT ON `otel`.`otel_marker_gauge` TO otel_verifier;
+GRANT SELECT ON `otel`.`otel_marker_sum` TO otel_verifier;
+GRANT SELECT ON `otel`.`otel_marker_histogram` TO otel_verifier;
+GRANT SELECT ON `otel`.`otel_marker_exponential_histogram` TO otel_verifier;
+GRANT SELECT ON `otel`.`otel_marker_summary` TO otel_verifier;

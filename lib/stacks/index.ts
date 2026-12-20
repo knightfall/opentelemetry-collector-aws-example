@@ -1,3 +1,4 @@
+import { collectorResources } from './collector.js';
 import { permissionsResources } from './permissions.js';
 import { storageResources } from './storage.js';
 import { Stack, Tags } from 'aws-cdk-lib';
@@ -59,6 +60,7 @@ export function createCollectorStacks(
 
   const network = networkingResources(networking, props);
   const store = storageResources(storage, props, network);
-  permissionsResources(permissions, props, store);
+  const access = permissionsResources(permissions, props, store);
+  collectorResources(collector, props, { network, store, access });
   return { networking, storage, permissions, collector, monitoring, automation, outputs };
 }

@@ -27,7 +27,7 @@ npm run cdk:nag
 AWS_EC2_METADATA_DISABLED=true npm run synth:matrix
 ```
 
-The first command that synthesizes the app uses EBS. Networking, Storage and Permissions now contain resources. Collector, Monitoring and Automation remain empty boundaries. Each run writes six templates to `cdk.out/`. The example acknowledges only the empty-template warning (`CloudFormation-Validate::F0001`) on stacks with no resources. Do not deploy these templates. The returned names and ARNs describe planned resources. They do not point to running services.
+The first command that synthesizes the app uses EBS. Networking, Storage, Permissions and Collector now contain resources. Monitoring and Automation remain empty boundaries. Each run writes six templates to `cdk.out/`. The example acknowledges only the empty-template warning (`CloudFormation-Validate::F0001`) on stacks with no resources. Do not deploy these templates. The returned names and ARNs describe planned resources. They do not point to running services.
 
 Run `bash docker/offline.sh` to exercise the offline suites, CDK Nag and the four synthesis profiles in a container with networking disabled. See the [AWS Emulator and MiniStack setup](docs/implementation/emulators.md) for separate loopback-only API checks.
 
@@ -43,6 +43,10 @@ AWS_EC2_METADATA_DISABLED=true npm run synth -- -c network=import -c durability=
 ```
 
 Use the [release handoff](docs/implementation/delivery.md) for local packaging, readback, independent approval and registration. The control-plane handlers still need their deployment stack.
+
+## Verify the Ubuntu runtime
+
+Follow the [host build and VM handoff](docs/implementation/host.md) to verify the pinned Contrib artifact and build the Ubuntu 24.04 package. Set `OTELCOL_BINARY` to the verified executable and run `npm run test:collector` to check all 16 configurations. The stock Ubuntu image does not meet the port-isolation requirement. Read the [port reservation evidence](docs/implementation/host.md#ubuntu-port-reservation) before planning a guest test.
 
 ## Technical examples
 
