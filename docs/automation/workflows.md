@@ -2,7 +2,7 @@
 
 See the [controller protocol](protocol.md) for request fields, the DynamoDB layout, command contracts and lost-response examples.
 
-T42–T48 define the orchestration layer. T19, T23–T27 and T30 supply the host, release and storage operations. This is a design and acceptance contract. Implementation status belongs in the task ledger.
+T42–T48 define the orchestration layer. T19, T23–T27 and T30 supply the host, release and storage operations. The [implementation record](../implementation/status.md) links the acceptance tests and remaining release holds. To follow an event through the deployed interfaces, start with the [worked traces](../implementation/reconciliation.md#trace-the-local-scenarios).
 
 Use **AWS Lambda durable functions** for orchestration, authored in TypeScript on Node.js 24. The Automation stack owns the functions, versioned aliases, event routing, schedules and failure queues. No Step Functions state machines are required. See [stack ownership](../architecture/stacks.md), [rollout gates](../deployment/rollouts.md), [durability](../specifications/durability.md) and [operator recovery](../runbooks/operations.md).
 
@@ -32,6 +32,22 @@ Only an authorised [first deployment](../architecture/cdk-contract.md#first-depl
 - Schedule reconciliation every minute. Bound discovery and use pagination. Inspect pending releases, lifecycle wait states, unexpected Standby or retained instances, lost SSM responses, missing metrics, tagged detached WALs, pending modifications, expired leases and recent failed executions. Resume inspection or start fenced recovery from observed state. Never start a second mutation merely because the first notification was lost.
 
 Follow the [Lambda durable function deployment guidance](https://docs.aws.amazon.com/lambda/latest/dg/durable-getting-started-iac.html), [qualified invocation model](https://docs.aws.amazon.com/lambda/latest/dg/durable-invoking.html) and [execution permissions](https://docs.aws.amazon.com/lambda/latest/dg/durable-security.html).
+
+### Match the packaged handlers to a deployment
+
+Run `npm run bundle` before synthesis. The [build](../../tools/bundle.ts) loads all 18 entry points and packages [the locked SDKs](../../package-lock.json), including durable execution SDK 3.3.0. [CDK selects the handlers](../../lib/constructs/functions.ts) for each backend. EBS has 15 functions and MSK has 14. The [CDK construct](../../lib/constructs/durable.ts) sets the `live` alias and retains published versions. The six durable entry points use a 120-second invocation and 30-day history retention. The ordinary release registration function has a separate 300-second invocation.
+
+| Workflow | Execution limit | Available on |
+| --- | ---: | --- |
+| `deployConfiguration` | 72 h | Both modes |
+| `refreshCollectors` and `updateCollectors` | 24 h each | Both modes |
+| `drainCollector` | 1 h | Both modes |
+| `expandWalVolume` | 12 h | EBS |
+| `recoverWalVolume` | 24 h | EBS |
+
+The execution limit includes durable waits. The [operation deadline](protocol.md#deadlines-and-retries) can expire earlier. A delivery retry must keep the original operation identity, deadline and mutation evidence. Inspect the qualified ARN and stored execution before any manual action. Check regional runtime, durable concurrency, invocation, history and retention limits with the account owner before commissioning.
+
+The [failure routes](../../lib/constructs/failure-routes.ts) give one-minute schedules two retries within 60 seconds and EventBridge rule targets two retries within 120 seconds. Lambda asynchronous events have a 300-second age limit. The configuration requests zero asynchronous retries for the durable entry points and two for the hook, reconciler and retention watchdog. Keep delivery, execution and restricted hook failures separate. After a missing event, [inspect the control ledger and queue disposition](../implementation/reconciliation.md#inspect-a-failed-delivery) before any new request.
 
 ## Replay, leases and conflicting work
 

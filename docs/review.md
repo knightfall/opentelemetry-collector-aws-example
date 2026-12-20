@@ -1,4 +1,14 @@
-# Blueprint v3.2 review register
+# Review register
+
+## Implementation review for v3.3
+
+Two independent Astra reviews examined the implementation against the approved blueprint. The follow-up checks covered MSK scaling and group inventory, rollback while a group is rejoining, start-time credential revocation, host network identity, sender continuity, fleet-wide journal demand and duplicate response fields. The implementation and the [regression evidence](implementation/status.md) carry those changes. Key review cases include [provisioned group bindings](../tests/automation/inventory.test.ts), [the largest observer reply](../tests/automation/execution.test.ts), [rollback](../tests/durable/offsets.test.ts) and [host access at startup](../tests/unit/host-credentials.test.ts).
+
+The final WAL review covered an extension delegated past its owner's deadline, a changed attachment at the final write and a premature alert during EC2 propagation. The [growth](../tests/durable/growth.test.ts), [drain](../tests/durable/drain.test.ts) and [pressure](../tests/monitoring/wal.test.ts) regressions cover the corrections in [PR #58](https://github.com/knightfall/opentelemetry-collector-aws-example/pull/58). The reviewer rechecked all three fixes.
+
+This review covers source and local fixtures. [Production qualification](release/well-architected.md) remains on hold. In particular, the example pin cannot demonstrate the required persistent dispatch or Kafka delivery protections. Review results for the approved specification follow.
+
+## Blueprint v3.2
 
 Two independent reviews of [v3.1](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/720359f3be0c2b32d857013baad4a75ccba70bb8) covered all 81 files. Antigravity Gemini Neon XHigh and GPT-6.3 Astra at xhigh both recommended changes before implementation. The table preserves the Neon finding numbers. The last rows cover additional Astra findings. Each row describes the disposition in the specification and the evidence still required from implementation.
 

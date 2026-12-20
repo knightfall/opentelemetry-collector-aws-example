@@ -51,4 +51,4 @@ An unresolved attempt requires independent outcome evidence bound to the fenced 
 
 ## Qualification boundary
 
-Local broker replication and synthetic credentials cannot establish [managed MSK recovery](../testing/scenarios.md#v21-live-msk-recovery). Leave V10 and V21 open pending a qualified receiver, enforced callbacks and journal, controlled correction and approved resumption, time-based offset expiry, concentrated load under real throttling, admission pressure, full drain and independent live evidence. Preserve the approved specification and follow the [qualification gates](../tasks/T38.md) before any live work.
+Local broker replication and synthetic credentials cannot establish [managed MSK recovery](../testing/scenarios.md#v21-live-msk-recovery). Leave V10 and V21 open pending a qualified receiver, enforced callbacks and journal, controlled correction and approved resumption, time-based offset expiry, concentrated load under real throttling, admission pressure, full drain and independent live evidence. Preserve the approved specification and follow the [qualification gates](qualification.md) before any live work.

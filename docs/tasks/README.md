@@ -2,6 +2,8 @@
 
 **48 GitHub issues across 22 waves.** [PR #1](https://github.com/knightfall/opentelemetry-collector-aws-example/pull/1) established [e04a6f9](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6) as the approved specification. T identifiers are stable and independent of GitHub numbering. The [index](#issue-index) links each task and its prerequisites to GitHub.
 
+See the [implementation record](../implementation/status.md) for merged changes, evidence and remaining release gates. The checklists below are reusable acceptance criteria. Each linked GitHub issue records its current state and evidence.
+
 ## One task at a time
 
 Open a task ID from the index. Each short file is an assignment with a targeted reading link, inputs, outputs, intended files, ordered steps, a specific check and linked acceptance cases. Paths and commands become available as their owning tasks land. Check the linked issue for current evidence.

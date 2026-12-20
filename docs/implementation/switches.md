@@ -7,6 +7,7 @@
 Run from the repository root with Node 24 and the locked dependencies installed.
 
 ```sh
+npm run bundle
 npm run synth -- -c durability=msk -c network=import \
   -c otlpUrlEnabled=false -c otlpHeadersEnabled=true -c strategy=ssm
 ```

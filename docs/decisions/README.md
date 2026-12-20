@@ -64,7 +64,7 @@ The [selected SDK](https://docs.aws.amazon.com/lambda/latest/dg/durable-step-fun
 
 For an upgrade or rollback, select the compatible binary, authorized destination and approved credential version before starting. Preserve historical keys, IDs and offsets. Keep an unresolved source quarantined until its disposition is authorized. Include additional capacity, recovery time, KMS and retained snapshot costs. Follow the [recovery runbook](../runbooks/operations.md#recover-a-retained-queue) and require V08, V16 and V20. The change applies to every trigger, including automatic restarts, fast updates and previously disabled routes.
 
-The [recovery contract](../specifications/durability.md#recovery-ownership) compares each queue's item identities and counts against independent evidence. It requires a live coverage receipt before parking work and a subsequent closed interval after stopping the writer. The [sizing calculation](../sizing/capacity.md#ebs-evidence-journal) includes the local outbox, root disk and synchronous stream limits. Model both the busiest host and the whole fleet when exercising the workload.
+The [implementation](../implementation/recovery.md) compares each queue's item identities and counts against independent evidence. It requires a live coverage receipt before parking work and a subsequent closed interval after stopping the writer. The [sizing calculation](../sizing/capacity.md#ebs-evidence-journal) includes the local outbox, root disk and synchronous stream limits. Model both the busiest host and the whole fleet when exercising the workload.
 
 ## ADR-12
 
