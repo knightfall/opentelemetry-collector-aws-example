@@ -316,6 +316,35 @@ export async function proveDelivery(w: Run, routes: readonly Destination[]) {
     requireEvidence(ready, 'PROGRESS_UNVERIFIED');
   }
 }
+
+// An abandoned first enable can roll back before any assignment was granted.
+// Such a partition may keep its original seed but cannot certify a final commit.
+function unusedSeed(r: GroupRow) {
+  return (
+    !!r.createdBy &&
+    r.established &&
+    r.lastSealedEpoch === 0 &&
+    !r.hadOwner &&
+    !r.closure &&
+    r.logStartOffset === r.expectedNextOffset &&
+    r.memberId === undefined &&
+    r.ownerInstanceId === undefined &&
+    r.ownerStartId === undefined &&
+    r.ownerEpoch === undefined &&
+    r.ownerVerifiedAt === undefined
+  );
+}
+
+function sealDigest(rows: GroupRow[], allowUnused: boolean) {
+  requireEvidence(
+    rows.every((r) => priorSeal(r) || (allowUnused && unusedSeed(r))),
+    'POSITION_NOT_SEALED',
+  );
+  return hash(
+    canonical(rows.map((r) => [r.topicId, r.partition, r.expectedNextOffset, r.lastSealedEpoch])),
+  );
+}
+
 export async function reconcilePositions(
   w: Run,
   inventory: Installed,
@@ -337,6 +366,8 @@ export async function reconcilePositions(
   for (const c of groups) {
     const closing = closed.includes(c.route);
     const freezing = !policy.allowed.includes(c.route) && !withdrawing.includes(c.route);
+    const allowUnused = !policy.ingress.includes(c.route);
+    let closure: { at: number; digest: string } | undefined;
     if (closing && freezing) {
       const a = await w.read('closing-position', async (now) => {
         const sample = await probe(w, c.group, now);
@@ -344,31 +375,28 @@ export async function reconcilePositions(
           sample.state === 'Empty' && !sample.members.length,
           'CLOSING_MEMBER_REMAINS',
         );
-        validateOffsets(
+        const validated = validateOffsets(
           sample,
           (await rowsFor(w, c.group)).map((r) => r.value),
           Math.max(now, clock()),
         );
-        return {
-          at: sample.observedAt,
-          positions: sample.partitions.map((p) => p.committedNextOffset),
-        };
+        return { at: sample.observedAt, digest: sealDigest(validated, allowUnused) };
       });
       await w.wait(10);
-      await w.read('verify-frozen-position', async (now) => {
+      closure = await w.read('verify-frozen-position', async (now) => {
         const b = await probe(w, c.group, now);
-        requireEvidence(
-          b.state === 'Empty' &&
-            b.observedAt - a.at >= 10 &&
-            canonical(a.positions) === canonical(b.partitions.map((p) => p.committedNextOffset)),
-          'CLOSING_COMMIT_CHANGED',
-        );
-        validateOffsets(
+        const validated = validateOffsets(
           b,
           (await rowsFor(w, c.group)).map((r) => r.value),
           Math.max(now, clock()),
         );
-        return true;
+        requireEvidence(
+          b.state === 'Empty' &&
+            b.observedAt - a.at >= 10 &&
+            a.digest === sealDigest(validated, allowUnused),
+          'CLOSING_COMMIT_CHANGED',
+        );
+        return { at: b.observedAt, digest: a.digest };
       });
     }
     const summary = await w.read('check-group-bounds', async (now) => {
@@ -446,6 +474,20 @@ export async function reconcilePositions(
           rows.map((r) => r.value),
           Math.max(now, clock()),
         );
+        // Carry the first certified close across the subsequent ingress switch.
+        // Only the exact lag row present at that close can predate a last commit.
+        if (closure)
+          requireEvidence(
+            sample.state === 'Empty' &&
+              sample.observedAt >= closure.at &&
+              sealDigest(current, allowUnused) === closure.digest,
+            'CLOSING_COMMIT_CHANGED',
+          );
+        const lag =
+          closure && policy.phase === 'CLOSING'
+            ? await w.db.get(deployment(w.s.id, 'BROKER_LAG#' + c.group))
+            : undefined;
+        if (lag) changes.push(check(lag));
         for (const row of rows.filter(
           (r) => r.value.partition >= start && r.value.partition < start + 48,
         )) {
@@ -461,6 +503,22 @@ export async function reconcilePositions(
             );
           }
           const next = { ...r, routeGeneration: policy.routeGeneration, frozen: freezing };
+          if (closure && lag && !r.frozen) {
+            requireEvidence(
+              r.routeGeneration === policy.routeGeneration &&
+                r.lastSealedEpoch !== undefined &&
+                (priorSeal(r) || (allowUnused && unusedSeed(r))),
+              'OFFSET_UNCERTAIN',
+            );
+            if (r.lastSealedEpoch > 0)
+              next.closure = {
+                routeGeneration: policy.routeGeneration,
+                epoch: r.lastSealedEpoch,
+                offset: r.expectedNextOffset,
+                at: closure.at,
+                lagStamp: lag.stamp,
+              };
+          }
           if (restoring) {
             requireEvidence(r.lastSealedEpoch !== undefined, 'OFFSET_UNCERTAIN');
             next.joiningEpoch = r.lastSealedEpoch;
@@ -472,6 +530,7 @@ export async function reconcilePositions(
             // The original seal can cover only the first wait for an owner.
             requireEvidence(r.lastSealedEpoch !== undefined, 'OFFSET_UNCERTAIN');
             next.joiningEpoch = r.lastSealedEpoch;
+            next.joiningOffset = r.expectedNextOffset;
           }
           changes.push(put(row, next));
         }

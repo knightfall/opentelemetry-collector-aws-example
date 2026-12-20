@@ -112,6 +112,13 @@ function automationLedger(grants: Grants, store: Storage, handler: Handler) {
     const keys = ['DISPOSITION#' + id + '#*'];
     grants.ledger(store.msk.dispositions.attrArn, keys, ['GetItem']);
     grants.ledger(store.msk.dispositions.attrArn, keys, ['PutItem', 'ConditionCheckItem'], true);
+    if (handler === 'reconciler')
+      grants.ledger(
+        store.msk.dispositions.attrArn,
+        ['DISPOSITION#' + id + '#' + '?'.repeat(64)],
+        ['UpdateItem'],
+        true,
+      );
   }
 }
 
