@@ -162,6 +162,8 @@ export async function replayAuthority(
       check(approved, now + 60),
       check(policy),
       check(routes),
+      // Release registration is put-if-absent. Unstamped releases have an
+      // existence check here. ROUTES is the mutable, versioned revocation gate.
       check(release),
       check(installed),
     ],

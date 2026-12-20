@@ -1335,12 +1335,12 @@ it.each(['claimed', 'routes revoked', 'PREPARED', 'before issue transaction', 'I
     const release = await t.db.get<Release>(releaseKey(example.id, t.proof.authorizationRevision));
     const revoke = () =>
       t.db.seed(release.key, { ...release.value, approvalExpiresAt: t.now() + 30 });
+    const withdrawRoute = async () => {
+      const routes = await t.db.get<Routes>(deployment(example.id, 'ROUTES'));
+      await t.db.seed(routes.key, { ...routes.value, allowed: ['main'] });
+    };
     if (phase === 'claimed') onClaim(t, revoke);
-    else if (phase === 'routes revoked')
-      onClaim(t, async () => {
-        const routes = await t.db.get<Routes>(deployment(example.id, 'ROUTES'));
-        await t.db.seed(routes.key, { ...routes.value, allowed: ['main'] });
-      });
+    else if (phase === 'routes revoked') onClaim(t, withdrawRoute);
     else if (phase === 'before issue transaction') {
       const write = t.db.write.bind(t.db);
       t.db.write = async (changes) => {
@@ -1348,7 +1348,7 @@ it.each(['claimed', 'routes revoked', 'PREPARED', 'before issue transaction', 'I
           changes.some((c) => c.before.key.sk === 'RECOVERY_LAUNCH#' + t.ref.operationId && c.after)
         ) {
           t.db.write = write;
-          await revoke();
+          await withdrawRoute();
         }
         await write(changes);
       };
