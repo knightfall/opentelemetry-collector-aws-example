@@ -1,4 +1,5 @@
 import { COLLECTOR_LOCK, EXAMPLE_LOCK } from '../../lib/releases/collector-lock.js';
+import { reviewedWalBinary } from '../../lib/releases/wal-lock.js';
 import { sha256 } from '../../lib/releases/manifest.js';
 import { validate } from '../../lib/configuration/schema.js';
 import {
@@ -47,7 +48,11 @@ export function requireRuntimeGuards(
   binarySha256: string,
   proof?: RuntimeProof,
 ): void {
-  if (binarySha256 === EXAMPLE_LOCK.binarySha256 || binarySha256 !== COLLECTOR_LOCK.binarySha256) {
+  const recognized =
+    role === 'wal-replay'
+      ? reviewedWalBinary(binarySha256)
+      : binarySha256 === COLLECTOR_LOCK.binarySha256;
+  if (binarySha256 === EXAMPLE_LOCK.binarySha256 || !recognized) {
     throw new Error('Collector build is not qualified for production admission or replay');
   }
   if (

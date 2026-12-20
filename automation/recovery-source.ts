@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { DescribeInstancesCommand } from '@aws-sdk/client-ec2';
-import { COLLECTOR_LOCK } from '../lib/releases/collector-lock.js';
+import { registeredPin } from '../lib/releases/wal-lock.js';
 import { filesystemUuid, type Slot, type StartPermit } from '../scripts/ubuntu/contract.js';
 import { group, releaseFor } from './admission.js';
 import { bounded, env } from './aws.js';
@@ -336,12 +336,17 @@ export async function prepareSource(
       inventoryOf(w.db, w.s),
     ]);
     const measured = verifySourceVolume(w, s, v);
+    const pin = registeredPin(release.walRuntime);
+    const readerDigest = release.walRuntime?.reader.sha256;
     requireEvidence(
       inventory.buffer.durability === 'ebs' &&
         inventory.buffer.maxWalGiB === Number(env('MAX_WAL_GIB')) &&
         (!review || review.manifestDigest === release.candidate.sha256) &&
         (!s.releaseDigest || s.releaseDigest === release.candidate.sha256) &&
-        (!s.binaryDigest || s.binaryDigest === COLLECTOR_LOCK.binarySha256),
+        (!s.binaryDigest || s.binaryDigest === pin.collector.binarySha256) &&
+        (!readerDigest || !review || review.readerDigest === readerDigest) &&
+        (!readerDigest || (s.releaseDigest && s.binaryDigest && s.readerDigest === readerDigest)) &&
+        (!s.readerDigest || !review || s.readerDigest === review.readerDigest),
       'RELEASE_MISMATCH',
     );
     const attached = v.State === 'in-use';
@@ -360,7 +365,7 @@ export async function prepareSource(
       performance: performanceFor(inventory.buffer, v),
       preservationId: s.preservationId ?? w.ref.operationId,
       releaseDigest: release.candidate.sha256,
-      binaryDigest: COLLECTOR_LOCK.binarySha256,
+      binaryDigest: pin.collector.binarySha256,
       writerFence: crash ? 'COMPUTE_STOPPED' : 'ORDERLY',
       ...(review
         ? {
@@ -390,6 +395,10 @@ export async function prepareSource(
         p.revision === s.revision &&
         p.filesystemUuid === s.uuid &&
         p.queueGeneration === s.queueGeneration &&
+        (!s.readerDigest ||
+          (p.walRuntime?.readerDigest === s.readerDigest &&
+            p.walRuntime.binaryDigest === s.binaryDigest &&
+            p.walRuntime.releaseDigest === s.releaseDigest)) &&
         p.routes.length &&
         p.routes.includes('main') &&
         !p.recoveryGeneration,

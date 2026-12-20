@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { resolveConfig } from '../../lib/configuration/resolve.js';
 import { COLLECTOR_LOCK, READER_TOOLCHAIN } from '../../lib/releases/collector-lock.js';
 import {
@@ -10,6 +10,8 @@ import {
 } from '../../lib/releases/manifest.js';
 import { stageRelease, type ObjectStore } from '../../lib/releases/publish.js';
 import {
+  loadRelease,
+  loadWalRelease,
   registerRelease,
   type RegistrationStore,
   type ReleaseRow,
@@ -111,6 +113,74 @@ it.each(['ebs', 'msk'] as const)(
   },
 );
 
+it('opens a retained manifest only with its registered Collector and reader after a pin change', async () => {
+  const { store, plan } = fixtures();
+  const staged = await stageRelease(plan, store, lock);
+  const m = parseManifest(await store.get({ ...staged, key: staged.manifestKey }));
+  const historical = {
+    ...m,
+    collector: { ...m.collector, archiveSha256: COLLECTOR_LOCK.archiveSha256 },
+    artifacts: {
+      ...m.artifacts,
+      archive: { ...m.artifacts.archive, sha256: COLLECTOR_LOCK.archiveSha256 },
+    },
+  };
+  const bytes = Buffer.from(JSON.stringify(historical));
+  const version = await store.put(staged.manifestKey, bytes);
+  const candidate = { ...staged, versionId: version, sha256: sha256(bytes) };
+  const row = {
+    deploymentId: 'example',
+    candidate,
+    durability: 'ebs' as const,
+    expectedRevision: 'r0041',
+    walRuntime: { collector: COLLECTOR_LOCK, reader: m.offlineReader! },
+  };
+  const request = { schemaVersion: 1 as const, ...row };
+  const future = { ...COLLECTOR_LOCK, binarySha256: sha256(Buffer.from('new-serving-build')) };
+  const context = { deploymentId: 'example', mode: 'ebs' as const, now: 0 };
+  await expect(loadRelease(request, context, store, future)).rejects.toThrow(
+    'Incompatible manifest',
+  );
+  await expect(loadWalRelease(row, context, store)).resolves.toEqual(historical);
+  const { walRuntime, ...legacy } = row;
+  await expect(loadWalRelease(legacy, context, store)).resolves.toEqual(historical);
+  for (const changed of [
+    { ...walRuntime, collector: future },
+    { ...walRuntime, collector: { ...COLLECTOR_LOCK, archiveSha256: 'd'.repeat(64) } },
+    { ...walRuntime, reader: { ...walRuntime.reader, sourceRevision: '3'.repeat(40) } },
+    { ...walRuntime, reader: { ...walRuntime.reader, goVersion: 'go1.0.0' } },
+    { ...walRuntime, reader: { ...walRuntime.reader, versionId: 'another' } },
+    { ...walRuntime, reader: { ...walRuntime.reader, sha256: 'c'.repeat(64) } },
+    { ...walRuntime, reader: { ...walRuntime.reader, layout: 2 } },
+  ])
+    await expect(loadWalRelease({ ...row, walRuntime: changed }, context, store)).rejects.toThrow();
+  await expect(loadWalRelease({ ...row, durability: 'msk' }, context, store)).rejects.toThrow();
+  // Reload the controller as if a new Collector and toolchain had shipped.
+  // No explicit lock argument is available to any of these production callers.
+  vi.resetModules();
+  vi.doMock('../../lib/releases/collector-lock.js', async (original) => ({
+    ...(await original<typeof import('../../lib/releases/collector-lock.js')>()),
+    COLLECTOR_LOCK: future,
+    READER_TOOLCHAIN: 'go1.28.0',
+  }));
+  try {
+    const upgraded = await import('../../lib/releases/register.js');
+    const { requireRuntimeGuards } = await import('../../collector/render/guards.js');
+    await expect(upgraded.loadRelease(request, context, store)).rejects.toThrow();
+    await expect(upgraded.loadWalRelease(row, context, store)).resolves.toEqual(historical);
+    await expect(upgraded.loadWalRelease(legacy, context, store)).resolves.toEqual(historical);
+    expect(() => requireRuntimeGuards('wal-replay', historical.collector.binarySha256)).toThrow(
+      'not qualified',
+    );
+    expect(() => requireRuntimeGuards('ebs-ingress', historical.collector.binarySha256)).toThrow(
+      'not qualified',
+    );
+  } finally {
+    vi.doUnmock('../../lib/releases/collector-lock.js');
+    vi.resetModules();
+  }
+});
+
 it('rejects corrupt input before upload and mismatched readback', async () => {
   const { store, plan, writes } = fixtures();
   const bad = {
@@ -195,7 +265,11 @@ it('requires independent approval, verifies each object, and returns the same re
   objects.set(key, original);
   const receipt = await register();
   expect(receipt.ledgerKey).toEqual({ pk: 'RELEASE#example', sk: 'REV#r0042' });
-  expect(row).toMatchObject({ eligible: ['main', 'b'], candidate });
+  expect(row).toMatchObject({
+    eligible: ['main', 'b'],
+    candidate,
+    walRuntime: { collector: lock, reader: manifest.offlineReader },
+  });
   active = 'r0042';
   expect(await register()).toEqual(receipt);
   const other = await stageRelease(
@@ -353,7 +427,6 @@ it('binds bootstrap offsets, numbered templates and the exact rollback predecess
   ).toBe(true);
 });
 
-import { vi } from 'vitest';
 import * as recovery from '../../automation/recovery-approval.js';
 import { handler as approve } from '../../automation/approveRelease.js';
 it('dispatches recovery approval only to the dedicated recovery authority', async () => {

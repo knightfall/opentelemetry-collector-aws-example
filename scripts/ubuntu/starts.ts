@@ -10,6 +10,7 @@ import {
   recoveryCredentialDigest,
   type Grant,
   type HostPolicy,
+  type HostRole,
   type Pending,
   type Recovery,
   type Routes,
@@ -111,7 +112,9 @@ async function currentPermit(cloud: HostCloud, item: Candidate, startId: string)
     recovery,
     sourceLease,
   });
-  const manifest = installedManifest(item.revision, item.manifestDigest);
+  const manifest = installedManifest(item.revision, item.manifestDigest, role);
+  if (recovery)
+    requireProof(manifest.offlineReader?.sha256 === recovery.readerDigest, 'RECOVERY_READER');
   if (unit === 'collector') {
     requireProof(
       !item.mount || (permit.queueGeneration && permit.queueGeneration > 0),
@@ -120,6 +123,9 @@ async function currentPermit(cloud: HostCloud, item: Candidate, startId: string)
     if (role === 'ebs-ingress')
       requireProof(
         permit.schemaDigest === item.schemaDigest &&
+          permit.walRuntime?.releaseDigest === item.manifestDigest &&
+          permit.walRuntime.binaryDigest === manifest.collector.binarySha256 &&
+          permit.walRuntime.readerDigest === manifest.offlineReader?.sha256 &&
           permit.probeId &&
           /^[a-f0-9]{32}$/.test(permit.probeId) &&
           !/^0+$/.test(permit.probeId),
@@ -133,8 +139,8 @@ async function currentPermit(cloud: HostCloud, item: Candidate, startId: string)
   return { permit, manifest, recovery };
 }
 
-function verifyContent(item: Candidate) {
-  const manifest = installedManifest(item.revision, item.manifestDigest);
+function verifyContent(item: Candidate, role: HostRole) {
+  const manifest = installedManifest(item.revision, item.manifestDigest, role);
   const bin = releaseDirectory(item.revision);
   if (item.unit === 'collector') {
     requireProof(
@@ -175,7 +181,7 @@ export async function installUnit(
     'UNSAFE_INSTALL',
   );
   if (unit === 'collector') requireForwarder(item, await inspectUnit(cloud, 'forwarder'), role);
-  verifyContent(item);
+  verifyContent(item, role);
   const { permit } = await currentPermit(cloud, item, startId);
   await confirm();
   const expiresAt = Math.min(permit.expiresAt, deadline);
@@ -268,7 +274,7 @@ export async function consumeStart(cloud: HostCloud, unit: Unit) {
     );
     verifyLoaded(item, role);
     checkFiles(item, false);
-    verifyContent(item);
+    verifyContent(item, role);
     if (item.mount) {
       const recovery =
         role === 'wal-replay'

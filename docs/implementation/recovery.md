@@ -4,6 +4,14 @@
 
 This [T19](../tasks/T19.md) implementation follows the [approved baseline](https://github.com/knightfall/opentelemetry-collector-aws-example/tree/e04a6f9b245582bbcc301ec66a06c9a7aa8fcdf6), [WAL protocol](../automation/protocol.md#wal-open-and-replay) and [recovery ownership rules](../specifications/durability.md#recovery-ownership). All identifiers and hashes below are fictitious. Live activity requires separate authorization.
 
+## Keep old WAL releases recoverable
+
+Before changing the Collector, reader toolchain or queue format, inventory every open, parked and retained source, its outstanding snapshots and any recovery still in progress. Match the `WAL` digests to the writer's `START.walRuntime` and the immutable `RELEASE.walRuntime`. Retain the original manifest, versioned archive, reader, graph, forwarder, schema, trust bundles and decryption access. Keep the exact Collector and supported reader toolchain and layout in the [reviewed catalog](../../lib/releases/wal-lock.ts). The original registration format without `walRuntime` resolves only to the first example lock, with its reader fixed by the versioned manifest.
+
+1. Add the outgoing pair to the catalog before moving the active pin. On a disposable copy, test the retained release against the new controller and replay host. Check the original reader, archive and extracted executable hashes. Prove a substituted reader, unknown layout and wrong generation all stop before delivery.
+2. Rehearse the approved historical path. Bind fresh role-specific qualification to the original binary, verify the independent journal and compare the recovery receipts. Current release registration and serving continue to use the active pin. Listing a binary never qualifies it. The original stock build stays blocked.
+3. Keep the old bytes and keys until the last dependent source and snapshot are retired. An earlier migration requires separate review, proof on a copy and complete per-queue reconciliation. Leave the originals protected if that proof is missing.
+
 ## Choose the path
 
 | Trigger | Authority and result |

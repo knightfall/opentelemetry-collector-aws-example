@@ -44,14 +44,19 @@ export function fileDigest(path: string, executable = false) {
 
 // The archive and output directories are private to the trusted installer. Extract a
 // single member to an already-open file. Archive paths can never choose a destination.
-export function extractCollector(archive: string, binary: string, mode: 0o755 | 0o700) {
+export function extractCollector(
+  archive: string,
+  binary: string,
+  mode: 0o755 | 0o700,
+  lock = COLLECTOR_LOCK,
+) {
   const source = openSync(
     archive,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
   const tmp = binary + '.' + randomUUID();
   try {
-    requireProof(digest(source, false) === COLLECTOR_LOCK.archiveSha256, 'ARCHIVE_DIGEST');
+    requireProof(digest(source, false) === lock.archiveSha256, 'ARCHIVE_DIGEST');
     const output = openSync(
       tmp,
       constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW,
@@ -64,9 +69,7 @@ export function extractCollector(archive: string, binary: string, mode: 0o755 | 
         env: { PATH: '/usr/bin:/bin', LANG: 'C' },
       });
       requireProof(
-        !result.error &&
-          result.status === 0 &&
-          digest(output, true) === COLLECTOR_LOCK.binarySha256,
+        !result.error && result.status === 0 && digest(output, true) === lock.binarySha256,
         'BINARY_DIGEST',
       );
       fchmodSync(output, mode);

@@ -392,7 +392,23 @@ export async function reserveUnit(db: Store, id: string, p: StartPermit, now: nu
     if (unit === 'collector') {
       // The per-start INTERVAL audit remains immutable. A crash of this new
       // writer must never be compared with the previous writer's final digest.
-      const opened = { ...wal, startId, revision: p.revision, disposition: 'OPEN' };
+      const runtime = p.walRuntime;
+      requireEvidence(
+        runtime &&
+          [runtime.releaseDigest, runtime.binaryDigest, runtime.readerDigest].every((digest) =>
+            /^[a-f0-9]{64}$/.test(digest),
+          ),
+        'MISSING_WAL_RUNTIME',
+      );
+      const opened = {
+        ...wal,
+        releaseDigest: runtime.releaseDigest,
+        binaryDigest: runtime.binaryDigest,
+        readerDigest: runtime.readerDigest,
+        startId,
+        revision: p.revision,
+        disposition: 'OPEN',
+      };
       delete opened.journalDigest;
       delete opened.gateDigest;
       delete opened.lastDispositionAt;

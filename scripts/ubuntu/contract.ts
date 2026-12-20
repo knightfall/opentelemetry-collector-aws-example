@@ -219,6 +219,7 @@ export function recoveryCredentialDigest(
   return createHash('sha256').update(JSON.stringify(rows)).digest('hex');
 }
 export type StartPermit = Slot & {
+  walRuntime?: { releaseDigest: string; binaryDigest: string; readerDigest: string };
   operationId: string;
   stopRequestedAt?: number;
   stopExpiresAt?: number;

@@ -15,6 +15,7 @@ import {
   type ReleaseManifest,
 } from './manifest.js';
 import { checkTemplate, type ObjectStore } from './publish.js';
+import { registeredPin, type WalRuntime } from './wal-lock.js';
 
 const template = z.strictObject({
   id: z.string().regex(/^lt-(?:[0-9a-f]{8}|[0-9a-f]{17})$/),
@@ -52,6 +53,7 @@ export type ReleaseRow = {
   candidate: ManifestRef;
   expectedRevision: string | null;
   durability: 'ebs' | 'msk';
+  walRuntime?: WalRuntime;
   eligible: Role[];
   destinations: ReleaseManifest['destinations'];
   compatibility: string;
@@ -98,11 +100,12 @@ function checkApproval(
   return approved;
 }
 
-export async function loadRelease(
+async function readRelease(
   request: RegistrationRequest,
   context: RegistrationContext,
   store: Pick<ObjectStore, 'get'>,
-  lock: CollectorLock = COLLECTOR_LOCK,
+  lock: CollectorLock,
+  use: 'active' | 'retained',
 ): Promise<ReleaseManifest> {
   const { candidate, expectedRevision, deploymentId } = request;
   if (deploymentId !== context.deploymentId) throw new Error('Invalid deployment');
@@ -113,7 +116,7 @@ export async function loadRelease(
   };
   const bytes = await store.get(ref);
   verifyObject(ref, bytes);
-  const m = parseManifest(bytes);
+  const m = parseManifest(bytes, use);
   if (
     m.revision !== candidate.revision ||
     m.deploymentId !== deploymentId ||
@@ -124,6 +127,42 @@ export async function loadRelease(
     m.collector.binarySha256 !== lock.binarySha256
   )
     throw new Error('Incompatible manifest');
+  return m;
+}
+
+export function loadRelease(
+  request: RegistrationRequest,
+  context: RegistrationContext,
+  store: Pick<ObjectStore, 'get'>,
+  lock: CollectorLock = COLLECTOR_LOCK,
+) {
+  return readRelease(request, context, store, lock, 'active');
+}
+
+export async function loadWalRelease(
+  row: Pick<
+    ReleaseRow,
+    'deploymentId' | 'candidate' | 'durability' | 'expectedRevision' | 'walRuntime'
+  >,
+  context: RegistrationContext,
+  store: Pick<ObjectStore, 'get'>,
+) {
+  if (row.durability !== 'ebs' || context.mode !== 'ebs') throw new Error('Expected EBS release');
+  const { candidate, deploymentId, expectedRevision, walRuntime } = row;
+  const pin = registeredPin(walRuntime);
+  const m = await readRelease(
+    { schemaVersion: 1, candidate, deploymentId, expectedRevision },
+    context,
+    store,
+    pin.collector,
+    'retained',
+  );
+  if (
+    m.offlineReader?.goVersion !== pin.goVersion ||
+    m.storage.layout !== pin.layout ||
+    (walRuntime && !isDeepStrictEqual(walRuntime.reader, m.offlineReader))
+  )
+    throw new Error('WAL reader mismatch');
   return m;
 }
 
@@ -159,6 +198,9 @@ export async function registerRelease(
     candidate,
     expectedRevision,
     durability: manifest.durability,
+    ...(manifest.offlineReader && (!previous || previous.walRuntime)
+      ? { walRuntime: { collector: lock, reader: manifest.offlineReader } }
+      : {}),
     eligible: (['main', 'a', 'b'] as const).filter((role) => manifest.eligible[role]),
     compatibility: manifest.compatibility,
     destinations: manifest.destinations,

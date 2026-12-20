@@ -175,6 +175,7 @@ async function fixture() {
       durability: 'ebs',
       eligible: ['main', 'a', 'b'],
       candidate,
+      walRuntime: { collector: COLLECTOR_LOCK, reader: m.offlineReader },
       expectedRevision: null,
       destinations: m.destinations,
       credentialRefs: m.credentialRefs,
@@ -250,7 +251,13 @@ async function fixture() {
     routeGeneration: 8,
   });
   await seed('BLOCK', { reasonCode: 'UNRELATED_ROLLOUT_HOLD' });
+  const walRuntime = {
+    releaseDigest: original.candidate.sha256,
+    binaryDigest: COLLECTOR_LOCK.binarySha256,
+    readerDigest: offlineReader.sha256,
+  };
   await seed('WAL#' + volumeId, {
+    ...walRuntime,
     volumeId,
     owner,
     revision,
@@ -274,6 +281,7 @@ async function fixture() {
     createdAt: 100,
   });
   await seed('START#' + owner + '#writer', {
+    walRuntime,
     instanceId: owner,
     startId: 'writer',
     unit: 'collector',
@@ -891,6 +899,19 @@ it('replays only approved queues on a second same-zone copy and preserves all ev
     disposition: 'PARKED',
   });
 }, 30000);
+
+it.each(['releaseDigest', 'readerDigest', 'binaryDigest'] as const)(
+  'rejects a substituted %s before launching a worker',
+  async (name) => {
+    const t = await fixture();
+    const key = deployment(example.id, 'WAL#' + volumeId);
+    const wal = (await t.db.get<object>(key)).value!;
+    await t.db.seed(key, { ...wal, [name]: hash('substitution') });
+    expect(await t.invoke()).toMatchObject({ status: 'BLOCKED', reasonCode: 'RELEASE_MISMATCH' });
+    expect(t.effects).toEqual([]);
+  },
+  30000,
+);
 
 it.each([
   'wrongZone',

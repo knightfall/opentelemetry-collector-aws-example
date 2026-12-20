@@ -10,7 +10,8 @@ import {
   type ObjectRef,
 } from '../lib/releases/manifest.js';
 import { checkTemplate } from '../lib/releases/publish.js';
-import { loadRelease } from '../lib/releases/register.js';
+import { loadWalRelease } from '../lib/releases/register.js';
+import { historicalPin } from '../lib/releases/wal-lock.js';
 import type { HostPolicy, Routes, StartPermit } from '../scripts/ubuntu/contract.js';
 import { releaseFor } from './admission.js';
 import { bounded, config, env } from './aws.js';
@@ -92,6 +93,7 @@ export async function replayAuthority(
       s.protectedBy === a.operationId &&
       a.revision === s.revision &&
       a.manifestDigest === s.releaseDigest &&
+      (!s.readerDigest || s.readerDigest === a.readerDigest) &&
       release.candidate.sha256 === a.authorizationDigest &&
       release.approvalExpiresAt > now + 60 &&
       routes.value.phase === 'OPEN' &&
@@ -121,13 +123,8 @@ function objects(w: Run) {
 async function manifest(w: Run, revision: string, digest: string, now: number) {
   const row = await releaseFor(w.s, w.db, revision);
   requireEvidence(row.candidate.sha256 === digest, 'MANIFEST_DRIFT');
-  const manifest = await loadRelease(
-    {
-      schemaVersion: 1,
-      deploymentId: w.s.id,
-      expectedRevision: row.expectedRevision,
-      candidate: row.candidate,
-    },
+  const manifest = await loadWalRelease(
+    row,
     { deploymentId: w.s.id, mode: 'ebs', now: now * 1000 },
     objects(w),
   );
@@ -155,7 +152,14 @@ export async function historicalBaseline(w: Run, s: Protected, a: RecoveryApprov
       'UNQUALIFIED_READER',
     );
     const ref = { key: reader.objectKey, versionId: reader.versionId, sha256: reader.sha256 };
-    verifyReaderLock(reader, s.revision, original.storage.layout, await objects(w).get(ref));
+    const pin = historicalPin(s.binaryDigest, reader.goVersion, original.storage.layout);
+    verifyReaderLock(
+      reader,
+      s.revision,
+      original.storage.layout,
+      await objects(w).get(ref),
+      pin.goVersion,
+    );
     const permit = (await required<StartPermit>(w.db, startKey(w.s.id, s.owner, s.startId))).value;
     const roles = original.routes.map((r) => r.role);
     requireEvidence(
