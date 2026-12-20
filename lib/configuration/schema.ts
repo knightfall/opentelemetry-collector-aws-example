@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { MAX_MSK_PARTITIONS } from '../msk-groups.js';
+import { MAX_MSK_GROUP_MEMBERS, MAX_MSK_PARTITIONS } from '../msk-groups.js';
 
 export const identifier = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,126}$/);
 export const deploymentId = z.string().regex(/^[a-z][a-z0-9-]{0,30}$/);
@@ -176,7 +176,7 @@ export const configurationSchema = z.discriminatedUnion('durability', [
   z.strictObject({
     ...base,
     durability: z.literal('msk'),
-    egress: z.strictObject(fleet),
+    egress: z.strictObject({ ...fleet, max: integer.max(MAX_MSK_GROUP_MEMBERS) }),
     msk: z.strictObject({
       brokerClass: z.string().regex(/^kafka\.[a-z0-9]+\.[a-z0-9]+$/),
       kafkaVersion: identifier,

@@ -49,6 +49,8 @@ export function validateSettings(input: Settings, live = false): Settings {
     if (fleet.desired < fleet.min || fleet.desired >= fleet.max)
       throw new Error('Invalid fleet.desired');
   }
+  if (s.durability === 'msk' && s.egress.max > s.msk.partitionsPerSignal)
+    throw new Error('MSK egress fleet exceeds available partitions');
   if (network.kind === 'import') {
     if (s.durability === 'msk' && !network.broker) throw new Error('NETWORK_AZ_MISMATCH broker');
     for (const selection of [network.app, network.broker]) {
@@ -171,6 +173,10 @@ export function resolveConfig(source: string, options: ResolveOptions = {}): Set
       !isDeepStrictEqual(prior.env, s.env)
     ) {
       throw new Error('Separate deployment required');
+    }
+    // Every MSK group needs a seeded offset, an IAM grant and continuous lag coverage.
+    if (s.durability === 'msk' && prior.routes.length !== s.routes.length) {
+      throw new Error('Changing MSK destination groups requires a separate deployment');
     }
     for (const route of prior.routes) {
       if (!s.routes.some((r) => r.role === route.role && r.destinationId === route.destinationId)) {

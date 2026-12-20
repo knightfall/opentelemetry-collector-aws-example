@@ -100,6 +100,13 @@ it.each(['create', 'import'] as const)(
   },
 );
 
+it('refuses an unobservable MSK egress fleet even with surplus partitions', () => {
+  const props = syntheticEnvironment('msk');
+  Object.assign(props.buffer, { partitions: 256 });
+  Object.assign(props.egress!, { max: 129 });
+  expect(() => storage(props)).toThrow(/CAPACITY_INVALID/);
+});
+
 it('has no broker, broker scaling or dispositions on EBS', () => {
   const template = storage(syntheticEnvironment('ebs'));
   for (const type of [

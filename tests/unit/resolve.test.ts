@@ -1,6 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parse, stringify } from 'yaml';
+import { renderCollector } from '../../collector/render/index.js';
+import { ebsEvidence, mskEvidence } from '../../examples/capacity.js';
+import { calculateCapacity } from '../../lib/configuration/capacity.js';
 import { resolveConfig } from '../../lib/configuration/resolve.js';
 import { configurationJsonSchema, type Settings } from '../../lib/configuration/schema.js';
 
@@ -24,7 +27,18 @@ describe.each(['ebs', 'msk'] as const)('%s effective settings', (mode) => {
         active: { revision: 'r0041', settings: resolveConfig(yaml) },
         expectedRevision: 'r0041',
       });
+      expect(file.deployment.strategy).toBe('instance-refresh');
+      expect(published.deployment.strategy).toBe('ssm');
       expect(file.exporters).toEqual(published.exporters);
+      const graphs = (settings: Settings) => {
+        const { buffer } = calculateCapacity(settings, mode === 'ebs' ? ebsEvidence : mskEvidence);
+        if (mode === 'ebs') return [renderCollector(settings, { role: 'ingress', buffer })];
+        const brokers = [1, 2, 3].map((n) => 'b-' + n + '.example.invalid:9098');
+        return (['ingress', 'egress'] as const).map((role) =>
+          renderCollector(settings, { role, buffer, brokers }),
+        );
+      };
+      expect(graphs(file)).toEqual(graphs(published));
       expect(file.exporters.otlpUrl?.enabled).toBe(otlpUrlEnabled === 'true');
       expect(file.exporters.otlpHeaders?.enabled).toBe(otlpHeadersEnabled === 'true');
     },
@@ -106,6 +120,40 @@ it.each(['ebs', 'msk'])(
     );
   },
 );
+
+it.each(['instance-refresh', 'ssm'] as const)(
+  'keeps MSK destination groups fixed while allowing eligibility changes via %s',
+  (strategy) => {
+    const input = parse(fixture('msk')) as Settings;
+    delete input.exporters.otlpHeaders;
+    input.routes = input.routes.filter((route) => route.role !== 'b');
+    const withUrl = stringify(input);
+    delete input.exporters.otlpUrl;
+    input.routes = input.routes.filter((route) => route.role === 'main');
+    const active = { revision: 'r0041', settings: resolveConfig(stringify(input)) };
+    const request = { expectedRevision: active.revision, flags: { strategy } };
+    expect(() => resolveConfig(withUrl, { ...request, active })).toThrow(/MSK destination/);
+    const parked = resolveConfig(withUrl, { flags: { otlpUrlEnabled: 'false' } });
+    const result = resolveConfig(withUrl, {
+      ...request,
+      active: { ...active, settings: parked },
+      flags: { strategy, otlpUrlEnabled: 'true' },
+    });
+    expect(result.exporters.otlpUrl?.enabled).toBe(true);
+  },
+);
+
+it('requires egress capacity to fit one observed group and its available partitions', () => {
+  const input = parse(fixture('msk')) as Extract<Settings, { durability: 'msk' }>;
+  input.egress.max = 128;
+  input.msk.partitionsPerSignal = 256;
+  expect(resolveConfig(stringify(input))).toMatchObject({ egress: { max: 128 } });
+  input.egress.max = 129;
+  expect(() => resolveConfig(stringify(input))).toThrow();
+  input.egress.max = 128;
+  input.msk.partitionsPerSignal = 127;
+  expect(() => resolveConfig(stringify(input))).toThrow();
+});
 
 it('bounds MSK settings by the largest observable topic', () => {
   const settings = (partitions: number) =>

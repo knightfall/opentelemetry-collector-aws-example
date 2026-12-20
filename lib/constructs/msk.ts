@@ -7,7 +7,7 @@ import {
   type Stack,
 } from 'aws-cdk-lib';
 import { verifyBrokerSeeds } from '../configuration/project.js';
-import { MAX_MSK_PARTITIONS } from '../msk-groups.js';
+import { MAX_MSK_GROUP_MEMBERS, MAX_MSK_PARTITIONS } from '../msk-groups.js';
 import type { Environment } from '../types.js';
 import type { Networking } from '../stacks/networking.js';
 import { names } from './names.js';
@@ -64,6 +64,7 @@ export function privateBrokers(scope: Stack, props: Environment, network: Networ
     plan.brokers % 3 ||
     plan.brokerGiB > plan.maxBrokerGiB ||
     plan.maxBrokerGiB > 16384 ||
+    egress.max > MAX_MSK_GROUP_MEMBERS ||
     plan.partitions < egress.max ||
     plan.partitions > MAX_MSK_PARTITIONS ||
     !/^kafka\.[a-z0-9]+\.[a-z0-9]+$/.test(plan.brokerClass) ||

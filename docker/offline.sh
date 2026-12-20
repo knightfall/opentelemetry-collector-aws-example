@@ -8,7 +8,7 @@ image='docker.io/library/node:24-bookworm@sha256:94e2ee3f505eff24c7ce2b866a6df92
 [[ -f node_modules/vitest/vitest.mjs ]]
 mounts=()
 for file in .github .nvmrc .prettierignore .prettierrc.json .gitignore AGENTS.md CHANGELOG.md \
-  LICENSE README.md bin cdk.json docker docs eslint.config.mjs \
+  LICENSE README.md automation bin cdk.json collector scripts docker docs eslint.config.mjs \
   examples lib node_modules package.json package-lock.json tests tools tsconfig*.json; do
   [[ -e "$file" && ! -L "$file" ]]
   mounts+=(--mount "type=bind,src=$PWD/$file,dst=/workspace/$file,readonly")
