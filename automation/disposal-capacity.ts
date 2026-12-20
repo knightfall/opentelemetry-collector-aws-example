@@ -70,7 +70,7 @@ export async function disposalCapacity(w: Run, a: DisposalReview, stage: Stage) 
       !old.length && !nodes.length && (await confirmedMachine(w.s, id, role, 'terminated'));
     return { ended, capacityDigest, state: 'terminated', az: '' };
   }
-  const machine = await inspectInstance(w.s, id, role);
+  const machine = await inspectInstance(w.s, id, role, 'detached');
   const state = stage === 'retained' ? 'Terminating:Retained' : 'Terminating:Wait';
   requireEvidence(
     nodes.length === 1 &&

@@ -68,6 +68,34 @@ it('reserves aggregate service headroom for every serving host and the allowed c
   expect(() => calculateCapacity(s, e)).toThrow(/fleet journal appends/);
 });
 
+it('checks existing queue and disk runway separately from the new WAL limits', () => {
+  const s = settings('ebs');
+  if (s.durability !== 'ebs') throw new Error();
+  const e = { ...structuredClone(ebsEvidence), deployedQueueBytes: 16.875 * GiB };
+  const fresh = calculateCapacity(s, ebsEvidence);
+  const planned = calculateCapacity(s, e);
+  expect(planned.buffer).toEqual(fresh.buffer);
+  expect(planned).toMatchObject({
+    existing: { logicalRunwaySeconds: 86400, physicalRunwaySeconds: null },
+    logicalRunwaySeconds: 172800,
+  });
+  expect(() => calculateCapacity(s, { ...e, deployedAvailableBytes: 0 })).toThrow(
+    /deployedAvailableBytes/,
+  );
+  const full = calculateCapacity(s, { ...e, deployedAvailableBytes: 300 * GiB });
+  if (!('existing' in full) || !full.existing) throw new Error('Missing runway');
+  expect(full.existing.physicalRunwaySeconds).toBeGreaterThan(86400);
+  expect(full.minimumRunwaySeconds).toBeLessThan(full.logicalRunwaySeconds);
+  expect(full.minimumRunwaySeconds).toBeGreaterThan(86400);
+  s.sizing.signalWeights = { traces: 30, metrics: 20, logs: 50 };
+  e.startingBytes['a.logs'] = GiB;
+  expect(() => calculateCapacity(s, e)).toThrow(/deployedQueueBytes/);
+  e.deployedQueueBytes = 28 * GiB;
+  expect(calculateCapacity(s, e)).toMatchObject({
+    buffer: { queueBytesPerSignal: 52.625 * GiB },
+  });
+});
+
 it('requires journal, known starting bounds, IO headroom, surplus and approved spend', () => {
   const s = settings('ebs');
   const e = structuredClone(ebsEvidence);

@@ -84,6 +84,8 @@ const ref = (revision: string) => ({
   sha256: 'a'.repeat(64),
 });
 type Fault =
+  | 'missing-cap'
+  | 'changed-cap'
   | 'disable-a'
   | 'disable-b'
   | 'noop'
@@ -127,11 +129,15 @@ async function scenario(
     durability: mode,
     eligible: fault?.startsWith('disable-') ? ['main', 'a', 'b'] : ['main', 'a'],
     compatibility: 'build',
+    ...(mode === 'ebs' && fault !== 'missing-cap' && fault !== 'noop' && !nativeRefresh
+      ? { queueBytesPerSignal: 1024 }
+      : {}),
     templates: Object.fromEntries(roles.map((role) => [role, original])),
     strategy: 'ssm',
   } as unknown as admission.Release;
   const target = {
     ...current,
+    ...(fault === 'changed-cap' ? { queueBytesPerSignal: 2048 } : {}),
     expectedRevision: request.expectedRevision,
     candidate: ref('r0042'),
     approvalExpiresAt: t.now() + (fault === 'expired' ? 660 : 360000),
@@ -472,7 +478,20 @@ it('reverses an eligible completed refresh under a fresh authorization and prese
     allowed: ['main', 'a'],
   });
 }, 30000);
-it('checks live convergence before returning a no-op', async () => {
+it.each(['missing-cap', 'changed-cap'] as const)(
+  'blocks a previously dispatched EBS SSM rollout with %s before any host work',
+  async (fault) => {
+    const t = await scenario('ssm', 'ebs', fault);
+    expect(await t.invoke()).toMatchObject({
+      status: 'BLOCKED',
+      reasonCode: 'INCOMPATIBLE_RELEASE',
+    });
+    expect(t.records).toEqual([]);
+    expect(t.writes()).toBe(0);
+    expect((await t.db.get(key('PENDING'))).value).toBeUndefined();
+  },
+);
+it('checks live convergence before returning a no-op for an older EBS release without a cap', async () => {
   const t = await scenario('ssm', 'ebs', 'noop');
   expect(await t.invoke()).toMatchObject({ status: 'NO_OP' });
   expect(t.writes()).toBe(0);

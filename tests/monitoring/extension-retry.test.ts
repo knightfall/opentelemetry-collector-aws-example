@@ -185,7 +185,7 @@ async function delegated(standby = false, ordinary = false) {
       write: async () => {},
       remove: async () => {},
     },
-    size: vi.fn(async () => 515),
+    capacity: vi.fn(async () => ({ size: 515, maxWalGiB: 700 })),
     monitorChange: vi.fn(async () => {}),
     pressure: async () => {
       throw new Error('no pressure measurement needed');
@@ -217,7 +217,7 @@ it.each([false, true])(
     await reconcileWork(s, work);
     await reconcileWork(s, work);
     expect(calls.slice(before)).toEqual([initial]);
-    expect(api.size).toHaveBeenCalledTimes(1);
+    expect(api.capacity).toHaveBeenCalledTimes(1);
     expect(api.monitorChange).toHaveBeenCalledTimes(1);
     expect((await db.get(child)).value).toMatchObject({
       phase: 'DISPATCHED',
@@ -325,7 +325,7 @@ it.each([
       await db.seed(walClaim, { generation: 1, owner: 'other', outstanding: ['effect'] });
       break;
     case 'size':
-      api.size = async () => 343;
+      api.capacity = async () => ({ size: 343, maxWalGiB: 700 });
       break;
     case 'modification':
       api.monitorChange = async () => {

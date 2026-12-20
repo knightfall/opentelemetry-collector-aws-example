@@ -89,6 +89,14 @@ it('cannot qualify the stock binary by supplying a deployment flag', () => {
     account: '111122223333',
     region: 'ap-southeast-2',
     amiId: 'ami',
+    template: {
+      id: 'lt-0123456789abcdef0',
+      version: 1,
+      capacity: {
+        instanceType: 'm7i.2xlarge',
+        volumeKeyArn: 'kms',
+      },
+    },
     availabilityZones: ['a'],
     network: { securityGroupId: 'sg', instanceProfileArn: 'profile', subnetIds: ['subnet'] },
     deploymentId: 'example',

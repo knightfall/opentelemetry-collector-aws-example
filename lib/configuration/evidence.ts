@@ -82,6 +82,7 @@ export const capacityEvidence = z.discriminatedUnion('durability', [
     parkedBytes: z.int().nonnegative(),
     temporaryBytes: z.int().nonnegative(),
     deployedQueueBytes: count.optional(),
+    deployedAvailableBytes: z.int().nonnegative().optional(),
     fleetRequestsPerSecond: pos,
     hostRequestsPerSecond: pos,
     ioPerBranch: pos,

@@ -217,6 +217,11 @@ async function fixture() {
     availabilityZones: [az],
     network: { securityGroupId: sg, instanceProfileArn: profile, subnetIds: [subnet] },
     amiId: ami,
+    template: {
+      id: template,
+      version: 3,
+      capacity: { instanceType: 'm7i.2xlarge', volumeKeyArn: 'kms' },
+    },
     walKeyArn: 'kms',
     journal: { host: 'journal.example.invalid', stage: 'live' },
     runtimeProof: {
@@ -432,6 +437,24 @@ async function fixture() {
       }),
     },
   ];
+  const rootVolume: Volume = {
+    ...spec,
+    VolumeId: root,
+    State: 'in-use',
+    Iops: 3000,
+    Throughput: 125,
+    Size: 32,
+    Tags: tags(common),
+    Attachments: [
+      {
+        Device: '/dev/sda1',
+        InstanceId: instanceId,
+        VolumeId: root,
+        DeleteOnTermination: true,
+        State: 'attached',
+      },
+    ],
+  };
   let attached: string | undefined, token: string | undefined, hostTags: Tag[] | undefined;
   const network = { DeviceIndex: 0, AssociatePublicIpAddress: false, Groups: [sg] };
   const metadata = {
@@ -455,7 +478,7 @@ async function fixture() {
     if (cmd instanceof DescribeVolumesCommand) {
       const { VolumeIds, Filters } = cmd.input;
       return {
-        Volumes: volumes.filter(
+        Volumes: [...volumes, rootVolume].filter(
           (v) =>
             VolumeIds?.includes(v.VolumeId!) ??
             Filters?.every((f) =>
@@ -505,6 +528,7 @@ async function fixture() {
             VersionNumber: 3,
             LaunchTemplateData: {
               ImageId: ami,
+              InstanceType: 'm7i.2xlarge',
               IamInstanceProfile: { Arn: profile },
               MetadataOptions: metadata,
               NetworkInterfaces: [network],
@@ -542,6 +566,9 @@ async function fixture() {
               {
                 InstanceId: instanceId,
                 ClientToken: token,
+                InstanceType: 'm7i.2xlarge',
+                Architecture: 'x86_64',
+                RootDeviceType: 'ebs',
                 Tags: [
                   ...hostTags!,
                   ...tags({

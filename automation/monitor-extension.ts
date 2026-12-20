@@ -114,7 +114,8 @@ export async function validateExtensionRetry(
       )
     : undefined;
   if (hook) guards.push(check(hook));
-  requireEvidence((await api.size(wal)) === plan.target, 'RESIZE_UNVERIFIED');
+  const { size, maxWalGiB } = await api.capacity(wal);
+  requireEvidence(size === plan.target && plan.target <= maxWalGiB, 'RESIZE_UNVERIFIED');
   await api.monitorChange(wal);
   const [draining, growing] = await Promise.all([
     status(parent.executionArn, parent),
