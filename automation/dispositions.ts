@@ -1,8 +1,17 @@
 import { z } from 'zod';
 import { strictJson } from '../lib/releases/manifest.js';
 import type { Routes, Slot, StartPermit } from '../scripts/ubuntu/contract.js';
-import { clock, env, ledger, scope, wake, type LambdaIdentity, type Scope } from './aws.js';
-import { deployment, hash, instanceId, requireEvidence, type Route } from './contracts.js';
+import {
+  clock,
+  env,
+  ledger,
+  scope,
+  stepBudget,
+  wake,
+  type LambdaIdentity,
+  type Scope,
+} from './aws.js';
+import { Blocked, deployment, hash, instanceId, requireEvidence, type Route } from './contracts.js';
 import {
   decimalOffset,
   dispositionRequest,
@@ -37,6 +46,13 @@ export type GroupRow = Position & {
   ownerEpoch?: number;
   hadOwner?: boolean;
   lastSealedEpoch?: number;
+  closure?: {
+    routeGeneration: number;
+    epoch: number;
+    offset: string;
+    at: number;
+    lagStamp: string | null;
+  };
   joiningEpoch?: number;
   joiningOffset?: string;
   ownerVerifiedAt?: number;
@@ -471,14 +487,28 @@ export async function handler(event: unknown, context: LambdaIdentity) {
     const ctx = { s, db: ledger(s, true), caller, clusterArn: env('CLUSTER_ARN') };
     let result: DispositionResponse;
     if (request.operation === 'assign' || request.operation === 'revoke') {
-      result = await submitEvent(ctx, request, clock());
+      try {
+        result = await submitEvent(ctx, request, clock());
+      } catch (error) {
+        if (error instanceof Blocked && error.code !== 'CONFLICT') throw error;
+        return { statusCode: 503, body: '{"error":"DISPOSITION_UNCONFIRMED"}' };
+      }
       if (result.status === 'pending') {
-        await wake(s, 'reconciler', {
-          kind: 'assignment',
-          deploymentId: s.id,
-          group: request.group,
-          partition: request.partition,
-        });
+        // The scheduled sweep will find a committed callback even if notification
+        // fails. Reserve most of the helper's 4.5s deadline for the receipt.
+        const until = Math.min(stepBudget.getStore() ?? Infinity, Date.now() + 750);
+        try {
+          await stepBudget.run(until, () =>
+            wake(s, 'reconciler', {
+              kind: 'assignment',
+              deploymentId: s.id,
+              group: request.group,
+              partition: request.partition,
+            }),
+          );
+        } catch {
+          console.warn('ASSIGNMENT_WAKE_UNAVAILABLE');
+        }
       }
     } else result = await dispatchRecord(ctx, request);
     return { statusCode: 200, body: JSON.stringify(result) };

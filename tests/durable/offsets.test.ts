@@ -171,6 +171,8 @@ it.each([
 
 it.each([
   'enable',
+  'enable-after-close',
+  'reverse-after-ingress',
   'reverse-before-freeze',
   'reverse-after-freeze',
   'unproved-stop',
@@ -195,12 +197,14 @@ it.each([
       expectedRevision: 'r0001',
       revision: 'r0002',
     };
-    const rollback = change !== 'enable';
+    const rollback = !change.startsWith('enable');
+    const afterIngress = change === 'enable-after-close' || change === 'reverse-after-ingress';
     const original = { ...policy, allowed: ['main', 'a'], ingress: ['main', 'a'] } as const;
-    const closing = planRevision('msk', original, ['main']).first;
-    const prior = rollback ? closing : policy;
+    const { first: closing, final: closed } = planRevision('msk', original, ['main']);
+    const prior = afterIngress ? closed : rollback ? closing : policy;
+    const initial = afterIngress ? closing : prior;
     const { first } = planRevision('msk', prior, original.allowed);
-    if (rollback) {
+    if (rollback && !afterIngress) {
       expect(closing).toMatchObject({
         phase: 'CLOSING',
         allowed: ['main'],
@@ -218,6 +222,11 @@ it.each([
       { kind: 'deploy', request: update },
       async (w) => {
         await w.lock('ROLLOUT', 'deployment');
+        if (afterIngress) {
+          await reconcilePositions(w, inventory, closing, ['a']);
+          await advance(w, 'cutover', (p) => sealed(p, 'INGRESS_READY'), closed, w.at + 2000);
+          await reconcilePositions(w, inventory, closed, ['a']);
+        }
         await advance(
           w,
           rollback ? 'return-policy' : 'first',
@@ -277,7 +286,7 @@ it.each([
       scope,
     );
     await t.seed('INVENTORY', inventory);
-    await t.seed('ROUTES', prior);
+    await t.seed('ROUTES', initial);
     if (rollback)
       await t.db.seed(operation(t.ref, 'ORIGINAL'), {
         base: { manifest: { revision: 'r0001' } },
@@ -305,6 +314,17 @@ it.each([
     });
     const groups = groupIds(scope.id, first.allowed);
     for (const { group, route, signal } of groups) {
+      if (afterIngress && route === 'a') {
+        await t.seed('BROKER_LAG#' + group, {
+          clusterArn,
+          topicId: 'id-' + signal,
+          at: t.now() - 60,
+          enabled: false,
+          routeGeneration: closing.routeGeneration,
+          empty: false,
+          positions: [{ next: '1', end: '3', lag: 2, boundary: '3', boundaryAt: t.now() - 60 }],
+        });
+      }
       await t.seed('GROUP#' + group + '#0', {
         deploymentId: scope.id,
         clusterArn,
@@ -312,9 +332,9 @@ it.each([
         topicId: 'id-' + signal,
         topic: scope.id + '.' + signal,
         partition: 0,
-        routeGeneration: prior.routeGeneration,
+        routeGeneration: initial.routeGeneration,
         established: true,
-        frozen: route === 'a' && (!rollback || change === 'reverse-after-freeze'),
+        frozen: route === 'a' && !afterIngress && (!rollback || change === 'reverse-after-freeze'),
         establishedAt: t.now() - 90,
         observedAt: t.now(),
         logStartOffset: '0',
@@ -337,6 +357,7 @@ it.each([
       const { group } = groupRequest.parse(input);
       const signal = group.split('.')[2]!;
       const live = group.includes('.main.');
+      if (afterIngress && !live) t.advance(10);
       return {
         deploymentId: scope.id,
         clusterArn,
@@ -373,7 +394,11 @@ it.each([
     expect((await t.db.get(deployment(scope.id, 'GROUP#example.a.logs#0'))).value).toMatchObject({
       frozen: false,
       joiningEpoch: 4,
+      joiningOffset: '2',
       routeGeneration: first.routeGeneration,
+      ...(afterIngress && {
+        closure: { routeGeneration: closing.routeGeneration, epoch: 4, offset: '2' },
+      }),
     });
   },
 );

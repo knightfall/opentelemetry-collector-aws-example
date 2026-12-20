@@ -1,8 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import * as aws from '../../automation/aws.js';
+import { readGroup } from '../../automation/broker.js';
 import { reconcileGroup } from '../../automation/broker-reconcile.js';
 import { deployment } from '../../automation/contracts.js';
 import {
+  dispatchRecord,
   eventKey,
   groupKey,
   ownerKey,
@@ -50,6 +52,7 @@ const assign = (partition: number) => ({
   eventId: 'assign-' + partition,
   sequence: 1,
 });
+
 const key = (sk: string) => deployment(s.id, sk);
 afterEach(() => {
   vi.restoreAllMocks();
@@ -346,4 +349,199 @@ it('cannot publish stale proof when another sweep grants the sampled pending own
   expect(await t.sweep()).toMatchObject({ superseded: 1, gaps: 0 });
   expect((await t.snapshot())[0]).toEqual(previous[0]);
   expect(await submitEvent(t.ctx, e, 105)).toEqual({ status: 'granted', epoch: 1 });
+});
+
+// A broker can append and commit the next offset between ListOffsets and OffsetFetch.
+// Rechecking the end after that commit must still use the original assignment.
+function broker(firstEnd: bigint, lastEnd: bigint, commit: bigint, change?: string) {
+  let descriptions = 0,
+    metadataReads = 0;
+  const calls: string[] = [];
+  const admin = {
+    async metadata() {
+      const id = ++metadataReads > 1 && change === 'topic' ? 'new-topic' : topicId;
+      return { topics: new Map([[topic, { id, partitionsCount: 1 }]]) };
+    },
+    async describeGroups() {
+      const changed = ++descriptions > 1;
+      const id = changed && change === 'member' ? 'another-member' : memberId;
+      const partitions = changed && change === 'assignment' ? [] : [0];
+      const assignments = new Map([[topic, { topic, partitions }]]);
+      const members = new Map([[id, { id, assignments }]]);
+      const state = changed && change === 'rebalance' ? 'PreparingRebalance' : 'Stable';
+      return new Map([[group, { id: group, state, members }]]);
+    },
+    async listConsumerGroupOffsets() {
+      if (firstEnd < commit) await Promise.resolve();
+      calls.push('commit');
+      const partitions = [{ partitionIndex: 0, committedOffset: commit }];
+      return [{ groupId: group, topics: [{ name: topic, partitions }] }];
+    },
+    async listOffsets({ topics }: { topics: { partitions: { timestamp: bigint }[] }[] }) {
+      const high = topics[0]!.partitions[0]!.timestamp === -1n;
+      const offset = high ? (calls.includes('end') ? lastEnd : firstEnd) : 0n;
+      if (high) calls.push('end');
+      return [{ name: topic, partitions: [{ partitionIndex: 0, offset }] }];
+    },
+  };
+  return {
+    calls,
+    read: (now = () => 105) => readGroup(admin as never, s.id, clusterArn, group, now),
+  };
+}
+
+it.each([
+  { first: 5n, last: 6n, order: ['end', 'commit', 'end'] },
+  { first: 6n, last: 6n, order: ['commit', 'end'] },
+])(
+  'preserves a valid owner when the first end is $first and an accounted commit reaches 6',
+  async ({ first, last, order }) => {
+    const t = await fixture();
+    const previous = (await t.snapshot())[1];
+    await t.db.seed(previous.key, { ...(previous.value as object), next: '6' });
+    const b = broker(first, last, 6n);
+    t.observer.mockResolvedValueOnce(await b.read());
+    expect(await t.sweep()).toEqual({ gaps: 0, lag: 0 });
+    expect(b.calls).toEqual(order);
+    const [row, owner] = await t.snapshot();
+    expect(row.value).toMatchObject({ expectedNextOffset: '6', logEndOffset: '6', ownerEpoch: 1 });
+    expect(owner.value).toMatchObject({ status: 'granted', epoch: 1 });
+  },
+);
+
+it('fences a commit still beyond the end after one ordered recheck', async () => {
+  const t = await fixture();
+  const previous = (await t.snapshot())[1];
+  await t.db.seed(previous.key, { ...(previous.value as object), next: '6' });
+  const b = broker(5n, 5n, 6n);
+  t.observer.mockResolvedValueOnce(await b.read());
+  expect(await t.sweep()).toMatchObject({ gaps: 1 });
+  expect(b.calls).toEqual(['end', 'commit', 'end']);
+  const [row, owner, receipt] = await t.snapshot();
+  expect(row.value).toMatchObject({ expectedNextOffset: '3' });
+  expect(owner.value).toMatchObject({ status: 'closing', epoch: 1 });
+  expect(receipt.value).toMatchObject({ response: { status: 'hold', epoch: 1 } });
+});
+
+it.each(['member', 'assignment', 'topic', 'rebalance'])(
+  'withholds a sample when %s changes during the offset read',
+  async (change) => {
+    await expect(broker(5n, 6n, 6n, change).read()).rejects.toThrow('BROKER_UNSTABLE');
+  },
+);
+
+it('keeps the original five second budget across an offset recheck', async () => {
+  const now = vi.fn().mockReturnValueOnce(100).mockReturnValue(106);
+  await expect(broker(5n, 6n, 6n).read(now)).rejects.toThrow('BROKER_UNSTABLE');
+});
+
+it.each(['before', 'after', 'publishing'])(
+  'prevents stale access when a writer stops at the %s stage of grant confirmation',
+  async (when) => {
+    const t = await fixture(1, false);
+    const write = t.db.write.bind(t.db);
+    let stopped = false;
+    const stop = async () => {
+      stopped = true;
+      const after = { ...start, state: 'STOPPING', stopRequestedAt: 105, stopExpiresAt: 195 };
+      await write([
+        { before: await t.db.get(key('SLOT#' + caller.instanceId + '#collector')), after },
+        { before: await t.db.get(key('START#' + caller.instanceId + '#start')), after },
+      ]);
+    };
+    vi.spyOn(t.db, 'write').mockImplementation(async (changes) => {
+      const granting = changes.some(
+        (c) => c.after && 'status' in c.after && c.after.status === 'granted',
+      );
+      const publishing = changes.some((c) => c.after && 'ownerVerifiedAt' in c.after);
+      if (!stopped && ((when === 'before' && granting) || (when === 'publishing' && publishing)))
+        await stop();
+      await write(changes);
+      if (!stopped && when === 'after' && granting) await stop();
+    });
+    t.observer.mockResolvedValueOnce(t.sample(105));
+    expect(await t.sweep()).toMatchObject({ gaps: 1 });
+    expect(stopped).toBe(true);
+    const [row, owner, receipt] = await t.snapshot();
+    expect(row.value).not.toHaveProperty('ownerVerifiedAt');
+    if (when === 'before') {
+      expect(owner.value).toMatchObject({ status: 'pending', epoch: 0 });
+      expect(receipt.value).toMatchObject({ response: { status: 'pending', epoch: 0 } });
+    } else {
+      expect(owner.value).toMatchObject({ status: 'closing', epoch: 1 });
+      expect(receipt.value).toMatchObject({ response: { status: 'hold', epoch: 1 } });
+    }
+    await expect(
+      dispatchRecord(t.ctx, {
+        ...assign(0),
+        operation: 'claim',
+        epoch: 1,
+        offset: '3',
+        attemptId: 'try',
+      }),
+    ).rejects.toThrow('OWNER_FENCED');
+  },
+);
+
+it('holds the new grant when its confirmation cannot read the start', async () => {
+  const t = await fixture(1, false);
+  const write = t.db.write.bind(t.db),
+    get = t.db.get.bind(t.db);
+  let granted = false;
+  vi.spyOn(t.db, 'write').mockImplementation(async (changes) => {
+    await write(changes);
+    if (changes.some((c) => c.after && 'status' in c.after && c.after.status === 'granted'))
+      granted = true;
+  });
+  vi.spyOn(t.db, 'get').mockImplementation(async (lookup) => {
+    if (granted && String(lookup.sk).startsWith('START#')) throw new Error('control unavailable');
+    return get(lookup);
+  });
+  t.observer.mockResolvedValueOnce(t.sample(105));
+  await expect(t.sweep()).rejects.toThrow('control unavailable');
+  const [, owner, receipt] = await t.snapshot();
+  expect(owner.value).toMatchObject({ status: 'closing', epoch: 1 });
+  expect(receipt.value).toMatchObject({ response: { status: 'hold', epoch: 1 } });
+});
+
+it('does not close a replacement event when a writer loses its grant during confirmation', async () => {
+  const t = await fixture(1, false);
+  const write = t.db.write.bind(t.db);
+  let replaced = false;
+  const successor = { ...assign(0), sequence: 3, eventId: 'new-event' };
+  const revoke = { ...assign(0), operation: 'revoke' as const, sequence: 2, eventId: 'revoke' };
+  vi.spyOn(t.db, 'write').mockImplementation(async (changes) => {
+    await write(changes);
+    if (
+      !replaced &&
+      changes.some((c) => c.after && 'status' in c.after && c.after.status === 'granted')
+    ) {
+      replaced = true;
+      await submitEvent(t.ctx, revoke, 105);
+      await reconcileOwnership(t.ctx, revoke, undefined, 105);
+      await submitEvent(t.ctx, successor, 105);
+      await reconcileOwnership(
+        t.ctx,
+        successor,
+        {
+          ...successor,
+          state: 'Stable',
+          observedAt: 105,
+          logStartOffset: '0',
+          logEndOffset: '5',
+          committedNextOffset: '3',
+        },
+        105,
+      );
+    }
+  });
+  t.observer.mockResolvedValueOnce(t.sample(105));
+  expect(await t.sweep()).toMatchObject({ superseded: 1, gaps: 0 });
+  expect(replaced).toBe(true);
+  expect((await t.snapshot())[1].value).toMatchObject({
+    status: 'granted',
+    epoch: 2,
+    event: successor,
+  });
+  expect(await submitEvent(t.ctx, successor, 105)).toEqual({ status: 'granted', epoch: 2 });
 });

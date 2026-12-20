@@ -40,6 +40,8 @@ The [monitor](../../automation/broker-joining.ts) requires an open, matching dep
 
 Ordinarily the optional destination is present in the approved egress set and absent from the still-current ingress set. Its last sealed epoch must survive the transition out of the frozen state. The [deployment workflow](../../automation/deployConfiguration.ts) requires group readiness and independent delivery progress before opening ingress.
 
+A reader can make a final accounted commit between a lag sweep and withdrawal. Two empty broker observations at least ten seconds apart must agree on the topic, partitions and committed positions, with a positive sealed epoch for each partition. The [offset controller](../../automation/offsets.ts) verifies them again at the freeze and records the closing route generation, time, epoch, committed offset and version of the existing lag record on each partition. The receipt survives the ingress switch. On a subsequent enable or rollback the [monitor](../../automation/monitor-lag.ts) can reconcile that exact older nonempty lag sample once. The first write replaces the lag version. A changed seal, unrelated generation or further unexplained advance remains a gap. The first verified assignment consumes the closure receipt.
+
 ### Rollback before the ingress change
 
 A rollback can also reverse a removal after the last reader stops and before producers change their flags. In this example A remains on every ingress record throughout the change.
